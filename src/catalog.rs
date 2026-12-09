@@ -334,19 +334,24 @@ impl Model {
     }
 }
 
+fn codex_metadata(model: &Model) -> Result<&Value> {
+    let value = model
+        .metadata
+        .as_ref()
+        .ok_or("model metadata differs across accounts")?;
+    if REQUIRED.iter().any(|field| value.get(*field).is_none()) {
+        return Err("authoritative model metadata unavailable".into());
+    }
+    Ok(value)
+}
+
 pub fn codex(models: &[Model]) -> Result<Value> {
     let metadata = models
         .iter()
         .filter(|model| !embedding_model(&model.id))
-        .map(|model| {
-            let value = model
-                .metadata
-                .as_ref()
-                .ok_or("model metadata differs across accounts")?;
-            if REQUIRED.iter().any(|field| value.get(*field).is_none()) {
-                return Err("authoritative model metadata unavailable".into());
-            }
-            Ok(value.clone())
+        .filter_map(|model| match codex_metadata(model) {
+            Err(_) if model.source == "platform" => None,
+            result => Some(result),
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"models":metadata}))
@@ -360,78 +365,85 @@ pub fn opencode_v2(models: &[Model]) -> Result<Value> {
     opencode_projection(models, false)
 }
 
+fn opencode_model(model: &Model, v1: bool) -> Result<Value> {
+    let meta = model
+        .metadata
+        .as_ref()
+        .ok_or("model metadata differs across accounts")?;
+    let context = meta["context_window"]
+        .as_u64()
+        .or_else(|| meta["max_context_window"].as_u64())
+        .ok_or("model context window unavailable")?;
+    let percent = meta["effective_context_window_percent"]
+        .as_u64()
+        .unwrap_or(95);
+    let input =
+        (context * percent / 100).min(meta["auto_compact_token_limit"].as_u64().unwrap_or(context));
+    let modalities = meta["input_modalities"]
+        .as_array()
+        .ok_or("model input modalities unavailable")?;
+    let levels = meta["supported_reasoning_levels"]
+        .as_array()
+        .ok_or("model reasoning levels unavailable")?;
+    let variants = levels
+        .iter()
+        .filter_map(|level| level["effort"].as_str())
+        .map(|effort| json!({"id":effort,"settings":{"reasoningEffort":effort}}))
+        .collect::<Vec<_>>();
+    let mut settings = json!({});
+    if let Some(effort) = meta["default_reasoning_level"].as_str() {
+        settings["reasoningEffort"] = json!(effort);
+    }
+    if let Some(summary) = meta["default_reasoning_summary"].as_str() {
+        settings["reasoningSummary"] = json!(summary);
+    }
+    if meta["support_verbosity"] == true {
+        if let Some(verbosity) = meta["default_verbosity"].as_str() {
+            settings["textVerbosity"] = json!(verbosity);
+        }
+    }
+    if v1 {
+        let mut variants = levels
+            .iter()
+            .filter_map(|level| level["effort"].as_str())
+            .map(|effort| (effort.to_owned(), json!({"reasoningEffort":effort})))
+            .collect::<Map<String, Value>>();
+        // V1 merges its generated OpenAI effort presets into explicit variants.
+        // Disable presets absent from the account-visible reasoning levels.
+        for effort in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+            variants
+                .entry(effort.to_owned())
+                .or_insert_with(|| json!({"disabled":true}));
+        }
+        let reasoning = levels
+            .iter()
+            .filter_map(|level| level["effort"].as_str())
+            .any(|effort| effort != "none");
+        settings["store"] = json!(false);
+        return Ok(json!({
+            "name":model.display_name,
+            "limit":{"context":context,"input":input,"output":meta["max_output_tokens"].as_u64().unwrap_or(0)},
+            "tool_call":true,"reasoning":reasoning,
+            "modalities":{"input":modalities,"output":["text"]},
+            "options":settings,"variants":variants
+        }));
+    }
+    Ok(json!({
+        "name":model.display_name,
+        "limit":{"context":context,"input":input,"output":meta["max_output_tokens"].as_u64().unwrap_or(0)},
+        "capabilities":{"tools":true,"input":modalities,"output":["text"]},
+        "variants":variants,"settings":settings
+    }))
+}
+
 fn opencode_projection(models: &[Model], v1: bool) -> Result<Value> {
     let mut entries = Map::new();
     for model in models.iter().filter(|model| !embedding_model(&model.id)) {
-        let meta = model
-            .metadata
-            .as_ref()
-            .ok_or("model metadata differs across accounts")?;
-        let context = meta["context_window"]
-            .as_u64()
-            .or_else(|| meta["max_context_window"].as_u64())
-            .ok_or("model context window unavailable")?;
-        let percent = meta["effective_context_window_percent"]
-            .as_u64()
-            .unwrap_or(95);
-        let input = (context * percent / 100)
-            .min(meta["auto_compact_token_limit"].as_u64().unwrap_or(context));
-        let modalities = meta["input_modalities"]
-            .as_array()
-            .ok_or("model input modalities unavailable")?;
-        let levels = meta["supported_reasoning_levels"]
-            .as_array()
-            .ok_or("model reasoning levels unavailable")?;
-        let variants = levels
-            .iter()
-            .filter_map(|level| level["effort"].as_str())
-            .map(|effort| json!({"id":effort,"settings":{"reasoningEffort":effort}}))
-            .collect::<Vec<_>>();
-        let mut settings = json!({});
-        if let Some(effort) = meta["default_reasoning_level"].as_str() {
-            settings["reasoningEffort"] = json!(effort);
-        }
-        if let Some(summary) = meta["default_reasoning_summary"].as_str() {
-            settings["reasoningSummary"] = json!(summary);
-        }
-        if meta["support_verbosity"] == true {
-            if let Some(verbosity) = meta["default_verbosity"].as_str() {
-                settings["textVerbosity"] = json!(verbosity);
-            }
-        }
-        if v1 {
-            let mut variants = levels
-                .iter()
-                .filter_map(|level| level["effort"].as_str())
-                .map(|effort| (effort.to_owned(), json!({"reasoningEffort":effort})))
-                .collect::<Map<String, Value>>();
-            // V1 merges its generated OpenAI effort presets into explicit variants.
-            // Disable presets absent from the account-visible reasoning levels.
-            for effort in ["none", "minimal", "low", "medium", "high", "xhigh"] {
-                variants
-                    .entry(effort.to_owned())
-                    .or_insert_with(|| json!({"disabled":true}));
-            }
-            let reasoning = levels
-                .iter()
-                .filter_map(|level| level["effort"].as_str())
-                .any(|effort| effort != "none");
-            settings["store"] = json!(false);
-            entries.insert(model.id.clone(),json!({
-                "name":model.display_name,
-                "limit":{"context":context,"input":input,"output":meta["max_output_tokens"].as_u64().unwrap_or(0)},
-                "tool_call":true,"reasoning":reasoning,
-                "modalities":{"input":modalities,"output":["text"]},
-                "options":settings,"variants":variants
-            }));
-            continue;
-        }
-        entries.insert(model.id.clone(),json!({
-            "name":model.display_name,
-            "limit":{"context":context,"input":input,"output":meta["max_output_tokens"].as_u64().unwrap_or(0)},
-            "capabilities":{"tools":true,"input":modalities,"output":["text"]},
-            "variants":variants,"settings":settings
-        }));
+        match opencode_model(model, v1) {
+            Ok(entry) => entries.insert(model.id.clone(), entry),
+            Err(_) if model.source == "platform" => continue,
+            Err(err) => return Err(err),
+        };
     }
     Ok(if v1 {
         json!({"provider":{"exetrouter":{
@@ -579,6 +591,9 @@ mod tests {
         row["shell_type"] = json!("default");
         left.merge(Model::parse(&row).unwrap());
         assert!(left.metadata.is_none());
+        assert!(codex(std::slice::from_ref(&left)).is_err());
+        assert!(opencode_v1(std::slice::from_ref(&left)).is_err());
+        assert!(opencode_v2(&[left]).is_err());
     }
 
     #[test]

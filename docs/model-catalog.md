@@ -3,15 +3,18 @@
 Codex models and capabilities come from the account-visible upstream catalog. Export verification is recorded in [compatibility](compatibility.md#opencode-model-import); reviewed revisions are pinned in [protocol-sources.json](protocol-sources.json).
 
 Configured [Platform routes](platform-api.md#read-only-model-availability) add
-working-key-visible IDs with a reviewed Responses or embeddings descriptor.
+working-key-visible IDs with reviewed Responses streaming or embeddings support.
 Platform-only models follow Codex models with `source: "platform"`. Shared IDs
 keep a single Codex descriptor and gain `platform_fallback: true` only when
 permitted by routing policy and observed for a usable Platform project. This
 marks a fallback route, not an override or a guarantee of current capacity.
 Search for `Platform API` in Models or `exr models --search 'Platform API'` to see
 both categories. Unknown inventory entries are inspection-only. Embeddings
-are listed in Models, not in generation-only client exports. Synthetic export
-tests do not extend the live/native-client compatibility matrix.
+are listed in Models, not in generation-only client exports. A reviewed
+Platform-only Responses ID can route and appear in `/v1/models` without client
+metadata. Client exports omit Platform-only entries that lack the fields needed
+by that format; Codex entries still require their existing metadata validation.
+Synthetic export tests do not extend the live/native-client compatibility matrix.
 
 Display names use spaces rather than hyphens; technical IDs and copied/requested
 model names remain unchanged. The ordinary model list also exposes `source` and
@@ -32,7 +35,7 @@ Schema 6 saves an allowlist of Codex ModelInfo fields: context/compaction limits
 
 | Authenticated route | Projection |
 | --- | --- |
-| GET /v1/models | OpenAI list; each model's `exetrouter` field contains allowed metadata. |
+| GET /v1/models | OpenAI list; the `exetrouter` field contains allowed metadata when available. |
 | GET /v1/models/codex | `models` with Codex ModelInfo descriptors. |
 | GET /v1/models/opencode-v1 | V1 `provider.exetrouter.models` configuration fragment. |
 | GET /v1/models/opencode-v2 | V2 `providers.exetrouter.models` configuration fragment. |

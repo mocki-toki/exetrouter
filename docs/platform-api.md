@@ -173,9 +173,12 @@ The bounded, atomic inventory contains at most 2,048 unique model IDs with norma
 display names. Owner names, arbitrary metadata and payloads are discarded. The
 public Models API establishes availability only, not endpoint capabilities or a
 cash balance; no capability is guessed from a model name. The operator inventory
-retains all observed IDs. Only the intersection with reviewed public Responses and [embedding](https://developers.openai.com/api/reference/resources/embeddings)
-descriptors enters routing; JSON `routing_enabled` indicates whether that
-intersection is nonempty, not whether a particular request has available funds.
+retains all observed IDs. Routing uses the intersection of observed IDs with
+exact IDs reviewed for public Responses streaming or
+[embeddings](https://developers.openai.com/api/reference/resources/embeddings).
+Client presentation metadata does not determine endpoint eligibility. JSON
+`routing_enabled` indicates whether that intersection is nonempty, not whether
+a particular request has available funds.
 
 The reviewed descriptors are `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna` and `gpt-5.5`:

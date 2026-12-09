@@ -8,7 +8,7 @@ use crate::{
     Result,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::json;
+use serde_json::{json, Value};
 
 pub(crate) fn route_id(owner: i64) -> Result<i64> {
     owner
@@ -113,21 +113,32 @@ pub(crate) fn available(conn: &Connection, owner: i64, now: i64) -> Result<bool>
     Ok(false)
 }
 
-/// Reviewed public Responses models, intersected with actual key availability.
-/// Unknown inventory entries are never promoted by guessing endpoint support.
-fn descriptor(id: &str) -> Option<catalog::Model> {
-    if catalog::embedding_model(id) {
-        return Some(catalog::Model {
-            id: id.into(),
-            object: "model".into(),
-            owned_by: "openai".into(),
-            display_name: catalog::display_name(id),
-            source: "platform".into(),
-            platform_fallback: false,
-            capabilities: vec!["embeddings".into()],
-            metadata: None,
-        });
-    }
+/// Exact IDs reviewed for public Responses streaming, independent of client metadata.
+fn supports_responses(id: &str) -> bool {
+    matches!(
+        id,
+        "gpt-6.2-astra"
+            | "gpt-6.2-sol"
+            | "gpt-6.1-sol"
+            | "gpt-6.1-terra"
+            | "gpt-6-astra"
+            | "gpt-6-sol"
+            | "gpt-6-luna"
+            | "gpt-5.6-sol"
+            | "gpt-5.6-terra"
+            | "gpt-5.6-luna"
+            | "gpt-5.5"
+            | "gpt-5.4"
+            | "gpt-5.4-pro"
+            | "gpt-5.4-mini"
+            | "gpt-5.2"
+            | "gpt-5.2-pro"
+            | "chat-latest"
+    )
+}
+
+/// Optional client presentation drawn from reviewed Platform metadata.
+fn presentation_metadata(id: &str) -> Option<Value> {
     const FULL: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
     const REASONING: &[&str] = &["low", "medium", "high", "xhigh", "max"];
     const THROUGH_XHIGH: &[&str] = &["none", "low", "medium", "high", "xhigh"];
@@ -146,7 +157,7 @@ fn descriptor(id: &str) -> Option<catalog::Model> {
         "chat-latest" => (400000, &[][..], None),
         _ => return None,
     };
-    let mut model = catalog::Model::parse(&json!({
+    catalog::Model::parse(&json!({
         "slug":id,"display_name":catalog::display_name(id),
         "context_window":context,"max_context_window":context,
         "auto_compact_token_limit":context-128000,"max_output_tokens":128000,
@@ -155,9 +166,28 @@ fn descriptor(id: &str) -> Option<catalog::Model> {
         "shell_type":"default","visibility":"list","supported_in_api":true,
         "priority":1000,"support_verbosity":id!="chat-latest","truncation_policy":{"mode":"tokens","limit":10000},
         "experimental_supported_tools":[],"input_modalities":["text","image"]
-    })).ok()?;
-    model.source = "platform".into();
+    })).ok()?.metadata
+}
+
+fn observed_model(id: &str, describe: &impl Fn(&str) -> Option<Value>) -> Option<catalog::Model> {
+    let embedding = catalog::embedding_model(id);
+    if !embedding && !supports_responses(id) {
+        return None;
+    }
+    let mut model = catalog::Model {
+        id: id.into(),
+        object: "model".into(),
+        owned_by: "openai".into(),
+        display_name: catalog::display_name(id),
+        source: "platform".into(),
+        platform_fallback: false,
+        capabilities: Vec::new(),
+        metadata: if embedding { None } else { describe(id) },
+    };
     model.present();
+    if embedding {
+        model.capabilities.push("embeddings".into());
+    }
     Some(model)
 }
 
@@ -168,11 +198,22 @@ pub(super) fn publish(
     ids: &[String],
     now: i64,
 ) -> Result<bool> {
+    publish_with_metadata(conn, account, key, ids, now, presentation_metadata)
+}
+
+pub(super) fn publish_with_metadata(
+    conn: &Connection,
+    account: i64,
+    key: &KeyIdentity,
+    ids: &[String],
+    now: i64,
+    describe: impl Fn(&str) -> Option<Value>,
+) -> Result<bool> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     keys::current_key(&tx, account, key, now)?;
     let models = ids
         .iter()
-        .filter_map(|id| descriptor(id))
+        .filter_map(|id| observed_model(id, &describe))
         .collect::<Vec<_>>();
     let catalog = serde_json::to_string(&models)?;
     tx.execute("INSERT INTO platform_routes(account_id,project_id,credential_generation,key_id,catalog,observed_at) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account_id,project_id) DO UPDATE SET generation=platform_routes.generation+CASE WHEN platform_routes.credential_generation<>excluded.credential_generation OR platform_routes.key_id<>excluded.key_id THEN 1 ELSE 0 END,credential_generation=excluded.credential_generation,key_id=excluded.key_id,catalog=excluded.catalog,observed_at=excluded.observed_at", params![account,key.project,key.generation,key.id,catalog,now])?;
@@ -353,7 +394,7 @@ mod tests {
         ];
         let models = ids
             .iter()
-            .map(|id| descriptor(id).unwrap())
+            .map(|id| observed_model(id, &presentation_metadata).unwrap())
             .collect::<Vec<_>>();
         for model in &models {
             assert_eq!(model.source, "platform");
@@ -396,7 +437,7 @@ mod tests {
             ("gpt-5.2-pro", 400000, Some("medium")),
             ("chat-latest", 400000, None),
         ] {
-            let m = descriptor(id).unwrap();
+            let m = observed_model(id, &presentation_metadata).unwrap();
             let meta = m.metadata.as_ref().unwrap();
             assert_eq!(meta["context_window"], context);
             assert_eq!(meta["default_reasoning_level"].as_str(), effort);
@@ -414,7 +455,7 @@ mod tests {
             "gpt-5.5-pro",
             "unknown-response-model",
         ] {
-            assert!(descriptor(id).is_none());
+            assert!(observed_model(id, &presentation_metadata).is_none());
         }
     }
 }

@@ -295,6 +295,95 @@ async fn newly_supported_platform_models_are_callable_only_when_observed() {
 }
 
 #[tokio::test]
+async fn reviewed_platform_routes_publish_and_serve_without_client_metadata() {
+    let (dir, db, mock, upstream) = fixture().await;
+    let model = "gpt-5.4";
+    let shared = "gpt-6.1-sol";
+    let unreviewed = "gpt-5.4-unreviewed";
+    assert!(upstream.select(model).await.is_err());
+    mock.state.lock().unwrap().response_models =
+        [model, shared, unreviewed].map(str::to_owned).into();
+    let key = db
+        .call(|conn| {
+            keys::working_secret(
+                conn,
+                &Vault::new([7; 32]),
+                1,
+                chrono::Utc::now().timestamp(),
+            )
+        })
+        .await
+        .unwrap();
+    let ids = client::Client::new(&mock.base, true)
+        .unwrap()
+        .models(&key.secret)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|model| model.id)
+        .collect::<Vec<_>>();
+    assert!(ids.iter().any(|id| id == unreviewed));
+    db.call(move |conn| {
+        Resources::Both.set(conn)?;
+        assert!(routes::publish_with_metadata(
+            conn,
+            1,
+            &key.identity,
+            &ids,
+            chrono::Utc::now().timestamp(),
+            // Supply no client descriptors, without changing production metadata.
+            |_| None,
+        )?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    assert!(upstream.select(unreviewed).await.is_err());
+    assert_eq!(upstream.select(shared).await.unwrap().info.id, 1);
+    let api = Api::open(&dir, &db, upstream).await;
+    let ordinary = api.get("models").await;
+    let entries = ordinary["data"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["id"], shared);
+    assert_eq!(entries[0]["source"], "codex");
+    assert_eq!(entries[0]["platform_fallback"], true);
+    assert_eq!(entries[0]["exetrouter"]["context_window"], 500000);
+    assert_eq!(entries[1]["id"], model);
+    assert_eq!(entries[1]["source"], "platform");
+    assert_eq!(entries[1]["capabilities"], json!([]));
+    assert!(entries[1].get("exetrouter").is_none());
+
+    let codex = api.get("models/codex").await;
+    let entries = codex["models"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["slug"], shared);
+    for (route, provider) in [
+        ("models/opencode-v1", "provider"),
+        ("models/opencode-v2", "providers"),
+    ] {
+        let open = api.get(route).await;
+        let entries = open[provider]["exetrouter"]["models"].as_object().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[shared]["limit"]["context"], 500000);
+    }
+
+    let response = api
+        .post(
+            "responses",
+            &json!({"model":model,"input":"synthetic request"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let state = mock.state.lock().unwrap();
+    assert_eq!(state.native_inferences, 0);
+    assert_eq!(state.inferences.len(), 1);
+    assert_eq!(state.inferences[0]["model"], model);
+}
+
+#[tokio::test]
 async fn project_identity_survives_key_rotation_and_rejects_old_credentials_or_cross_backend_receipts(
 ) {
     let (_dir, db, _mock, upstream) = fixture().await;
@@ -463,6 +552,19 @@ impl Api {
             task,
         }
     }
+    async fn get(&self, path: &str) -> Value {
+        reqwest::Client::new()
+            .get(format!("{}/v1/{path}", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
     fn post(&self, path: &str, body: &Value) -> reqwest::RequestBuilder {
         reqwest::Client::new()
             .post(format!("{}/v1/{path}", self.base))
@@ -611,15 +713,7 @@ async fn embeddings_are_discovered_and_charged_only_to_the_observed_project() {
     .await
     .unwrap();
     let api = Api::open(&dir, &db, upstream).await;
-    let models: Value = reqwest::Client::new()
-        .get(format!("{}/v1/models", api.base))
-        .bearer_auth(&api.token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let models = api.get("models").await;
     let entries: Vec<_> = models["data"]
         .as_array()
         .unwrap()
