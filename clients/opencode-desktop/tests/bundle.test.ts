@@ -306,7 +306,7 @@ test("rendered panel has five native web views, account details, usage graph, to
     history.dispatchEvent(new window.KeyboardEvent("keydown",{key:"Home",bubbles:true}))
     assert.match(accountDialog.querySelector('[role="status"]')!.textContent,/Not observed/)
     const apiDay=Math.floor(report.checkedAt/86400)*86400
-    setState(old=>({...old,snapshot:{...old.snapshot,accounts:old.snapshot.accounts.map(a=>({...a,subscription:{billingDay:8,planUSD:100,apiBudgetCents:10000},platform:{configuredAt:apiDay,inferenceEnabled:false,creditStatus:"unverified",codexFallbackAllowed:false,costs:{from:apiDay,to:report.checkedAt,observedAt:report.checkedAt,spentUSD:5000,budgetUSD:10000,complete:true,basis:"calendar_month_utc"}},history:a.history?{...a.history,platform:{from:a.history.from,to:a.history.to,points:[{from:apiDay,to:report.checkedAt,observedAt:report.checkedAt,usd:5000}]}}:a.history}))}}))
+    setState(old=>({...old,snapshot:{...old.snapshot,accounts:old.snapshot.accounts.map(a=>({...a,subscription:{billingDay:8,planUSD:100,apiBudgetCents:20000},platform:{configuredAt:apiDay,inferenceEnabled:false,creditStatus:"unverified",codexFallbackAllowed:false,costs:{from:apiDay,to:report.checkedAt,observedAt:report.checkedAt,spentUSD:5000,budgetUSD:10000,complete:true,basis:"calendar_month_utc"}},history:a.history?{...a.history,platform:{from:a.history.from,to:a.history.to,points:[{from:apiDay,to:report.checkedAt,observedAt:report.checkedAt,usd:5000}]}}:a.history}))}}))
     assert.match(root.querySelector('.exr-account-header')!.textContent, /Pro \$100/)
     const subscriptionText = root.querySelector('.exr-account-header .exr-account-plan')!
     assert.equal(subscriptionText.tagName, "SPAN")
@@ -328,6 +328,7 @@ test("rendered panel has five native web views, account details, usage graph, to
     assert.equal(platformLabel.textContent, 'Platform API')
     assert.equal(platformLabel.hasAttribute('title'), false)
     assert.match(accountDialog.querySelector('.exr-detail-quotas > .exr-platform')!.textContent,/\$99 \/ \$100/)
+    assert.equal([...accountDialog.querySelectorAll('dt')].find((row) => row.textContent === 'Configured API allowance')?.nextElementSibling?.textContent, '$200')
     assert.doesNotMatch(accountDialog.textContent,/ExetRouter only|Platform organization|Platform API costs|Organization-wide|Working key|Billing source|Set by the server operator|does not confirm|Tokens disappear|no automatic monthly refill/)
     await delay(10)
     assert.ok(history.querySelector('[data-window="platform"] polyline'))

@@ -10,6 +10,10 @@ import { QuotaMeter } from "./quota-meter"
 
 function AccountDetails(props: { account: Account; now: number; historical: boolean; forecast: ForecastLookup }) {
   const a = () => props.account
+  const apiAllowance = () => {
+    const cents = a().subscription?.apiBudgetCents
+    return cents == null ? "Unknown" : dollars(cents / 100)
+  }
   return <div class="exr exr-dialog-content">
     <div class="exr-detail-quotas">
       <For each={visibleWindows(a())}>{(window) => <div class="exr-detail-quota"><Quota window={window} historical={props.historical || a().refreshError || freshness(window, props.now) !== "current"} forecast={props.historical ? undefined : props.forecast(a(), window, props.now)} /></div>}</For>
@@ -20,6 +24,7 @@ function AccountDetails(props: { account: Account; now: number; historical: bool
       <Fields rows={[
         ["Subscription price", subscription().planUSD === null ? "Unknown" : `${dollars(subscription().planUSD)}/month`],
         ["Billing day", subscription().billingDay === null ? "Unknown" : `${subscription().billingDay} of every month`],
+        ["Configured API allowance", apiAllowance()],
       ]} />
     </Section>}</Show>
     <Section title={`Clients · ${count(a().clients.count)}`} description={a().clients.scope === "server" ? "Recently active tokens across all users" : "Your recently active tokens"}>
