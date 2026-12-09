@@ -11,7 +11,7 @@ in
       src = lib.cleanSource ../clients/opencode-desktop;
       filter = path: type: !(type == "directory" && builtins.elem (builtins.baseNameOf path) ["node_modules" "dist"]);
     };
-    npmDepsHash = "sha256-SqW3J860TbEkW49A+5xAMGHAa6g132kfWZF+18hViwg=";
+    npmDepsHash = "sha256-jyyUefzYlve7qxlrNI3YSp2i4RDatsgkx0QpDEcW5AM=";
     npmFlags = ["--ignore-scripts"];
     doCheck = true;
     checkPhase = ''

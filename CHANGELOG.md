@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.3
+
+- Preserve conversation replay within linked Codex and Platform resources when switching models. Keep the existing WebSocket binding when the new route fails its eligibility or admission checks.
+- Route reviewed, key-visible Platform models even when they lack optional client catalog metadata. Client-specific exports still require the fields their formats need.
+- OpenCode Desktop plugin 0.7.3 distinguishes the configured Platform allowance from remaining funds and disables token rotation after expiry or revocation. Expired tokens can still be revoked.
+- The server still uses database schema 21. No migration is required from 0.12.0 through 0.12.2.
+
 ## 0.12.2
 
 - Continue a chat on a linked Platform project when Codex quota is exhausted, and return to Codex on the first eligible request after recovery. Clients that send complete history or a textual summary need no plugin.
