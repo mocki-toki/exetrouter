@@ -546,6 +546,93 @@ async fn shared_cache_threads_are_distinct_scoped_and_stable_across_restart_and_
 }
 
 #[tokio::test]
+async fn websocket_model_switch_keeps_bound_identities_and_scopes_cache_by_model() {
+    let fixture = Fixture::start(false).await;
+    fixture.first_profile(&["gpt-test", "gpt-second"], "");
+    let mut socket = fixture.ws().await;
+    let mut body = request();
+    body["type"] = json!("response.create");
+    body["prompt_cache_key"] = json!("synthetic-model-switch-cache");
+    let turn = json!({"session_id":"synthetic-session","thread_id":"synthetic-thread"});
+    let metadata = json!({"session_id":turn["session_id"],"thread_id":turn["thread_id"],"x-codex-turn-metadata":turn.to_string()});
+    body["client_metadata"] = metadata.clone();
+    for model in ["gpt-test", "gpt-second"] {
+        body["model"] = json!(model);
+        socket
+            .send(Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let event = terminal(&mut socket).await;
+        assert_eq!(event["type"], "response.completed", "{event}");
+        body["previous_response_id"] = event["response"]["id"].clone();
+    }
+    for (field, code) in [
+        ("prompt_cache_key", "cache_key_changed"),
+        ("thread_id", "thread_changed"),
+    ] {
+        let mut changed = body.clone();
+        if field == "prompt_cache_key" {
+            changed[field] = json!("synthetic-other-cache");
+        } else {
+            changed["client_metadata"][field] = json!("synthetic-other-thread");
+        }
+        socket
+            .send(Message::Text(changed.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(terminal(&mut socket).await["error"]["code"], code);
+    }
+    assert_eq!(fixture.rows().await.len(), 2);
+
+    // Both missing and null hints inherit the connection's values. Switching
+    // back to the original model restores its original cache digest.
+    body.as_object_mut().unwrap().remove("prompt_cache_key");
+    body["client_metadata"]["thread_id"] = Value::Null;
+    for model in ["gpt-second", "gpt-test"] {
+        body["model"] = json!(model);
+        socket
+            .send(Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let event = terminal(&mut socket).await;
+        assert_eq!(event["type"], "response.completed", "{event}");
+        body["previous_response_id"] = event["response"]["id"].clone();
+    }
+    socket.close(None).await.unwrap();
+    assert_eq!(fixture.mock.handshakes.lock().unwrap().len(), 1);
+    let forwarded = fixture.mock.requests.lock().unwrap().clone();
+    assert_eq!(forwarded.len(), 4);
+    assert_ne!(
+        forwarded[0]["prompt_cache_key"],
+        forwarded[1]["prompt_cache_key"]
+    );
+    assert_eq!(
+        forwarded[1]["prompt_cache_key"],
+        forwarded[2]["prompt_cache_key"]
+    );
+    assert_eq!(
+        forwarded[0]["prompt_cache_key"],
+        forwarded[3]["prompt_cache_key"]
+    );
+    let session = fixture.mock.sessions.lock().unwrap()[0].1.clone();
+    let thread = fixture.mock.threads.lock().unwrap()[0].clone();
+    for request in forwarded {
+        assert_eq!(request["client_metadata"]["session_id"], session);
+        assert_eq!(request["client_metadata"]["thread_id"], thread);
+        let projected: Value = serde_json::from_str(
+            request["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(projected["session_id"], session);
+        assert_eq!(projected["thread_id"], thread);
+        assert!(!request.to_string().contains("synthetic-model-switch-cache"));
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn opt_in_account_observations_match_user_scoped_diagnostics_on_http_reuse_and_transfer() {
     let fixture = Fixture::start(false).await;
     fixture.add_account(&["gpt-test"], false).await;

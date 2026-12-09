@@ -34,6 +34,7 @@ struct Observations {
     models_status: Option<StatusCode>,
     pause_costs: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     pause_models: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    pause_native_handshake: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     response_models: Vec<String>,
     inferences: Vec<Value>,
     inference_status: Option<StatusCode>,
@@ -80,6 +81,8 @@ async fn reply(
         state.lock().unwrap().pause_costs.clone()
     } else if uri.path() == "/models" {
         state.lock().unwrap().pause_models.clone()
+    } else if uri.path() == "/responses" && upgrade.is_ok() {
+        state.lock().unwrap().pause_native_handshake.take()
     } else {
         None
     };

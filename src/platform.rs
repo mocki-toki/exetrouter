@@ -70,7 +70,26 @@ pub(crate) fn inference_payload(
 /// Cross-backend fallback needs self-contained text/tool input, not opaque
 /// state, project-owned files/containers or saved backend history.
 pub(crate) fn transfer_safe(payload: &serde_json::Value) -> bool {
-    transfer_input_safe(&payload["input"]) && payload["conversation"].is_null()
+    replayable_request(payload) && transfer_input_safe(&payload["input"])
+}
+
+fn replayable_request(payload: &serde_json::Value) -> bool {
+    payload["conversation"].is_null()
+        && match &payload["tools"] {
+            serde_json::Value::Null => true,
+            serde_json::Value::Array(tools) => {
+                tools.iter().all(|tool| match tool["type"].as_str() {
+                    Some("file_search") => tool["vector_store_ids"].is_null(),
+                    Some("code_interpreter") => {
+                        let container = &tool["container"];
+                        container.is_null()
+                            || (container.is_object() && container["file_ids"].is_null())
+                    }
+                    _ => true,
+                })
+            }
+            _ => false,
+        }
 }
 
 fn transfer_input_safe(value: &serde_json::Value) -> bool {
@@ -116,7 +135,7 @@ pub(crate) fn replay_reasoning(item: &serde_json::Value) -> Option<&str> {
 /// Only a caller-carried transcript can replace optional provider reasoning.
 /// Checkpoints, saved conversations and project-owned tool references cannot.
 pub(crate) fn replay_safe(payload: &serde_json::Value) -> bool {
-    payload["conversation"].is_null()
+    replayable_request(payload)
         && payload["store"] != true
         && payload["input"].as_array().is_some_and(|items| {
             items.iter().any(|item| item["role"] == "user")

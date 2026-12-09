@@ -208,8 +208,8 @@ running. This is not an OS service installer or supervisor.
 
 - Generation goes directly through OpenCode's native OpenAI Responses provider,
   with `store=false` and portable summary compaction. On stock OpenCode 2.4.2,
-  an eligible legacy session can use native history replay while the router
-  keeps it on its linked account. The plugin does not alter messages or tools,
+  an eligible legacy session can use native history replay after a model change
+  while remaining on the linked account. The plugin does not alter messages or tools,
   start or retry inference, or proxy provider requests.
 - Catalog GETs use the native connection's bearer, refuse redirects, have a
   15-second deadline and a 2 MiB metadata bound. Only model limits, modalities,

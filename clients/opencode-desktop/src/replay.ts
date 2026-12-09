@@ -46,7 +46,7 @@ export async function registerReplay(ctx: Context, baseURL: string, auth: () => 
       const history = await ctx.session.context({ sessionID: event.sessionID })
       const saved = history.find((message) => message.type === "compaction" && message.status === "completed")
       const checkpoint = saved?.type === "compaction" && saved.status === "completed" &&
-        saved.model?.providerID === providerID && saved.model.id === event.model.id
+        saved.model?.providerID === providerID
         ? encryptedCheckpoint(saved.native?.messages) : undefined
       if (!checkpoint) {
         checked.delete(key)

@@ -16,6 +16,7 @@ use std::{sync::Arc, time::Duration};
 // Public OAuth client identifier used by Codex 0.159.3 and OpenCode 2.0.21.
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const ISSUER: &str = "https://auth.openai.com";
+pub(crate) const MIN_ACCESS_VALIDITY_SECONDS: i64 = 60;
 
 #[derive(Serialize, Deserialize)]
 pub struct Credentials {
@@ -225,7 +226,7 @@ pub async fn access(
                 Ok(account)
             })
             .await?;
-        if account.info.expires_at > Utc::now().timestamp() + 60 {
+        if account.info.expires_at > Utc::now().timestamp() + MIN_ACCESS_VALIDITY_SECONDS {
             return Ok(account);
         }
         let id = account.info.id;

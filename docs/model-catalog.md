@@ -59,8 +59,8 @@ Codex 0.160.0 supports live catalog discovery; older clients can use an exported
 
 Responses/compact/Chat accept an optional prompt_cache_key: a nonempty control-free string up to 64 Unicode characters; null means absent. If absent, the first allowed session hint is considered: session_id, session-id, x-session-id, x-session-affinity, up to 256 bytes. Arbitrary client headers are not forwarded upstream.
 
-The key/hint is HMAC-scoped by user and model and sent as 64 hex characters in the upstream body and session headers. Same raw keys from different users/models remain isolated. Token rotation/restart preserves affinity with the same server key; raw client keys are not persisted/logged.
+The upstream body key is a 64-character hexadecimal HMAC scoped by user and request model. Same raw keys from different users/models remain isolated. Token rotation/restart preserves affinity with the same server key; raw client keys are not persisted/logged.
 
 Without a client key/hint the router still generates a stable user/model cache key, while account selection continues by quota/load. Explicit hints use rendezvous hashing as a soft healthy-account preference. Checkpoints and open WS always take precedence.
 
-The first WS request fixes its upstream cache/session key. Continuations may omit it; changing it produces cache_key_changed before inference. A new affinity needs a new connection/full context. Cache affinity does not guarantee hits or subscription quota savings; actual cached counters are measured separately.
+The first request that binds a WebSocket fixes its effective client cache hint and scoped session/thread identities. Later requests may omit the cache key or thread ID (including null); changing either explicit hint produces `cache_key_changed` or `thread_changed` before inference. A model switch keeps the bound session/thread identities and re-scopes the upstream body key to the requested model. A new affinity needs a new connection/full context. Cache affinity does not guarantee hits or subscription quota savings; actual cached counters are measured separately.

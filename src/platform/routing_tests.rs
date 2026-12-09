@@ -899,9 +899,16 @@ async fn native_handshake_quota_fallback_keeps_downstream_ws_and_recovers_platfo
         format!("Bearer {}", api.token).parse().unwrap(),
     );
     let (mut ws, _) = codex_websocket::connect_async(request).await.unwrap();
-    for turn in 0..2 {
-        let mut body = json!({"type":"response.create","model":"gpt-6.1-sol","input":[{"role":"user","content":"synthetic fallback WS context"}]});
-        if turn == 1 {
+    for turn in 0..3 {
+        let mut body = json!({"type":"response.create","model":"gpt-6.1-sol","prompt_cache_key":"accepted-fallback-cache","input":[{"role":"user","content":"synthetic fallback WS context"}]});
+        if turn == 0 {
+            // The rejected first request must not fix the downstream cache key.
+            body["prompt_cache_key"] = json!("rejected-fallback-cache");
+            body["input"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"compaction_trigger"}));
+        } else if turn == 2 {
             body["previous_response_id"] = json!("resp_platform_1");
         }
         ws.send(Message::Text(body.to_string().into()))
@@ -917,10 +924,28 @@ async fn native_handshake_quota_fallback_keeps_downstream_ws_and_recovers_platfo
                 continue;
             }
             let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if turn == 0 {
+                assert_eq!(event["error"]["code"], "unsupported_parameter", "{event}");
+                break;
+            }
             assert_ne!(event["type"], "error", "{event}");
             if event["type"] == "response.completed" {
                 break;
             }
+        }
+        if turn == 0 {
+            assert!(mock.state.lock().unwrap().inferences.is_empty());
+            let rows = db
+                .call(|conn| {
+                    Ok(
+                        conn.query_row("SELECT COUNT(*) FROM usage_events", [], |row| {
+                            row.get::<_, i64>(0)
+                        })?,
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(rows, 0);
         }
     }
     ws.close(None).await.unwrap();
@@ -938,10 +963,143 @@ async fn native_handshake_quota_fallback_keeps_downstream_ws_and_recovers_platfo
 }
 
 #[tokio::test]
+async fn existing_http_chat_can_switch_to_a_platform_model() {
+    let (dir, db, mock, upstream) = fixture().await;
+    mock.state.lock().unwrap().native_success = true;
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
+    let api = Api::open(&dir, &db, upstream).await;
+    let original = json!({"role":"user","content":"original visible text"});
+    let reply = api
+        .post(
+            "responses",
+            &json!({"model":"gpt-6.1-sol","input":[original]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let parent = reply.headers()["x-exetrouter-account"].clone();
+    let reply = reply.json::<Value>().await.unwrap();
+    let mut input = vec![original.clone()];
+    input.extend(reply["output"].as_array().unwrap().iter().cloned());
+    input.push(json!({"role":"user","content":"continue on Platform"}));
+    let body = json!({"model":"gpt-6-astra","input":input});
+    let migrated = api.post("responses", &body).send().await.unwrap();
+    assert_eq!(migrated.status(), StatusCode::OK);
+    assert_eq!(migrated.headers()["x-exetrouter-resource"], "platform");
+    assert_eq!(migrated.headers()["x-exetrouter-account"], parent);
+
+    let checkpoint =
+        affinity::issue("legacy-checkpoint", affinity::Kind::Content, &[7; 32], 1, 1).unwrap();
+    let chat = "a".repeat(64);
+    let encrypted = json!({"model":"gpt-6-astra","input":[original,{"type":"compaction","encrypted_content":checkpoint}]});
+    let blocked = api.post("responses", &encrypted).send().await.unwrap();
+    assert!(!blocked.status().is_success());
+    let exchanged = api
+        .post(
+            "responses/replay",
+            &json!({"model":"gpt-6-astra","chat":chat,"checkpoint":checkpoint}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exchanged.status(), StatusCode::NO_CONTENT);
+    let rebuilt = api
+        .post(
+            "responses",
+            &json!({"model":"gpt-6-astra","input":[original]}),
+        )
+        .header("x-exetrouter-replay-chat", chat)
+        .header(
+            "x-exetrouter-replay-ticket",
+            exchanged.headers()["x-exetrouter-replay-ticket"].clone(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.status(), StatusCode::OK);
+    assert_eq!(rebuilt.headers()["x-exetrouter-account"], parent);
+    let state = mock.state.lock().unwrap();
+    assert_eq!(state.native_inputs.len(), 1);
+    assert_eq!(state.inferences.len(), 2);
+    let replay = state.inferences[0]["input"].to_string();
+    assert!(replay.contains("original visible text") && replay.contains("synthetic Codex output"));
+    assert!(!replay.contains("codex-reasoning-fixture"));
+}
+
+#[tokio::test]
+async fn owned_resource_switches_cannot_bypass_backoff_or_missing_credentials() {
+    let (_dir, db, mock, upstream) = fixture().await;
+    db.call(|conn| {
+        Resources::Both.set(conn)?;
+        let now = chrono::Utc::now().timestamp();
+        let generation: i64 = conn.query_row(
+            "SELECT generation FROM oauth_accounts WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        let order = crate::health::next(conn)?;
+        crate::health::failure(
+            conn,
+            (1, generation),
+            crate::health::Scope::Responses,
+            order,
+            "transport",
+            Some(now + 60),
+            now,
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        upstream.select_replay("gpt-6-astra", 1).await,
+        Err(SelectError::Backoff(_))
+    ));
+    assert!(matches!(
+        upstream
+            .select_continuation("gpt-6-astra", None, Some(1))
+            .await,
+        Err(SelectError::Backoff(_))
+    ));
+    db.call(|conn| {
+        let now = chrono::Utc::now().timestamp();
+        conn.execute("DELETE FROM oauth_health", [])?;
+        conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(1,'secondary',25,10080,?1,?2,1)", params![now + 86400, now])?;
+        let generation: i64 = conn.query_row("SELECT generation FROM platform_routes WHERE id=1", [], |row| row.get(0))?;
+        routes::health(conn, -1, generation, 1, Some(crate::health::Rejection::Temporary), Some(now + 60), now)?;
+        Ok(())
+    }).await.unwrap();
+    assert!(matches!(
+        upstream
+            .select_continuation("gpt-6.1-sol", None, Some(-1))
+            .await,
+        Err(SelectError::Backoff(_))
+    ));
+    assert!(upstream
+        .replay_replacement("gpt-6.1-sol", -1)
+        .await
+        .is_none());
+    db.call(|conn| {
+        conn.execute("UPDATE platform_working_keys SET state='inactive'", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(upstream
+        .select_continuation("gpt-6.1-sol", None, Some(-1))
+        .await
+        .is_err());
+    assert!(mock.state.lock().unwrap().inferences.is_empty());
+}
+
+#[tokio::test]
 async fn existing_chat_uses_its_linked_project_and_returns_to_recovered_codex() {
     use codex_websocket::tungstenite::{client::IntoClientRequest, Message};
     use futures_util::{SinkExt, StreamExt};
-    for platform_only in [false, true] {
+    let shared = "gpt-6.1-sol";
+    for (platform_only, platform_model) in [(false, shared), (true, shared), (false, "gpt-6-astra")]
+    {
         let (dir, db, mock, upstream) = fixture().await;
         mock.state.lock().unwrap().native_success = true;
         db.call(|conn| Resources::Both.set(conn)).await.unwrap();
@@ -968,7 +1126,8 @@ async fn existing_chat_uses_its_linked_project_and_returns_to_recovered_codex() 
             if step != 0 {
                 full.extend(input.clone());
             }
-            let body = json!({"type":"response.create","model":"gpt-6.1-sol","store":false,"input":input,"previous_response_id":previous});
+            let model = if step == 1 { platform_model } else { shared };
+            let body = json!({"type":"response.create","model":model,"store":false,"input":input,"previous_response_id":previous});
             socket
                 .send(Message::Text(body.to_string().into()))
                 .await
@@ -993,15 +1152,17 @@ async fn existing_chat_uses_its_linked_project_and_returns_to_recovered_codex() 
                 full.extend(response["output"].as_array().unwrap().iter().cloned());
             }
             if step == 0 {
-                exhausted(&db).await;
                 if platform_only {
                     db.call(|conn| Resources::Platform.set(conn)).await.unwrap();
+                } else if platform_model == shared {
+                    exhausted(&db).await;
                 }
             }
             if step == 1 {
                 db.call(|conn| {
                     Resources::Both.set(conn)?;
-                    conn.execute("UPDATE oauth_quota_windows SET used_percent=25,observed_at=?1 WHERE account_id=1", [chrono::Utc::now().timestamp()])?;
+                    let now = chrono::Utc::now().timestamp();
+                    conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(1,'secondary',25,10080,?1,?2,2) ON CONFLICT(account_id,kind) DO UPDATE SET used_percent=25,observed_at=?2,request_order=2", params![now+86400,now])?;
                     Ok(())
                 }).await.unwrap();
             }
@@ -1009,7 +1170,7 @@ async fn existing_chat_uses_its_linked_project_and_returns_to_recovered_codex() 
         socket.close(None).await.unwrap();
         // A full resend after reconnect may still carry reasoning from both resources.
         let reply = api
-            .post("responses", &json!({"model":"gpt-6.1-sol","input":full}))
+            .post("responses", &json!({"model":shared,"input":full}))
             .send()
             .await
             .unwrap();
@@ -1066,6 +1227,21 @@ async fn replay_ticket_preserves_parent_and_cache_key_on_http_and_ws() {
     assert_eq!(rebuild.status(), StatusCode::NO_CONTENT);
     assert!(rebuild.headers().contains_key("x-exetrouter-replay-ticket"));
     assert_eq!(mock.state.lock().unwrap().native_inputs.len(), 1);
+    db.call(|conn| Resources::Platform.set(conn)).await.unwrap();
+    let switched = api.post("responses/replay", &scope).send().await.unwrap();
+    assert_eq!(switched.status(), StatusCode::NO_CONTENT);
+    let ticket = switched.headers()["x-exetrouter-replay-ticket"].clone();
+    let replay = api
+        .post("responses", &body)
+        .header("x-exetrouter-replay-chat", &chat)
+        .header("x-exetrouter-replay-ticket", ticket)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()["x-exetrouter-resource"], "platform");
+    assert_eq!(replay.headers()["x-exetrouter-account"], parent);
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
     exhausted(&db).await;
     let foreign = affinity::issue(
         "foreign-checkpoint",
@@ -1098,7 +1274,7 @@ async fn replay_ticket_preserves_parent_and_cache_key_on_http_and_ws() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert!(mock.state.lock().unwrap().inferences.is_empty());
+    assert_eq!(mock.state.lock().unwrap().inferences.len(), 1);
 
     let mut request = (api.base.replace("http://", "ws://") + "/v1/responses")
         .into_client_request()
@@ -1164,7 +1340,7 @@ async fn replay_ticket_preserves_parent_and_cache_key_on_http_and_ws() {
     assert_eq!(reply.headers()["x-exetrouter-account"], parent);
     assert_eq!(reply.json::<Value>().await.unwrap()["id"], "resp_native_3");
     let state = mock.state.lock().unwrap();
-    assert_eq!(state.inferences.len(), 2);
+    assert_eq!(state.inferences.len(), 3);
     assert_eq!(state.native_inputs.len(), 3);
     let original = &state.native_inputs[0]["prompt_cache_key"];
     assert!(original.as_str().is_some());
@@ -1215,6 +1391,321 @@ async fn unsupported_platform_trigger_is_rejected_before_inference_on_http_and_w
         .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn unsupported_platform_trigger_keeps_existing_native_websocket_binding() {
+    use codex_websocket::tungstenite::{client::IntoClientRequest, Message};
+    use futures_util::{SinkExt, StreamExt};
+    let (dir, db, mock, upstream) = fixture().await;
+    mock.state.lock().unwrap().native_success = true;
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
+    let api = Api::open(&dir, &db, upstream).await;
+    let mut request = (api.base.replace("http://", "ws://") + "/v1/responses")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", api.token).parse().unwrap(),
+    );
+    let (mut socket, _) = codex_websocket::connect_async(request).await.unwrap();
+    let codex = json!({"type":"response.create","model":"gpt-6.1-sol","input":[{"role":"user","content":"synthetic continuation"}]});
+    let mut platform = codex.clone();
+    platform["model"] = json!("gpt-6-astra");
+    platform["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"compaction_trigger"}));
+    let mut continuation = codex.clone();
+    continuation["previous_response_id"] = json!("resp_native_1");
+    platform["previous_response_id"] = continuation["previous_response_id"].clone();
+    for (body, expected) in [
+        (codex, "resp_native_1"),
+        (platform, "unsupported_parameter"),
+        (continuation, "resp_native_2"),
+    ] {
+        socket
+            .send(Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let message = socket.next().await.unwrap().unwrap();
+                if let Ok(text) = message.to_text() {
+                    let event: Value = serde_json::from_str(text).unwrap();
+                    match event["type"].as_str() {
+                        Some("response.completed") => {
+                            assert_eq!(event["response"]["id"], expected);
+                            break;
+                        }
+                        Some("error") => {
+                            assert_eq!(event["error"]["code"], expected);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    socket.close(None).await.unwrap();
+    let rows = db
+        .call(|conn| {
+            Ok(
+                conn.query_row("SELECT COUNT(*) FROM usage_events", [], |row| {
+                    row.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows, 2);
+    let observed = mock.state.lock().unwrap();
+    assert!(observed.inferences.is_empty());
+    assert_eq!(
+        observed.native_inferences, 1,
+        "the original native socket stayed open"
+    );
+    assert_eq!(observed.native_inputs.len(), 2);
+    assert_eq!(
+        observed.native_inputs[1]["previous_response_id"],
+        "resp_native_1"
+    );
+}
+
+#[tokio::test]
+async fn owned_platform_model_switch_requires_exhaustion_across_the_codex_pool() {
+    let (dir, db, mock, upstream) = fixture().await;
+    db.call(|conn| {
+        crate::oauth::save(conn, &Vault::new([7; 32]), "second-synthetic-account", &crate::oauth::Credentials {
+            access_token: "synthetic-access".into(), refresh_token: "synthetic-refresh".into(),
+        }, 9999999999)?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute("INSERT INTO oauth_models(account_id,model,display_name,metadata) SELECT 2,model,display_name,metadata FROM oauth_models WHERE account_id=1", [])?;
+        conn.execute("UPDATE oauth_accounts SET catalog_updated_at=?1 WHERE id=2", [now])?;
+        conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(2,'secondary',25,10080,?1,?2,1)", params![now + 86400, now])?;
+        Resources::Both.set(conn)
+    }).await.unwrap();
+    exhausted(&db).await;
+    let api = Api::open(&dir, &db, upstream).await;
+    let mut socket = response_socket(&api, &[]).await;
+    let platform_only = json!({"type":"response.create","model":"gpt-6-astra","input":[{"role":"user","content":"Platform-only fixture"}]});
+    send_response_frame(&mut socket, &platform_only).await;
+    let initial = response_terminal(&mut socket).await;
+    assert_eq!(initial["response"]["id"], "resp_platform_1");
+
+    let mut shared = platform_only.clone();
+    shared["model"] = json!("gpt-6.1-sol");
+    for stale in [false, true] {
+        if stale {
+            // Even recorded exhaustion cannot substitute for a fresh catalog.
+            db.call(|conn| {
+                conn.execute(
+                    "UPDATE oauth_quota_windows SET used_percent=100 WHERE account_id=2",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE oauth_accounts SET catalog_updated_at=0 WHERE id=2",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        send_response_frame(&mut socket, &shared).await;
+        assert_eq!(
+            response_terminal(&mut socket).await["error"]["code"],
+            "model_not_found"
+        );
+    }
+    assert_eq!(mock.state.lock().unwrap().inferences.len(), 1);
+
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE oauth_accounts SET catalog_updated_at=?1 WHERE id=2",
+            [chrono::Utc::now().timestamp()],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let chat = "b".repeat(64);
+    let checkpoint = &initial["response"]["output"][0]["encrypted_content"];
+    let reply = api
+        .post(
+            "responses/replay",
+            &json!({"chat":chat,"model":shared["model"],"checkpoint":checkpoint}),
+        )
+        .header("x-exetrouter-replay-mode", "rebuild")
+        .send()
+        .await
+        .unwrap();
+    let ticket = reply.headers()["x-exetrouter-replay-ticket"]
+        .to_str()
+        .unwrap();
+    send_response_frame(&mut socket, &shared).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["response"]["id"],
+        "resp_platform_2"
+    );
+
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE oauth_quota_windows SET used_percent=25 WHERE account_id=2",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let mut owned = shared.clone();
+    owned["input"][0] = initial["response"]["output"][0].clone();
+    owned.as_object_mut().unwrap().remove("type");
+    assert_eq!(
+        api.post("responses", &owned).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let mut replay = response_socket(
+        &api,
+        &[
+            ("x-exetrouter-replay-chat", &chat),
+            ("x-exetrouter-replay-ticket", ticket),
+        ],
+    )
+    .await;
+    send_response_frame(&mut replay, &shared).await;
+    assert_eq!(
+        response_terminal(&mut replay).await["error"]["code"],
+        "model_not_found"
+    );
+
+    // The existing Platform binding has a known model, and may continue it.
+    shared["previous_response_id"] = json!("resp_platform_2");
+    send_response_frame(&mut socket, &shared).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["response"]["id"],
+        "resp_platform_3"
+    );
+    db.call(|conn| {
+        let rows: i64 =
+            conn.query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))?;
+        assert_eq!(rows, 3);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let observed = mock.state.lock().unwrap();
+    assert_eq!(observed.inferences.len(), 3);
+    assert_eq!(observed.native_inferences, 0);
+}
+
+#[tokio::test]
+async fn final_replacement_backoff_keeps_the_original_platform_socket_binding() {
+    let (dir, db, mock, upstream) = fixture().await;
+    mock.state.lock().unwrap().native_success = true;
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
+    let api = Api::open(&dir, &db, upstream).await;
+    let mut socket = response_socket(&api, &[]).await;
+    let mut original = json!({"type":"response.create","model":"gpt-6-astra","input":[{"role":"user","content":"Original binding fixture"}]});
+    send_response_frame(&mut socket, &original).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["response"]["id"],
+        "resp_platform_1"
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    mock.state.lock().unwrap().pause_native_handshake = Some((entered.clone(), release.clone()));
+    db.call(|conn| {
+        let now = chrono::Utc::now().timestamp();
+        conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(1,'secondary',25,10080,?1,?2,1)", params![now + 86400, now])?;
+        Ok(())
+    }).await.unwrap();
+    let mut candidate = original.clone();
+    candidate["model"] = json!("gpt-6.1-sol");
+    send_response_frame(&mut socket, &candidate).await;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    db.call(|conn| {
+        let now = chrono::Utc::now().timestamp();
+        conn.execute("INSERT INTO oauth_health(account_id,scope,generation,failures,retry_at,reason,last_order) SELECT id,'responses',generation,1,?1,'transport',99 FROM oauth_accounts WHERE id=1", [now + 120])?;
+        Ok(())
+    }).await.unwrap();
+    release.notify_one();
+    assert_eq!(
+        response_terminal(&mut socket).await["error"]["code"],
+        "upstream_backoff"
+    );
+
+    original["previous_response_id"] = json!("resp_platform_1");
+    send_response_frame(&mut socket, &original).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["response"]["id"],
+        "resp_platform_2"
+    );
+    db.call(|conn| {
+        let rows: i64 =
+            conn.query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))?;
+        assert_eq!(rows, 2);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let observed = mock.state.lock().unwrap();
+    assert_eq!(observed.native_inferences, 1);
+    assert!(observed.native_inputs.is_empty());
+    assert_eq!(observed.inferences.len(), 2);
+}
+
+type TestWebSocket =
+    codex_websocket::WebSocketStream<codex_websocket::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn response_socket(api: &Api, headers: &[(&str, &str)]) -> TestWebSocket {
+    use codex_websocket::tungstenite::client::IntoClientRequest;
+    let mut request = (api.base.replace("http://", "ws://") + "/v1/responses")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", api.token).parse().unwrap(),
+    );
+    for &(name, value) in headers {
+        request.headers_mut().insert(
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            value.parse().unwrap(),
+        );
+    }
+    codex_websocket::connect_async(request).await.unwrap().0
+}
+
+async fn send_response_frame(socket: &mut TestWebSocket, value: &Value) {
+    use futures_util::SinkExt;
+    socket
+        .send(codex_websocket::tungstenite::Message::Text(
+            value.to_string().into(),
+        ))
+        .await
+        .unwrap();
+}
+
+async fn response_terminal(socket: &mut TestWebSocket) -> Value {
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let frame = socket.next().await.unwrap().unwrap();
+            if let Ok(text) = frame.to_text() {
+                let event: Value = serde_json::from_str(text).unwrap();
+                if matches!(event["type"].as_str(), Some("response.completed" | "error")) {
+                    return event;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -1403,5 +1894,453 @@ fn platform_adaptation_never_drops_context_and_cross_backend_checks_ignore_tool_
         let payload = json!({"input":[item]});
         assert!(!transfer_safe(&payload));
     }
+    for tool in [
+        json!({"type":"file_search","vector_store_ids":["vs_fixture"]}),
+        json!({"type":"code_interpreter","container":"cntr_fixture"}),
+        json!({"type":"code_interpreter","container":{"type":"auto","file_ids":["file_fixture"]}}),
+    ] {
+        let mut payload = body.clone();
+        payload["tools"] = json!([tool]);
+        assert!(!transfer_safe(&payload));
+        assert!(!replay_safe(&payload));
+    }
     assert!(inference_payload(&json!({"input":[],"generate":false}), false).is_err());
+}
+
+#[tokio::test]
+async fn owned_cooldown_does_not_hide_backoff_on_either_resource() {
+    let (_dir, db, mock, upstream) = fixture().await;
+    let model = "gpt-6.1-sol";
+    let deadline = db.call(|conn| {
+        Resources::Both.set(conn)?;
+        crate::oauth::save(conn, &Vault::new([7; 32]), "healthy-synthetic-alternative",
+            &crate::oauth::Credentials { access_token: "synthetic-access".into(), refresh_token: "synthetic-refresh".into() }, 9999999999)?;
+        conn.execute("INSERT INTO oauth_models(account_id,model,display_name,metadata) SELECT 2,model,display_name,metadata FROM oauth_models WHERE account_id=1", [])?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute("UPDATE oauth_accounts SET catalog_updated_at=?1", [now])?;
+        conn.execute("UPDATE oauth_accounts SET cooldown_until=?1 WHERE id=1", [now + 120])?;
+        let order = crate::health::next(conn)?;
+        crate::health::failure(conn, (1, 0), crate::health::Scope::Responses, order, "transport", Some(now + 60), now)?;
+        Ok(now + 120)
+    }).await.unwrap();
+    assert_eq!(upstream.select(model).await.unwrap().info.id, 2);
+    for result in [
+        upstream.select_continuation(model, None, Some(1)).await,
+        upstream.select_replay(model, 1).await,
+        upstream
+            .select_after_quota_refusal(model, 1, &[1], false)
+            .await,
+        upstream
+            .select_after_quota_refusal(model, 1, &[1], true)
+            .await,
+    ] {
+        assert!(matches!(result, Err(SelectError::Backoff(until)) if until == deadline));
+    }
+    assert!(upstream.replay_replacement(model, 1).await.is_none());
+
+    db.call(|conn| Resources::Platform.set(conn)).await.unwrap();
+    assert_eq!(upstream.select_replay(model, 1).await.unwrap().info.id, -1);
+    let platform = upstream.account(-1).await.unwrap();
+    let generation = platform.info.generation;
+    let deadline = db.call(move |conn| {
+        Resources::Both.set(conn)?;
+        conn.execute("DELETE FROM oauth_health", [])?;
+        conn.execute("UPDATE oauth_accounts SET cooldown_until=NULL WHERE id=1", [])?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(1,'secondary',25,10080,?1,?2,1)", params![now + 86400, now])?;
+        routes::quota(conn, -1, generation, 1, now + 120)?;
+        routes::health(conn, -1, generation, 2, Some(crate::health::Rejection::Temporary), Some(now + 60), now)?;
+        Ok(now + 120)
+    }).await.unwrap();
+    assert!(
+        matches!(upstream.check_cooldown(&platform).await, Err(SelectError::Backoff(until)) if until == deadline)
+    );
+    for result in [
+        upstream.select_continuation(model, None, Some(-1)).await,
+        upstream.select_replay(model, -1).await,
+        upstream
+            .select_after_quota_refusal(model, -1, &[-1], false)
+            .await,
+        upstream
+            .select_after_quota_refusal(model, -1, &[-1], true)
+            .await,
+    ] {
+        assert!(matches!(result, Err(SelectError::Backoff(until)) if until == deadline));
+    }
+    assert!(upstream.replay_replacement(model, -1).await.is_none());
+    db.call(|conn| Resources::Codex.set(conn)).await.unwrap();
+    assert_eq!(upstream.select_replay(model, -1).await.unwrap().info.id, 1);
+    let state = mock.state.lock().unwrap();
+    assert!(state.inferences.is_empty());
+    assert_eq!(state.native_inferences, 0);
+}
+
+#[tokio::test]
+async fn replay_exchange_refreshes_stale_catalogs_without_rotating_oauth() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (dir, db, mock, _) = fixture().await;
+    let model = "gpt-6-astra";
+    let descriptor = db
+        .call(move |conn| {
+            Resources::Both.set(conn)?;
+            crate::oauth::save(
+                conn,
+                &Vault::new([7; 32]),
+                "stale-synthetic-competitor",
+                &crate::oauth::Credentials {
+                    access_token: "synthetic-competitor".into(),
+                    refresh_token: "synthetic-refresh".into(),
+                },
+                9999999999,
+            )?;
+            let model = routes::models(conn, -1, chrono::Utc::now().timestamp())?
+                .into_iter()
+                .find(|entry| entry.id == model)
+                .unwrap();
+            Ok(model.metadata.unwrap())
+        })
+        .await
+        .unwrap();
+    // Missing/stale evidence, a newly proven competitor, then a proven absence.
+    let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        (StatusCode::UNAUTHORIZED, json!({})),
+        (StatusCode::OK, json!({"models": [descriptor]})),
+        (StatusCode::OK, json!({"models": []})),
+    ])));
+    let pending = replies.clone();
+    let rotations = Arc::new(AtomicUsize::new(0));
+    let token_requests = rotations.clone();
+    let router = axum::Router::new()
+        .route(
+            "/models",
+            axum::routing::get(move |headers: HeaderMap| {
+                let pending = pending.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer synthetic-competitor");
+                    let (status, reply) = pending.lock().unwrap().pop_front().unwrap();
+                    (status, Json(reply))
+                }
+            }),
+        )
+        .route(
+            "/oauth/token",
+            axum::routing::post(move || {
+                let token_requests = token_requests.clone();
+                async move {
+                    token_requests.fetch_add(1, Ordering::Relaxed);
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error":"invalid_grant"})),
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let config = Config::new(base.clone(), base, true)
+        .unwrap()
+        .mock_platform(&mock.base)
+        .unwrap();
+    let upstream = Arc::new(Upstream::new(db.clone(), [7; 32], config).unwrap());
+    let api = Api::open(&dir, &db, upstream.clone()).await;
+    let checkpoint = affinity::issue(
+        "synthetic-checkpoint",
+        affinity::Kind::Content,
+        &[7; 32],
+        1,
+        1,
+    )
+    .unwrap();
+    let request = json!({"model":model,"chat":"a".repeat(64),"checkpoint":checkpoint});
+    let now = chrono::Utc::now().timestamp();
+    for (expires_at, remaining, enabled, eligible) in [
+        // Expired or too close to expiry: neither /models nor /oauth/token.
+        (now - 60, 3, true, false),
+        (now + 30, 3, true, false),
+        (9999999999, 2, true, false),
+        (9999999999, 1, true, false),
+        (9999999999, 1, false, true),
+        (9999999999, 0, true, true),
+    ] {
+        db.call(move |conn| {
+            conn.execute("DELETE FROM oauth_health WHERE account_id=2", [])?;
+            conn.execute("DELETE FROM oauth_auth_rejections WHERE account_id=2", [])?;
+            conn.execute(
+                "UPDATE oauth_accounts SET catalog_updated_at=NULL, expires_at=?1 WHERE id=2",
+                [expires_at],
+            )?;
+            crate::account_preferences::set_policy(conn, 2, Some(enabled), None, None)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let reply = api.post("responses/replay", &request).send().await.unwrap();
+        assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            reply.headers().contains_key("x-exetrouter-replay-ticket"),
+            eligible
+        );
+        assert_eq!(replies.lock().unwrap().len(), remaining);
+        assert_eq!(rotations.load(Ordering::Relaxed), 0);
+    }
+    assert_eq!(
+        upstream
+            .select_continuation(model, None, Some(1))
+            .await
+            .unwrap()
+            .info
+            .id,
+        -1
+    );
+    server.abort();
+    let state = mock.state.lock().unwrap();
+    assert_eq!(state.native_inferences, 0);
+    assert!(state.inferences.is_empty());
+}
+
+#[tokio::test]
+async fn owned_platform_cooldown_and_quota_retry_require_the_linked_codex_parent() {
+    let (_dir, db, mock, upstream) = fixture().await;
+    let deadline = db.call(|conn| {
+        Resources::Both.set(conn)?;
+        crate::oauth::save(conn, &Vault::new([7; 32]), "unrelated-synthetic-account",
+            &crate::oauth::Credentials { access_token: "synthetic-access".into(), refresh_token: "synthetic-refresh".into() }, 9999999999)?;
+        conn.execute("INSERT INTO oauth_models(account_id,model,display_name,metadata) SELECT 2,model,display_name,metadata FROM oauth_models WHERE account_id=1", [])?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute("UPDATE oauth_accounts SET catalog_updated_at=?1", [now])?;
+        conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(2,'secondary',25,10080,?1,?2,1)", params![now + 86400, now])?;
+        routes::quota(conn, -1, 1, 1, now + 120)?;
+        Ok(now + 120)
+    }).await.unwrap();
+    let model = "gpt-6.1-sol";
+    for stale in [false, true] {
+        if stale {
+            db.call(|conn| {
+                let now = chrono::Utc::now().timestamp();
+                conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(1,'secondary',25,10080,?1,?2,1)", params![now + 86400, now - 60])?;
+                Ok(())
+            }).await.unwrap();
+        }
+        assert!(matches!(
+            upstream.select_continuation(model, None, Some(-1)).await,
+            Err(SelectError::Cooldown(until)) if until == deadline
+        ));
+        assert!(upstream
+            .select_after_quota_refusal(model, -1, &[-1], false)
+            .await
+            .is_err());
+    }
+
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE oauth_quota_windows SET observed_at=?1 WHERE account_id=1",
+            [chrono::Utc::now().timestamp()],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    for result in [
+        upstream.select_continuation(model, None, Some(-1)).await,
+        upstream
+            .select_after_quota_refusal(model, -1, &[-1], false)
+            .await,
+    ] {
+        assert_eq!(result.unwrap().info.id, 1);
+    }
+    assert!(upstream
+        .select_after_quota_refusal(model, 1, &[-1, 1], false)
+        .await
+        .is_err());
+
+    db.call(|conn| {
+        conn.execute("DELETE FROM oauth_quota_windows WHERE account_id=1", [])?;
+        Resources::Codex.set(conn)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        upstream
+            .select_continuation(model, None, Some(-1))
+            .await
+            .unwrap()
+            .info
+            .id,
+        1
+    );
+    db.call(|conn| crate::account_preferences::set_policy(conn, 1, Some(false), None, None))
+        .await
+        .unwrap();
+    assert!(matches!(
+        upstream.select_continuation(model, None, Some(-1)).await,
+        Err(SelectError::UpstreamUnavailable)
+    ));
+    let state = mock.state.lock().unwrap();
+    assert!(state.inferences.is_empty());
+    assert_eq!(state.native_inferences, 0);
+}
+
+#[tokio::test]
+async fn platform_rebuild_ticket_requires_current_pool_evidence_without_inference() {
+    let (dir, db, mock, upstream) = fixture().await;
+    let model = "gpt-6.1-sol";
+    let checkpoint = affinity::issue(
+        "project-checkpoint",
+        affinity::Kind::Content,
+        &[7; 32],
+        1,
+        -1,
+    )
+    .unwrap();
+    let request = json!({"chat":"a".repeat(64), "model":model, "checkpoint":checkpoint});
+    let api = Api::open(&dir, &db, upstream).await;
+    exhausted(&db).await;
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
+    for (catalog_stale, quota_exhausted, eligible) in [
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
+        db.call(move |conn| {
+            let now = chrono::Utc::now().timestamp();
+            conn.execute(
+                "UPDATE oauth_accounts SET catalog_updated_at=?1 WHERE id=1",
+                [if catalog_stale { 0 } else { now }],
+            )?;
+            // Stale positive quota cannot authorize returning to the parent or staying on Platform.
+            conn.execute(
+                "UPDATE oauth_quota_windows SET used_percent=?1, observed_at=?2 WHERE account_id=1",
+                params![
+                    if quota_exhausted { 100 } else { 25 },
+                    if quota_exhausted { now } else { now - 60 }
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let response = api
+            .post("responses/replay", &request)
+            .header("x-exetrouter-replay-mode", "rebuild")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .contains_key("x-exetrouter-replay-ticket"),
+            eligible
+        );
+    }
+    let state = mock.state.lock().unwrap();
+    assert!(state.inferences.is_empty());
+    assert_eq!(state.native_inferences, 0);
+}
+
+#[tokio::test]
+async fn confirmed_platform_quota_refusal_is_preserved_when_parent_quota_becomes_unknown() {
+    let (dir, db, mock, _) = fixture().await;
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
+    exhausted(&db).await;
+    let router = Router::new()
+        .route(
+            "/responses",
+            axum::routing::post(
+                |HttpState(db): HttpState<crate::store::Database>| async move {
+                    // Evidence available at admission can change before retry selection.
+                    db.call(|conn| {
+                        conn.execute("DELETE FROM oauth_quota_windows WHERE account_id=1", [])?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "39")],
+                        Json(json!({"error":{"code":"rate_limit_exceeded"}})),
+                    )
+                },
+            ),
+        )
+        .with_state(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let platform = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let config = Config::new(mock.base.clone(), mock.base.clone(), true)
+        .unwrap()
+        .mock_platform(&platform)
+        .unwrap();
+    let upstream = Arc::new(Upstream::new(db.clone(), [7; 32], config).unwrap());
+    let api = Api::open(&dir, &db, upstream).await;
+    let proof =
+        affinity::issue("project-context", affinity::Kind::Content, &[7; 32], 1, -1).unwrap();
+    let input = json!([
+        {"type":"reasoning", "summary":[], "encrypted_content":proof},
+        {"role":"user", "content":"synthetic continuation"},
+    ]);
+    let response = api
+        .post("responses", &json!({"model":"gpt-6.1-sol", "input":input}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["retry-after"], "39");
+    assert_eq!(mock.state.lock().unwrap().native_inferences, 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn failed_sent_write_keeps_the_original_platform_socket_binding() {
+    let (dir, db, mock, upstream) = fixture().await;
+    mock.state.lock().unwrap().native_success = true;
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
+    let api = Api::open(&dir, &db, upstream).await;
+    let mut socket = response_socket(&api, &[]).await;
+    let mut original = json!({"type":"response.create","model":"gpt-6-astra","input":[{"role":"user","content":"original binding fixture"}]});
+    send_response_frame(&mut socket, &original).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["response"]["id"],
+        "resp_platform_1"
+    );
+
+    db.call(|conn| {
+        let now = chrono::Utc::now().timestamp();
+        conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(1,'secondary',25,10080,?1,?2,1)", params![now + 86400, now])?;
+        conn.execute_batch("CREATE TEMP TRIGGER fail_candidate_sent BEFORE UPDATE OF status ON usage_events
+            WHEN NEW.status='sent' AND NEW.model='gpt-6.1-sol'
+            BEGIN SELECT RAISE(ABORT, 'synthetic sent write failure'); END;")?;
+        Ok(())
+    }).await.unwrap();
+    let mut candidate = original.clone();
+    candidate["model"] = json!("gpt-6.1-sol");
+    send_response_frame(&mut socket, &candidate).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["error"]["code"],
+        "storage_unavailable"
+    );
+
+    original["previous_response_id"] = json!("resp_platform_1");
+    send_response_frame(&mut socket, &original).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["response"]["id"],
+        "resp_platform_2"
+    );
+    db.call(|conn| {
+        let row: (String, Option<i64>, Option<i64>) = conn.query_row(
+            "SELECT status,input_tokens,output_tokens FROM usage_events WHERE model='gpt-6.1-sol'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(row, ("storage_error".into(), None, None));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let observed = mock.state.lock().unwrap();
+    assert_eq!(observed.native_inferences, 1, "candidate handshake only");
+    assert!(observed.native_inputs.is_empty());
+    assert_eq!(observed.inferences.len(), 2);
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     affinity, chat,
     oauth::Account,
-    upstream::{ResponsesConnection, SseDecoder, SseFrame, Upstream, UpstreamSocket},
+    upstream::{ResponsesConnection, SelectError, SseDecoder, SseFrame, Upstream, UpstreamSocket},
     usage::{self, Counters, RequestOutcome, RequestRecord},
 };
 use axum::{
@@ -255,7 +255,148 @@ struct WsRequestDiagnostics<'a> {
     liveness: &'a WsLiveness,
 }
 
+// A known, same-model Platform binding retains its affinity, while an owned
+// switch must establish eligibility from the complete native inventory.
+#[derive(Clone, Copy)]
+enum PlatformAdmission {
+    Ordinary,
+    Linked,
+    Bound,
+}
+
+struct Admission {
+    account_id: i64,
+    generation: i64,
+    model: String,
+    vault: crate::oauth::Vault,
+    platform: PlatformAdmission,
+    sources: [Option<i64>; 2],
+}
+
+#[derive(Debug)]
+enum AdmissionError {
+    Storage,
+    Target(SelectError),
+    Source(SelectError),
+}
+
+impl Admission {
+    fn check(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<std::result::Result<(), AdmissionError>> {
+        let now = chrono::Utc::now().timestamp();
+        let id = self.account_id;
+        let generation = self.generation;
+        for source in self.sources.into_iter().flatten() {
+            if let Err(failure) = crate::upstream::migration_source(conn, &self.vault, source, now)?
+            {
+                return Ok(Err(AdmissionError::Source(failure)));
+            }
+        }
+        if !crate::upstream::account_enabled(conn, id)? {
+            return Ok(Err(AdmissionError::Target(
+                SelectError::UpstreamUnavailable,
+            )));
+        }
+        let (cooldown, health) = if id < 0 {
+            let Ok(current) = crate::platform::routes::account(conn, &self.vault, id, now) else {
+                return Ok(Err(AdmissionError::Target(
+                    SelectError::UpstreamUnavailable,
+                )));
+            };
+            if current.info.generation != generation {
+                return Ok(Err(AdmissionError::Target(
+                    SelectError::UpstreamUnavailable,
+                )));
+            }
+            (current.info.cooldown_until, current.info.health_until)
+        } else {
+            let current: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_accounts WHERE id=?1 AND generation=?2 AND state='active')", rusqlite::params![id, generation], |row| row.get(0))?;
+            if !current {
+                return Ok(Err(AdmissionError::Target(
+                    SelectError::UpstreamUnavailable,
+                )));
+            }
+            (
+                crate::quota::blocked_until(conn, id, now)?,
+                crate::health::paused(conn, id, now)?,
+            )
+        };
+        if let Some(failure) = crate::upstream::owned_pause(cooldown, health) {
+            return Ok(Err(AdmissionError::Target(failure)));
+        }
+        if id < 0 {
+            use crate::platform::routes;
+            let permitted = match self.platform {
+                PlatformAdmission::Ordinary => routes::fallback_eligible(conn, &self.model, now)?,
+                PlatformAdmission::Linked => {
+                    routes::linked_platform_eligible(conn, &self.model, now, false)?
+                }
+                PlatformAdmission::Bound => {
+                    crate::platform::Policy::read(conn)?.platform_model(conn, &self.model, now)?
+                }
+            };
+            if !permitted {
+                return Ok(Err(AdmissionError::Target(SelectError::ModelUnavailable)));
+            }
+        }
+        Ok(Ok(()))
+    }
+}
+
+impl AdmissionError {
+    fn response(&self, id: &RequestId) -> Response {
+        match self {
+            Self::Storage => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "request storage unavailable",
+            ),
+            Self::Target(SelectError::Cooldown(until)) => cooldown_error(*until),
+            Self::Target(SelectError::Backoff(until))
+            | Self::Source(SelectError::Backoff(until)) => backoff_error(*until, id),
+            Self::Target(SelectError::ModelUnavailable) => error(
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+                PLATFORM_MODEL_UNAVAILABLE,
+            ),
+            Self::Target(_) => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upstream_unavailable",
+                "selected account unavailable",
+            ),
+            Self::Source(_) => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upstream_unavailable",
+                "source account unavailable for context transfer",
+            ),
+        }
+    }
+
+    fn frame(self) -> String {
+        match self {
+            Self::Storage => ws_error("storage_unavailable", "request storage unavailable"),
+            Self::Target(SelectError::Cooldown(until)) => cooldown_frame(until).to_string(),
+            Self::Target(SelectError::Backoff(until)) => backoff_frame(until).to_string(),
+            Self::Target(SelectError::ModelUnavailable) => {
+                ws_error("model_not_found", PLATFORM_MODEL_UNAVAILABLE)
+            }
+            Self::Target(_) => ws_error("upstream_unavailable", "selected account unavailable"),
+            Self::Source(failure) => ws_migration_source_error(failure),
+        }
+    }
+
+    fn usage_status(&self) -> &'static str {
+        match self {
+            Self::Storage => "storage_error",
+            _ => "local_rejected",
+        }
+    }
+}
+
 struct RequestLog {
+    admission: Arc<Admission>,
     db: Database,
     id: String,
     start: Instant,
@@ -433,23 +574,32 @@ impl RequestLog {
         transport: &'static str,
         account: &Account,
         routing: &[Value],
-    ) -> Result<Self> {
+        platform: PlatformAdmission,
+        sources: [Option<i64>; 2],
+    ) -> std::result::Result<Self, AdmissionError> {
         let id = record.request_id.clone();
         let user_id = record.user_id;
+        let admission = Arc::new(Admission {
+            account_id: account.info.id,
+            generation: account.info.generation,
+            model: record.model.clone(),
+            vault: state
+                .upstream
+                .as_ref()
+                .expect("configured upstream")
+                .vault
+                .clone(),
+            platform,
+            sources,
+        });
+        let check = admission.clone();
         let (health_order, observation_account_id) = state
             .db
             .call(move |conn| {
-                let tx = conn.transaction()?;
-                let policy = crate::platform::Policy::read(&tx)?;
-                if !policy.allows(record.account_id)
-                    || (record.account_id < 0
-                        && !policy.platform_model(
-                            &tx,
-                            &record.model,
-                            chrono::Utc::now().timestamp(),
-                        )?)
-                {
-                    return Err("routing resource no longer available".into());
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if let Err(error) = check.check(&tx)? {
+                    return Ok(Err(error));
                 }
                 if record.account_id < 0 {
                     record.account_id = crate::platform::routes::parent(&tx, record.account_id)?;
@@ -460,10 +610,12 @@ impl RequestLog {
                 // limits; usage row IDs are not comparable to that clock.
                 let health_order = crate::health::next(&tx)?;
                 tx.commit()?;
-                Ok((health_order, observation_account_id))
+                Ok(Ok((health_order, observation_account_id)))
             })
-            .await?;
+            .await
+            .map_err(|_| AdmissionError::Storage)??;
         Ok(Self {
+            admission,
             db: state.db.clone(),
             id,
             start: Instant::now(),
@@ -524,16 +676,24 @@ impl RequestLog {
         }
         result
     }
-    async fn sent(&mut self) -> Result<()> {
+    async fn sent(&mut self) -> std::result::Result<(), AdmissionError> {
         if self.account_id < 0 && self.transport != "platform_http_json" {
             self.transport = "platform_http_sse";
         }
         let id = self.id.clone();
         let transport = self.transport;
+        let check = self.admission.clone();
         self.db.call(move |conn| {
-            if conn.execute("UPDATE usage_events SET status='sent',upstream_transport=?1 WHERE request_id=?2 AND status='accepted'",rusqlite::params![transport,id])?!=1 { return Err("request state changed".into()); }
-            Ok(())
-        }).await
+            // A handshake or request preparation may have overlapped a new
+            // observation. Veto while this attempt is still locally unsent.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Err(error) = check.check(&tx)? {
+                return Ok(Err(error));
+            }
+            if tx.execute("UPDATE usage_events SET status='sent',upstream_transport=?1 WHERE request_id=?2 AND status='accepted'",rusqlite::params![transport,id])?!=1 { return Err("request state changed".into()); }
+            tx.commit()?;
+            Ok(Ok(()))
+        }).await.map_err(|_| AdmissionError::Storage)?
     }
     async fn health(
         &self,
@@ -1021,7 +1181,7 @@ pub(super) struct ReplayRequest {
 }
 
 /// Exchange an already issued, user-owned opaque proof for an account-only
-/// ticket. This endpoint never connects to either inference backend.
+/// ticket. This endpoint never submits inference.
 pub(super) async fn replay_ticket(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
@@ -1047,7 +1207,16 @@ pub(super) async fn replay_ticket(
         .get("x-exetrouter-replay-mode")
         .is_some_and(|mode| mode == "rebuild");
     let eligible = if rebuild {
-        upstream.select_replay(&body.model, owner).await.is_ok()
+        match upstream.select_replay(&body.model, owner).await {
+            // A pinned project does not establish that Platform spending is
+            // currently allowed for the requested model.
+            Ok(account) if account.info.id < 0 => upstream
+                .check_owned_platform_model(&body.model)
+                .await
+                .is_ok(),
+            Ok(_) => true,
+            Err(_) => false,
+        }
     } else {
         upstream
             .replay_replacement(&body.model, owner)
@@ -1435,6 +1604,9 @@ async fn transfer_context(
     Ok(())
 }
 
+const PLATFORM_MODEL_UNAVAILABLE: &str =
+    "Platform routing unavailable for this model with the current context";
+
 const PLATFORM_TRIGGER_UNSUPPORTED: &str =
     "Platform API requires /v1/responses/compact or client-side summary compaction";
 
@@ -1444,6 +1616,15 @@ fn has_compaction_trigger(payload: &Value) -> bool {
             .iter()
             .any(|item| item["type"] == "compaction_trigger")
     })
+}
+
+fn ws_platform_trigger_error(
+    account: &crate::upstream::Selection,
+    payload: &Value,
+) -> Option<String> {
+    // Keep the existing non-generating warmup refusal paths.
+    (account.info.id < 0 && payload["generate"] != false && has_compaction_trigger(payload))
+        .then(|| ws_error("unsupported_parameter", PLATFORM_TRIGGER_UNSUPPORTED))
 }
 
 fn routing_outputs<'a>(payload: &Value, pending: &'a [Value]) -> &'a [Value] {
@@ -1608,14 +1789,11 @@ pub(super) async fn http(
         &mut payload,
         identity.cache_hint.as_deref(),
         identity.thread_hint.as_deref(),
+        None,
     ) {
         Ok(value) => value,
         Err(err) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &err.to_string(),
-            )
+            return error(StatusCode::BAD_REQUEST, err.code, &err.message);
         }
     };
     let permit = match state.generation_slots.acquire(identity.user_id) {
@@ -1654,12 +1832,16 @@ pub(super) async fn http(
     if portable && turn_account.is_some() {
         context = turn_account;
     }
-    if context.zip(turn_account).is_some_and(|(a, b)| a != b)
-        && upstream
-            .quota_exhausted(turn_account.expect("conflicting owner"))
-            .await
-            .unwrap_or(false)
-    {
+    let retiring_turn_account = match turn_account {
+        Some(previous)
+            if context.is_some_and(|id| id != previous)
+                && upstream.quota_exhausted(previous).await.unwrap_or(false) =>
+        {
+            Some(previous)
+        }
+        _ => None,
+    };
+    if retiring_turn_account.is_some() {
         turn_account = None;
         turn_state = None;
         if let Some(metadata) = payload
@@ -1743,6 +1925,19 @@ pub(super) async fn http(
         }
         turn_state = None;
     }
+    let ownership = owner.or(replay);
+    let same_pair = replay.is_some() || ownership.is_some_and(|id| id < 0);
+    let migration_source = ownership.filter(|&source| source != account.info.id);
+    let platform = if ownership.is_some() {
+        PlatformAdmission::Linked
+    } else {
+        PlatformAdmission::Ordinary
+    };
+    let mut dispatch_payload =
+        match upstream_responses_payload(&payload, &state.key, identity.user_id, account.info.id) {
+            Ok(value) => value,
+            Err(_) => return ContextError::Missing.response(),
+        };
     let mut log = match RequestLog::begin(
         &state,
         record(
@@ -1762,26 +1957,17 @@ pub(super) async fn http(
         },
         &account,
         routing_outputs(&payload, &pending_routing),
+        platform,
+        [migration_source, retiring_turn_account],
     )
     .await
     {
         Ok(log) => log,
-        Err(_) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "storage_unavailable",
-                "request storage unavailable",
-            )
-        }
+        Err(failure) => return failure.response(&id),
     };
     let session = cache.identity_session;
     let thread = cache.thread;
     let stopped = state.stopped.clone();
-    let mut dispatch_payload =
-        match upstream_responses_payload(&payload, &state.key, identity.user_id, account.info.id) {
-            Ok(value) => value,
-            Err(_) => return ContextError::Missing.response(),
-        };
     let socket = if chat_prefers_websocket
         && account.info.id > 0
         && !crate::upstream::prefer_http(&dispatch_payload)
@@ -1811,30 +1997,11 @@ pub(super) async fn http(
             },
         }
     } else {
-        log.transport = "http_sse";
+        if log.transport == "websocket" {
+            log.transport = "http_sse";
+        }
         None
     };
-    if let Err(err) = upstream.check_cooldown(&account).await {
-        let _ = log.finish("local_rejected", Counters::default()).await;
-        return match err {
-            crate::upstream::SelectError::Cooldown(until) => cooldown_error(until),
-            crate::upstream::SelectError::Backoff(until) => backoff_error(until, &id),
-            _ => error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "storage_unavailable",
-                "quota storage unavailable",
-            ),
-        };
-    }
-    if log.sent().await.is_err() {
-        let _ = log.finish("storage_error", Counters::default()).await;
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "storage_unavailable",
-            "request storage unavailable",
-        );
-    }
-    let path = "responses";
     let mut response_turn_state: Option<HeaderValue> = None;
     let mut response_headers = HeaderMap::new();
     let mut source = if let Some(mut socket) = socket {
@@ -1845,6 +2012,12 @@ pub(super) async fn http(
             .as_object_mut()
             .expect("validated payload")
             .remove("stream");
+        if let Err(failure) = log.sent().await {
+            let _ = log
+                .finish(failure.usage_status(), Counters::default())
+                .await;
+            return failure.response(&id);
+        }
         let sent = tokio::select! {
             _=wait_for_stop(stopped.clone())=>Err(WsInterruption::new("service_stopping")),
             sent=send_upstream(&mut socket,UpstreamMessage::Text(dispatch_payload.to_string().into()))=>sent,
@@ -1866,26 +2039,50 @@ pub(super) async fn http(
         }
         Source::WebSocket(Box::new(socket))
     } else {
+        let prepare_post = |account: &Account, body: &Value, turn_state: Option<&HeaderValue>| {
+            upstream.prepare_post(
+                account,
+                if compact && account.info.id < 0 {
+                    "responses/compact"
+                } else {
+                    "responses"
+                },
+                body,
+                Some((&session, &thread)),
+                crate::upstream::InferenceHeaders {
+                    turn_state,
+                    responses_lite,
+                },
+            )
+        };
+        let dispatch_turn = turn_state
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| affinity::upstream_turn(v, &state.key, identity.user_id).ok())
+            .and_then(|v| HeaderValue::from_str(&v).ok());
+        let mut request = match prepare_post(&account, &dispatch_payload, dispatch_turn.as_ref()) {
+            Ok(request) => request,
+            Err(_) => {
+                let _ = log.finish("local_rejected", Counters::default()).await;
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_connection_error",
+                    "upstream request preparation failed",
+                );
+            }
+        };
         drop(dispatch_payload);
+        if let Err(failure) = log.sent().await {
+            let _ = log
+                .finish(failure.usage_status(), Counters::default())
+                .await;
+            return failure.response(&id);
+        }
         let mut excluded = Vec::new();
         let response = 'http_attempt: loop {
-            let dispatch_payload = match upstream_responses_payload(
-                &payload,
-                &state.key,
-                identity.user_id,
-                account.info.id,
-            ) {
-                Ok(value) => value,
-                Err(_) => return ContextError::Missing.response(),
-            };
-            let dispatch_turn = turn_state
-                .as_ref()
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| affinity::upstream_turn(v, &state.key, identity.user_id).ok())
-                .and_then(|v| HeaderValue::from_str(&v).ok());
             let response = tokio::select! {
                 _=wait_for_stop(stopped.clone())=>Err("service stopping".into()),
-                response=upstream.post(&account,if compact && account.info.id<0 {"responses/compact"}else{path},&dispatch_payload,Some((&session,&thread)),log.health_order,crate::upstream::InferenceHeaders { turn_state:dispatch_turn.as_ref(), responses_lite })=>response,
+                response=upstream.submit_post(&account,request,log.health_order)=>response,
             };
             let response = match response {
                 Ok(response) => response,
@@ -1949,7 +2146,7 @@ pub(super) async fn http(
                                     &model,
                                     account.info.id,
                                     &excluded,
-                                    replay.is_some(),
+                                    same_pair,
                                 )
                                 .await
                             {
@@ -1966,11 +2163,12 @@ pub(super) async fn http(
                                         PLATFORM_TRIGGER_UNSUPPORTED,
                                     );
                                 }
+                                let previous = account.info.id;
                                 if let Err(err) = transfer_context(
                                     &state,
                                     &identity,
                                     &mut payload,
-                                    account.info.id,
+                                    previous,
                                     &alternate,
                                     &mut pending_routing,
                                 )
@@ -1978,37 +2176,55 @@ pub(super) async fn http(
                                 {
                                     return err.response();
                                 }
-                                account = alternate;
-                                turn_state = None;
-                                log = match RequestLog::begin(
+                                let Ok(dispatch) = upstream_responses_payload(
+                                    &payload,
+                                    &state.key,
+                                    identity.user_id,
+                                    alternate.info.id,
+                                ) else {
+                                    break 'platform_refusal;
+                                };
+                                let Ok(next_request) = prepare_post(&alternate, &dispatch, None)
+                                else {
+                                    break 'platform_refusal;
+                                };
+                                drop(dispatch);
+                                let mut next_log = match RequestLog::begin(
                                     &state,
                                     record(
                                         &identity,
                                         &RequestId::new(),
-                                        &account,
+                                        &alternate,
                                         &model,
                                         surface,
                                         if streaming { "http_sse" } else { "http_json" },
                                     ),
-                                    if compact && account.info.id < 0 {
+                                    if compact && alternate.info.id < 0 {
                                         "platform_http_json"
                                     } else {
                                         "http_sse"
                                     },
-                                    &account,
+                                    &alternate,
                                     routing_outputs(&payload, &pending_routing),
+                                    PlatformAdmission::Linked,
+                                    [Some(previous), None],
                                 )
                                 .await
                                 {
                                     Ok(log) => log,
-                                    Err(_) => return ContextError::Storage.response(),
+                                    Err(_) => break 'platform_refusal,
                                 };
+                                if let Err(failure) = next_log.sent().await {
+                                    let _ = next_log
+                                        .finish(failure.usage_status(), Counters::default())
+                                        .await;
+                                    break 'platform_refusal;
+                                }
+                                account = alternate;
+                                request = next_request;
+                                log = next_log;
                                 tracing::info!(event="upstream_http_quota_retry",
                                     request_id=%id.0, attempt_request_id=%log.id);
-                                if log.sent().await.is_err() {
-                                    let _ = log.finish("storage_error", Counters::default()).await;
-                                    return ContextError::Storage.response();
-                                }
                                 continue 'http_attempt;
                             }
                         }
@@ -2348,23 +2564,38 @@ pub(super) async fn embeddings(
             )
         }
     };
-    let Ok(mut log) = RequestLog::begin(
+    let Ok(request) =
+        upstream.prepare_post(&account, "embeddings", &payload, None, Default::default())
+    else {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "upstream_connection_error",
+            "upstream request preparation failed",
+        );
+    };
+    let mut log = match RequestLog::begin(
         &state,
         record(&identity, &id, &account, &model, "embeddings", "http_json"),
         "platform_http_json",
         &account,
         &[],
+        PlatformAdmission::Ordinary,
+        [None, None],
     )
     .await
-    else {
-        return ContextError::Storage.response();
+    {
+        Ok(log) => log,
+        Err(failure) => return failure.response(&id),
     };
-    if log.sent().await.is_err() {
-        return ContextError::Storage.response();
+    if let Err(failure) = log.sent().await {
+        let _ = log
+            .finish(failure.usage_status(), Counters::default())
+            .await;
+        return failure.response(&id);
     }
     let response = tokio::select! {
         _=wait_for_stop(state.stopped.clone())=>Err("service stopping".into()),
-        response=upstream.post(&account,"embeddings",&payload,None,log.health_order,Default::default())=>response,
+        response=upstream.submit_post(&account,request,log.health_order)=>response,
     };
     let Ok(response) = response.inspect_err(|error| log.post_failed(error.as_ref())) else {
         let _ = log.finish("interrupted", Counters::default()).await;
@@ -2849,6 +3080,16 @@ fn backoff_error(until: i64, id: &RequestId) -> Response {
     response
 }
 
+fn ws_migration_source_error(failure: crate::upstream::SelectError) -> String {
+    match failure {
+        crate::upstream::SelectError::Backoff(until) => backoff_frame(until).to_string(),
+        _ => ws_error(
+            "upstream_unavailable",
+            "source account unavailable for context transfer",
+        ),
+    }
+}
+
 fn cooldown_error(until: i64) -> Response {
     let value = cooldown_frame(until);
     let retry = value["error"]["retry_after"].to_string();
@@ -3082,6 +3323,64 @@ impl WsBinding {
     }
 }
 
+fn restore_incremental_input(payload: &mut Value, previous: Option<Value>, delta_len: usize) {
+    if let Some(previous) = previous {
+        let input = payload["input"].as_array_mut().expect("expanded input");
+        let delta = input.split_off(input.len() - delta_len);
+        payload["input"] = Value::Array(delta);
+        payload["previous_response_id"] = previous;
+    }
+}
+
+enum WsDispatch {
+    Native(UpstreamMessage),
+    Http(Box<reqwest::Request>),
+}
+
+fn prepare_ws_dispatch(
+    upstream: &Upstream,
+    state: &AppState,
+    identity: &Identity,
+    payload: &Value,
+    account: &Account,
+    http_session: Option<(&str, &str)>,
+    responses_lite: bool,
+) -> std::result::Result<WsDispatch, WsInterruption> {
+    let mut dispatch =
+        upstream_responses_payload(payload, &state.key, identity.user_id, account.info.id)
+            .map_err(|_| WsInterruption::new("context_proof_invalid"))?;
+    let Some(session) = http_session else {
+        return Ok(WsDispatch::Native(UpstreamMessage::Text(
+            dispatch.to_string().into(),
+        )));
+    };
+    let body = dispatch.as_object_mut().expect("validated request");
+    body.remove("type");
+    if body.get("generate") == Some(&Value::Bool(true)) {
+        body.remove("generate");
+    }
+    body.insert("stream".into(), json!(true));
+    let turn = dispatch
+        .pointer("/client_metadata/x-codex-turn-state")
+        .and_then(Value::as_str)
+        .map(HeaderValue::from_str)
+        .transpose()
+        .map_err(|_| WsInterruption::new("invalid_turn_state"))?;
+    let request = upstream
+        .prepare_post(
+            account,
+            "responses",
+            &dispatch,
+            Some(session),
+            crate::upstream::InferenceHeaders {
+                turn_state: turn.as_ref(),
+                responses_lite,
+            },
+        )
+        .map_err(|_| WsInterruption::new("request_preparation_failed"))?;
+    Ok(WsDispatch::Http(Box::new(request)))
+}
+
 async fn ws_loop(mut client: WebSocket, session: WsSession) {
     let WsSession {
         state,
@@ -3101,11 +3400,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
     let mut responses = HashSet::new();
     let mut retired_accounts = HashSet::new();
     let mut binding: Option<WsBinding> = None;
+    let mut last_model = None;
     let mut window: Option<super::continuation::Window> = None;
     let mut idle_log: Option<RequestLog> = None;
-    let mut upstream_session: Option<String> = None;
-    let mut upstream_thread: Option<String> = None;
-    let mut upstream_identity_session: Option<String> = None;
+    let mut ws_scope = None;
     let stopped = state.stopped.clone();
     let mut idle_deadline = Instant::now() + WS_CLIENT_IDLE;
     let mut client_seen = Instant::now();
@@ -3353,44 +3651,26 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
         body.entry("store").or_insert(json!(false));
         body.entry("instructions").or_insert(json!(""));
         body.remove("stream");
-        let explicit_cache = payload
-            .get("prompt_cache_key")
-            .is_some_and(|value| !value.is_null());
         let cache = match crate::cache::prepare(
             &state.key,
             identity.user_id,
             &mut payload,
             identity.cache_hint.as_deref(),
             identity.thread_hint.as_deref(),
+            ws_scope.as_ref(),
         ) {
             Ok(value) => value,
             Err(err) => {
-                if send_client(
-                    &mut client,
-                    ws_error("invalid_request_error", &err.to_string()),
-                )
-                .await
-                .is_err()
+                if send_client(&mut client, ws_error(err.code, &err.message))
+                    .await
+                    .is_err()
                 {
                     break;
                 }
                 continue;
             }
         };
-        if payload.pointer("/client_metadata/thread_id").is_some()
-            && binding.is_some()
-            && upstream_thread.as_deref() != Some(cache.thread.as_str())
-        {
-            let _ = send_client(&mut client, ws_error("thread_changed", "thread identity is fixed for this WebSocket; open a new connection with full context")).await;
-            continue;
-        }
-        if explicit_cache
-            && binding.is_some()
-            && upstream_session.as_deref() != Some(cache.session.as_str())
-        {
-            if send_client(&mut client,ws_error("cache_key_changed","cache key is fixed for this WebSocket; open a new connection with full context")).await.is_err() {break;}
-            continue;
-        }
+        let scoped_identity = (cache.identity_session.as_str(), cache.thread.as_str());
         let permit = match state.generation_slots.acquire(identity.user_id) {
             Ok(permit) => permit,
             Err(full) => {
@@ -3414,7 +3694,9 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
         let mut rejected_accounts = Vec::new();
         let mut pending_routing = Vec::new();
         let mut backoff = AdmissionBackoff::default();
-        'attempt: loop {
+        let mut migration_source = None;
+        let (mut provisional, owned_context, same_pair) = {
+            let mut provisional = None;
             let mut frame_turn = match payload.pointer("/client_metadata/x-codex-turn-state") {
                 None | Some(Value::Null) => identity.turn_state.clone(),
                 Some(Value::String(value)) => match HeaderValue::from_str(value) {
@@ -3546,6 +3828,11 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 }
                 continue 'frames;
             }
+            let same_pair = replay.is_some()
+                || context.is_some_and(|id| id < 0)
+                || binding
+                    .as_ref()
+                    .is_some_and(|bound| bound.account.info.id < 0);
             'migration: {
                 if let Some(bound) = &binding {
                     let id = bound.account.info.id;
@@ -3560,14 +3847,24 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                             continue 'frames;
                         }
                     };
-                    let prefer_codex = if id < 0 {
+                    let prefer_codex = if id < 0 && payload["conversation"].is_null() {
                         upstream.recovered_codex(&model, id).await
                     } else {
                         None
                     };
+                    let exhausted = upstream.quota_exhausted(id).await.unwrap_or(false);
+                    let model_unavailable = id > 0
+                        && last_model.as_deref() != Some(model.as_str())
+                        && !disabled
+                        && !exhausted
+                        && matches!(
+                            upstream.validate(&bound.account, &model).await,
+                            Err(crate::upstream::SelectError::ModelUnavailable)
+                        );
                     if prefer_codex.is_some()
                         || disabled
-                        || upstream.quota_exhausted(id).await.unwrap_or(false)
+                        || exhausted
+                        || model_unavailable
                         || upstream.threshold_reached(id).await.unwrap_or(false)
                         || upstream
                             .routing_preempted(&model, id)
@@ -3590,9 +3887,25 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         };
                         if let Ok(account) = selected {
                             if account.info.id != id {
+                                if account.info.id < 0 && payload["generate"] == false {
+                                    let _ = send_client(
+                                        &mut client,
+                                        ws_error(
+                                            "unsupported_parameter",
+                                            "Platform HTTP does not support non-generating warmup",
+                                        ),
+                                    )
+                                    .await;
+                                    continue 'frames;
+                                }
+                                if let Some(error) = ws_platform_trigger_error(&account, &payload) {
+                                    let _ = send_client(&mut client, error).await;
+                                    continue 'frames;
+                                }
                                 let crosses_resource = (id < 0) != (account.info.id < 0);
-                                let required =
-                                    disabled || upstream.quota_exhausted(id).await.unwrap_or(true);
+                                let required = disabled
+                                    || model_unavailable
+                                    || upstream.quota_exhausted(id).await.unwrap_or(true);
                                 let previous = payload
                                     .get("previous_response_id")
                                     .filter(|value| !value.is_null())
@@ -3623,6 +3936,15 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                     let _ = send_client(&mut client, ws_error(code, "account unavailable; full current context required before switching accounts")).await;
                                     continue 'frames;
                                 }
+                                // Recovering an incremental request can restore a trigger.
+                                if previous.is_some() {
+                                    if let Some(error) =
+                                        ws_platform_trigger_error(&account, &payload)
+                                    {
+                                        let _ = send_client(&mut client, error).await;
+                                        continue 'frames;
+                                    }
+                                }
                                 if crosses_resource
                                     && !crate::platform::transfer_safe(&payload)
                                     && !crate::platform::replay_safe(&payload)
@@ -3636,6 +3958,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                         .await;
                                         continue 'frames;
                                     }
+                                    restore_incremental_input(&mut payload, previous, delta_len);
                                     break 'migration;
                                 }
                                 // Keep only bounded routing metadata to restore a soft
@@ -3644,15 +3967,12 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                     .get_mut("client_metadata")
                                     .and_then(Value::as_object_mut)
                                     .and_then(|metadata| metadata.remove("x-codex-turn-state"));
-                                let native_session =
-                                    upstream_identity_session.as_deref().expect("bound session");
-                                let thread = upstream_thread.as_deref().expect("bound thread");
                                 let replacement = if required {
                                     upstream
                                         .connect_with_quota_fallback(
                                             account,
                                             &model,
-                                            (native_session, thread),
+                                            scoped_identity,
                                             &mut affinity::upstream_payload(
                                                 &payload,
                                                 &state.key,
@@ -3660,7 +3980,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                             )
                                             .expect("validated context"),
                                             responses_lite,
-                                            replay.is_some(),
+                                            same_pair,
                                         )
                                         .instrument(client_log.handshake_span())
                                         .await
@@ -3670,7 +3990,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                     upstream
                                         .connect(
                                             &account,
-                                            (native_session, thread),
+                                            scoped_identity,
                                             &affinity::upstream_payload(
                                                 &payload,
                                                 &state.key,
@@ -3685,30 +4005,38 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                 };
                                 match replacement {
                                     Ok((account, socket, metadata)) => {
-                                        if let Err(err) = transfer_context(
-                                            &state,
-                                            &identity,
-                                            &mut payload,
-                                            id,
-                                            &account,
-                                            &mut pending_routing,
-                                        )
-                                        .await
+                                        // A native handshake can select Platform after a quota refusal.
+                                        if let Some(error) =
+                                            ws_platform_trigger_error(&account, &payload)
                                         {
-                                            let _ = send_client(
-                                                &mut client,
-                                                ws_error(err.code(), err.message()),
-                                            )
-                                            .await;
+                                            let _ = send_client(&mut client, error).await;
                                             continue 'frames;
                                         }
-                                        retired_accounts.remove(&account.info.id);
-                                        let mut old = binding
-                                            .replace(WsBinding::new(account, socket, metadata))
-                                            .expect("bound socket");
-                                        old.close().await;
+                                        let replacement_id = account.info.id;
+                                        // Handshake fallback can return to the original account.
+                                        if replacement_id != id {
+                                            if let Err(err) = transfer_context(
+                                                &state,
+                                                &identity,
+                                                &mut payload,
+                                                id,
+                                                &account,
+                                                &mut pending_routing,
+                                            )
+                                            .await
+                                            {
+                                                let _ = send_client(
+                                                    &mut client,
+                                                    ws_error(err.code(), err.message()),
+                                                )
+                                                .await;
+                                                continue 'frames;
+                                            }
+                                            migration_source = Some(id);
+                                        }
+                                        provisional =
+                                            Some(WsBinding::new(account, socket, metadata));
                                         frame_turn = None;
-                                        retired_accounts.insert(id);
                                     }
                                     Err(ref failure)
                                         if !required
@@ -3718,14 +4046,11 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                             )
                                             && upstream.select_pinned(&model, id).await.is_ok() =>
                                     {
-                                        if let Some(previous) = previous {
-                                            let input = payload["input"]
-                                                .as_array_mut()
-                                                .expect("expanded input");
-                                            let delta = input.split_off(input.len() - delta_len);
-                                            payload["input"] = json!(delta);
-                                            payload["previous_response_id"] = previous;
-                                        }
+                                        restore_incremental_input(
+                                            &mut payload,
+                                            previous,
+                                            delta_len,
+                                        );
                                         if let Some(turn) = old_turn {
                                             payload["client_metadata"]
                                                 .as_object_mut()
@@ -3833,6 +4158,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     .await;
                     continue 'frames;
                 }
+                if let Some(error) = ws_platform_trigger_error(&account, &payload) {
+                    let _ = send_client(&mut client, error).await;
+                    continue 'frames;
+                }
                 let initial_id = context.unwrap_or(account.info.id);
                 if initial_id != account.info.id {
                     if let Some(metadata) = payload
@@ -3847,11 +4176,11 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     .connect_with_quota_fallback(
                         account,
                         &model,
-                        (&cache.identity_session, &cache.thread),
+                        scoped_identity,
                         &mut affinity::upstream_payload(&payload, &state.key, identity.user_id)
                             .expect("validated context"),
                         responses_lite,
-                        replay.is_some(),
+                        same_pair,
                     )
                     .instrument(client_log.handshake_span())
                     .await
@@ -3898,6 +4227,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         break 'frames;
                     }
                 };
+                if let Some(error) = ws_platform_trigger_error(&account, &payload) {
+                    let _ = send_client(&mut client, error).await;
+                    continue 'frames;
+                }
                 if initial_id != account.info.id {
                     if let Err(err) = transfer_context(
                         &state,
@@ -3913,42 +4246,15 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         continue 'frames;
                     }
                     frame_turn = None;
-                    retired_accounts.insert(initial_id);
                 }
-                upstream_identity_session = Some(cache.identity_session.clone());
-                upstream_session = Some(cache.session.clone());
-                upstream_thread = Some(cache.thread.clone());
-                binding = Some(WsBinding::new(account, socket, metadata));
-            }
-            // A socket's cache/session header cannot change after its handshake.
-            // Keep the same upstream key through subsequent frames, even when a
-            // client omits it in continuation requests. Account/history pin is unchanged.
-            payload["prompt_cache_key"] =
-                json!(upstream_session.as_ref().expect("bound cache session"));
-            if let Err(err) = crate::cache::identity_metadata(
-                &mut payload,
-                upstream_identity_session
-                    .as_deref()
-                    .expect("bound native session"),
-                upstream_thread.as_deref().expect("bound native thread"),
-            ) {
-                let _ = send_client(
-                    &mut client,
-                    ws_error("invalid_request_error", &err.to_string()),
-                )
-                .await;
-                continue 'frames;
+                let source = context.or(replay).unwrap_or(initial_id);
+                migration_source = (source != account.info.id).then_some(source);
+                provisional = Some(WsBinding::new(account, socket, metadata));
             }
             if let Some(metadata) = payload
                 .get_mut("client_metadata")
                 .and_then(Value::as_object_mut)
             {
-                if metadata.contains_key("session_id") {
-                    metadata.insert("session_id".into(), json!(upstream_identity_session));
-                }
-                if metadata.contains_key("thread_id") {
-                    metadata.insert("thread_id".into(), json!(upstream_thread));
-                }
                 if let Some(value) = &frame_turn {
                     metadata.insert(
                         "x-codex-turn-state".into(),
@@ -3956,17 +4262,28 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     );
                 }
             }
-            let WsBinding {
-                account,
-                connection,
-                metadata,
-                pending_metadata,
-                connection_id,
-                connected,
-                idle_since,
-                finished,
-                responses: upstream_responses,
-            } = binding.as_mut().expect("initialized binding");
+            // On a new connection, ownership proofs do not establish the
+            // last model. Apply the same gate as a bound Platform model switch.
+            (provisional, context.or(replay).is_some(), same_pair)
+        };
+        let mut retry_refusal = None;
+        'attempt: loop {
+            let preserve_binding = provisional.is_some() && binding.is_some();
+            let known_binding = binding.as_ref().map(|bound| bound.account.info.id);
+            let candidate = provisional
+                .as_mut()
+                .or(binding.as_mut())
+                .expect("prepared binding");
+            let account = &candidate.account;
+            let platform = if known_binding == Some(account.info.id)
+                && last_model.as_deref() == Some(model.as_str())
+            {
+                PlatformAdmission::Bound
+            } else if known_binding.is_some() || owned_context || migration_source.is_some() {
+                PlatformAdmission::Linked
+            } else {
+                PlatformAdmission::Ordinary
+            };
             if !upstream
                 .account_enabled(account.info.id)
                 .await
@@ -3974,12 +4291,17 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             {
                 let _ = send_client(
                     &mut client,
-                    ws_error(
-                        "account_disabled",
-                        "this account is deactivated by the server operator",
-                    ),
+                    retry_refusal.take().unwrap_or_else(|| {
+                        ws_error(
+                            "account_disabled",
+                            "this account is deactivated by the server operator",
+                        )
+                    }),
                 )
                 .await;
+                if preserve_binding {
+                    continue 'frames;
+                }
                 break 'frames;
             }
             let validation = match backoff
@@ -4002,42 +4324,47 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 .await;
                 break 'frames;
             }
-            match validation {
-                Ok(()) => {}
+            let validation_error = match validation {
+                Ok(()) => None,
                 Err(crate::upstream::SelectError::Cooldown(until)) => {
-                    if send_client(&mut client, cooldown_frame(until).to_string())
-                        .await
-                        .is_err()
-                    {
-                        break 'frames;
-                    }
-                    continue 'frames;
+                    Some((cooldown_frame(until).to_string(), false))
                 }
                 Err(crate::upstream::SelectError::Backoff(until)) => {
-                    if send_client(&mut client, backoff_frame(until).to_string())
-                        .await
-                        .is_err()
-                    {
-                        break 'frames;
-                    }
-                    continue 'frames;
+                    Some((backoff_frame(until).to_string(), false))
                 }
-                Err(crate::upstream::SelectError::ModelUnavailable) => {
-                    if send_client(&mut client,ws_error("model_not_found","model unavailable on this connection's account; reconnect with full context to select another account")).await.is_err() { break 'frames; }
-                    continue 'frames;
-                }
-                Err(_) => {
-                    let _ = send_client(
-                        &mut client,
-                        ws_error(
-                            "upstream_unavailable",
-                            "account changed or unavailable; reconnect with full context",
-                        ),
-                    )
-                    .await;
+                Err(crate::upstream::SelectError::ModelUnavailable) => Some((
+                    ws_error(
+                        "model_not_found",
+                        "model unavailable on this connection's account; reconnect with full context to select another account",
+                    ),
+                    false,
+                )),
+                Err(_) => Some((
+                    ws_error(
+                        "upstream_unavailable",
+                        "account changed or unavailable; reconnect with full context",
+                    ),
+                    !preserve_binding,
+                )),
+            };
+            if let Some((frame, close_client)) = validation_error {
+                let frame = retry_refusal.take().unwrap_or(frame);
+                if send_client(&mut client, frame).await.is_err() || close_client {
                     break 'frames;
                 }
+                continue 'frames;
             }
+            let WsBinding {
+                account,
+                connection,
+                metadata,
+                pending_metadata,
+                connection_id,
+                connected,
+                idle_since,
+                finished,
+                responses: upstream_responses,
+            } = candidate;
             if account.info.id < 0 && payload["generate"] == false {
                 let _ = send_client(
                     &mut client,
@@ -4078,6 +4405,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 .await;
                 continue 'frames;
             }
+            if let Some(error) = ws_platform_trigger_error(account, &payload) {
+                let _ = send_client(&mut client, error).await;
+                continue 'frames;
+            }
             if http && payload["generate"] != false {
                 if !connection
                     .as_ref()
@@ -4116,10 +4447,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 match upstream
                     .connect(
                         account,
-                        (
-                            upstream_identity_session.as_deref().expect("bound session"),
-                            upstream_thread.as_deref().expect("bound thread"),
-                        ),
+                        scoped_identity,
                         &affinity::upstream_payload(&payload, &state.key, identity.user_id)
                             .expect("validated context"),
                         responses_lite,
@@ -4169,77 +4497,127 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     }
                 }
             }
-            if account.info.id < 0 && has_compaction_trigger(&payload) {
-                let _ = send_client(
-                    &mut client,
-                    ws_error("unsupported_parameter", PLATFORM_TRIGGER_UNSUPPORTED),
-                )
-                .await;
-                continue 'frames;
-            }
-            let connection = connection.as_mut().expect("connected transport");
-            let http = connection.is_http();
+            let http = connection.as_ref().expect("connected transport").is_http();
             let id = RequestId::new();
-            backoff.waited = true; // Later attempts in this frame are quota recovery after submission.
+            let dispatch = match prepare_ws_dispatch(
+                &upstream,
+                &state,
+                &identity,
+                &payload,
+                account,
+                http.then_some(scoped_identity),
+                responses_lite,
+            ) {
+                Ok(dispatch) => dispatch,
+                Err(failure) => {
+                    let frame = retry_refusal
+                        .take()
+                        .unwrap_or_else(|| failure.at("before_submission").client_error(&id));
+                    if send_client(&mut client, frame).await.is_err() {
+                        break 'frames;
+                    }
+                    continue 'frames;
+                }
+            };
             let mut log = match RequestLog::begin(
                 &state,
                 record(&identity, &id, account, &model, "responses", "websocket"),
                 if http { "http_sse" } else { "websocket" },
                 account,
                 routing_outputs(&payload, &pending_routing),
+                platform,
+                [migration_source, None],
             )
             .await
             {
                 Ok(log) => log,
-                Err(_) => {
-                    let _ = send_client(
-                        &mut client,
-                        ws_error("storage_unavailable", "request storage unavailable"),
-                    )
-                    .await;
+                Err(failure) => {
+                    let frame = retry_refusal.take().unwrap_or_else(|| failure.frame());
+                    if send_client(&mut client, frame).await.is_err() {
+                        break 'frames;
+                    }
                     continue 'frames;
                 }
             };
+            let handshake_metadata = match metadata.take() {
+                Some(headers) => ws_response_metadata(&headers, &log, identity.observe_account),
+                None if identity.observe_account => {
+                    ws_response_metadata(&HeaderMap::new(), &log, true)
+                }
+                None => Ok(None),
+            };
+            let mut handshake_metadata = match handshake_metadata {
+                Ok(headers) => headers,
+                Err(failure) => {
+                    let _ = log.finish("local_rejected", Counters::default()).await;
+                    let frame = retry_refusal
+                        .take()
+                        .unwrap_or_else(|| failure.client_error(&id));
+                    if send_client(&mut client, frame).await.is_err() {
+                        break 'frames;
+                    }
+                    continue 'frames;
+                }
+            };
+            if let Err(failure) = log.sent().await {
+                let _ = log
+                    .finish(failure.usage_status(), Counters::default())
+                    .await;
+                let frame = retry_refusal.take().unwrap_or_else(|| failure.frame());
+                if send_client(&mut client, frame).await.is_err() {
+                    break 'frames;
+                }
+                continue 'frames;
+            }
+            // Commit the binding only once all local work succeeded. Drop the
+            // retired socket without waiting for a close handshake.
+            if let Some(candidate) = provisional.take() {
+                if let Some(source) = migration_source.take() {
+                    retired_accounts.insert(source);
+                }
+                retired_accounts.remove(&candidate.account.info.id);
+                if binding.is_none() {
+                    ws_scope = Some(crate::cache::WebSocketScope::new(&model, &cache));
+                }
+                binding = Some(candidate);
+            }
+            last_model = Some(model.clone());
+            backoff.waited = true; // Later attempts in this frame are quota recovery after submission.
+            let WsBinding {
+                account,
+                connection,
+                metadata: _,
+                pending_metadata,
+                connection_id,
+                connected,
+                idle_since,
+                finished,
+                responses: upstream_responses,
+            } = binding.as_mut().expect("admitted binding");
+            let connection = connection.as_mut().expect("connected transport");
             let mut rejected_quota = None;
             let mut safe_to_switch = true;
             let mut recovered = None;
             let mut recovery_output = Some(super::output::CompletionOutput::default());
             let mut liveness = WsLiveness::new(Instant::now());
             let result: std::result::Result<(), WsInterruption> = async {
-                let mut handshake_metadata = match metadata.take() {
-                    Some(headers) => ws_response_metadata(&headers, &log, identity.observe_account)?,
-                    None if identity.observe_account => ws_response_metadata(&HeaderMap::new(), &log, true)?,
-                    None => None,
-                };
-                log.sent().await.map_err(|_| WsInterruption::new("request_storage_failed").at("before_submission"))?;
                 tracing::info!(event="upstream_websocket_request_started",request_id=%log.id,
                     connection_id=%connection_id.0,connection_age_ms=connected.elapsed().as_millis() as u64,
                     finished_requests=*finished,client_connection_id=%client_log.id.0,
                     upstream_transport=log.transport,
                     frame_sequence=client_log.frames,preparation_ms=frame_received.elapsed().as_millis() as u64);
                 let write_started = Instant::now();
-                let mut dispatch = upstream_responses_payload(&payload, &state.key, identity.user_id, account.info.id)
-                    .map_err(|_| WsInterruption::new("context_proof_invalid"))?;
-                let mut source = match connection {
-                    ResponsesConnection::WebSocket(socket) => {
-                        if let Err(failure) = send_upstream(socket, UpstreamMessage::Text(dispatch.to_string().into())).await {
+                let mut source = match (connection, dispatch) {
+                    (ResponsesConnection::WebSocket(socket), WsDispatch::Native(message)) => {
+                        if let Err(failure) = send_upstream(socket, message).await {
                             let _ = log.health(Some(crate::health::Rejection::Temporary), "transport").await;
                             return Err(failure.at("request_write"));
                         }
                         WsSource::WebSocket(socket)
                     },
-                    ResponsesConnection::Http => {
-                        let body = dispatch.as_object_mut().expect("validated request");
-                        body.remove("type");
-                        if body.get("generate") == Some(&Value::Bool(true)) { body.remove("generate"); }
-                        body.insert("stream".into(), json!(true));
-                        let turn = dispatch.pointer("/client_metadata/x-codex-turn-state")
-                            .and_then(Value::as_str).map(HeaderValue::from_str).transpose()
-                            .map_err(|_| WsInterruption::new("invalid_turn_state"))?;
+                    (ResponsesConnection::Http, WsDispatch::Http(request)) => {
                         let (source, headers) = ws_await_submission(&mut client, &mut client_seen, stopped.clone(), async {
-                            let response = upstream.post(account, "responses", &dispatch,
-                                Some((upstream_identity_session.as_deref().expect("bound session"), upstream_thread.as_deref().expect("bound thread"))),
-                                log.health_order, crate::upstream::InferenceHeaders { turn_state:turn.as_ref(), responses_lite })
+                            let response = upstream.submit_post(account, *request, log.health_order)
                                 .await.inspect_err(|error| log.post_failed(error.as_ref())).map_err(|_| WsInterruption::new("upstream_connection_failed").at("request_write"))?;
                             WsSource::http(response, &mut log).await
                         }).await?;
@@ -4248,8 +4626,8 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         handshake_metadata = ws_response_metadata(&headers, &log, identity.observe_account).ok().flatten();
                         source
                     },
+                    _ => unreachable!("prepared dispatch matches its connection"),
                 };
-                drop(dispatch);
                 if let WsSource::Rejected(event) = &mut source {
                     let event = event.take().expect("one HTTP refusal");
                     // HTTP status/quota/auth observations were already saved
@@ -4431,85 +4809,93 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 let _ = send_client(&mut client, failure.client_error(&id)).await;
                 break 'frames;
             }
-            if let Some(refusal) = rejected_quota {
+            if let Some(mut refusal) = rejected_quota {
                 let old_id = account.info.id;
                 rejected_accounts.push(old_id);
-                if rejected_accounts.len() < 4
-                    && upstream.account_enabled(old_id).await.unwrap_or(false)
-                {
-                    if let Ok(alternate) = upstream
+                'replacement: {
+                    if rejected_accounts.len() >= 4
+                        || !upstream.account_enabled(old_id).await.unwrap_or(false)
+                    {
+                        break 'replacement;
+                    }
+                    let Ok(alternate) = upstream
                         .select_after_quota_refusal(
                             &model,
                             old_id,
                             &rejected_accounts,
-                            replay.is_some(),
+                            same_pair || old_id < 0,
                         )
                         .await
-                    {
-                        let recoverable = payload
-                            .get("previous_response_id")
-                            .is_none_or(Value::is_null)
-                            || window
-                                .as_ref()
-                                .is_some_and(|history| history.expand(&mut payload));
-                        if recoverable && super::continuation::Window::fits(&payload) {
-                            if let Some(meta) = payload
-                                .get_mut("client_metadata")
-                                .and_then(Value::as_object_mut)
-                            {
-                                meta.remove("x-codex-turn-state");
-                            }
-                            if let Ok((alternate, socket, metadata)) = upstream
-                                .connect_with_quota_fallback(
-                                    alternate,
-                                    &model,
-                                    (
-                                        upstream_identity_session
-                                            .as_deref()
-                                            .expect("bound session"),
-                                        upstream_thread.as_deref().expect("bound thread"),
-                                    ),
-                                    &mut affinity::upstream_payload(
-                                        &payload,
-                                        &state.key,
-                                        identity.user_id,
-                                    )
-                                    .expect("validated context"),
-                                    responses_lite,
-                                    replay.is_some(),
-                                )
-                                .instrument(client_log.handshake_span())
-                                .await
-                            {
-                                if let Err(err) = transfer_context(
-                                    &state,
-                                    &identity,
-                                    &mut payload,
-                                    old_id,
-                                    &alternate,
-                                    &mut pending_routing,
-                                )
-                                .await
-                                {
-                                    let _ = send_client(
-                                        &mut client,
-                                        ws_error(err.code(), err.message()),
-                                    )
-                                    .await;
-                                    break 'frames;
-                                }
-                                let mut old = binding
-                                    .replace(WsBinding::new(alternate, socket, metadata))
-                                    .expect("bound socket");
-                                old.close().await;
-                                retired_accounts.insert(old_id);
-                                continue 'attempt;
-                            }
-                        }
+                    else {
+                        break 'replacement;
+                    };
+                    let recoverable = payload
+                        .get("previous_response_id")
+                        .is_none_or(Value::is_null)
+                        || window
+                            .as_ref()
+                            .is_some_and(|history| history.expand(&mut payload));
+                    if !recoverable || !super::continuation::Window::fits(&payload) {
+                        break 'replacement;
                     }
+                    if let Some(error) = ws_platform_trigger_error(&alternate, &payload) {
+                        refusal = error;
+                        break 'replacement;
+                    }
+                    if let Some(meta) = payload
+                        .get_mut("client_metadata")
+                        .and_then(Value::as_object_mut)
+                    {
+                        meta.remove("x-codex-turn-state");
+                    }
+                    let Ok((alternate, socket, metadata)) = upstream
+                        .connect_with_quota_fallback(
+                            alternate,
+                            &model,
+                            scoped_identity,
+                            &mut affinity::upstream_payload(&payload, &state.key, identity.user_id)
+                                .expect("validated context"),
+                            responses_lite,
+                            same_pair || old_id < 0,
+                        )
+                        .instrument(client_log.handshake_span())
+                        .await
+                    else {
+                        break 'replacement;
+                    };
+                    let replacement_id = alternate.info.id;
+                    if rejected_accounts.contains(&replacement_id) {
+                        break 'replacement;
+                    }
+                    if let Some(error) = ws_platform_trigger_error(&alternate, &payload) {
+                        refusal = error;
+                        break 'replacement;
+                    }
+                    if transfer_context(
+                        &state,
+                        &identity,
+                        &mut payload,
+                        old_id,
+                        &alternate,
+                        &mut pending_routing,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break 'replacement;
+                    }
+                    migration_source = Some(old_id);
+                    retry_refusal = Some(refusal);
+                    provisional = Some(WsBinding::new(alternate, socket, metadata));
+                    // This attempt finished on the original connection even
+                    // if the replacement is later rejected locally.
+                    *finished = finished.saturating_add(1);
+                    *idle_since = Instant::now();
+                    idle_log = Some(log);
+                    continue 'attempt;
                 }
-                // No capacity/recovery or an ambiguous replacement failure: expose
-                // the original confirmed refusal, never fabricate a completion.
+                // Preserve the confirmed refusal unless a selected Platform
+                // replacement must reject the native compaction trigger.
                 if send_client(&mut client, refusal).await.is_err() {
                     break 'frames;
                 }

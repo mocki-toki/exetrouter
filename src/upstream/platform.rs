@@ -4,17 +4,33 @@ use super::*;
 use crate::platform::routes;
 
 impl Upstream {
+    /// An owned Platform route does not authorize spending on a new model.
+    /// Use a fresh, complete native inventory just as for linked transfers.
+    pub(crate) async fn check_owned_platform_model(
+        &self,
+        model: &str,
+    ) -> std::result::Result<(), SelectError> {
+        let model = model.to_owned();
+        let eligible = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                routes::linked_platform_eligible(&tx, &model, Utc::now().timestamp(), false)
+            })
+            .await
+            .map_err(|_| SelectError::UpstreamUnavailable)?;
+        if eligible {
+            Ok(())
+        } else {
+            Err(SelectError::ModelUnavailable)
+        }
+    }
+
     pub(crate) async fn replay_replacement(&self, model: &str, owner: i64) -> Option<Selection> {
-        if owner < 0 {
-            return self.recovered_codex(model, owner).await;
-        }
-        if !self.account_enabled(owner).await.ok()? {
-            return None;
-        }
-        if self.routing_policy().await.ok()?.codex() && !self.quota_exhausted(owner).await.ok()? {
-            return None;
-        }
-        self.linked_platform(model, owner).await.ok()
+        self.select_replay(model, owner)
+            .await
+            .ok()
+            .filter(|account| account.info.id != owner)
     }
 
     /// A client replay ticket preserves the original pair, even if another
@@ -25,19 +41,20 @@ impl Upstream {
         owner: i64,
     ) -> std::result::Result<Selection, SelectError> {
         if owner < 0 {
-            if let Some(parent) = self.recovered_codex(model, owner).await {
-                return Ok(parent);
-            }
-            return self.select_pinned(model, owner).await;
+            return self.select_continuation(model, None, Some(owner)).await;
+        }
+        if !self.routing_policy().await?.codex() {
+            return self.linked_platform(model, owner).await;
         }
         let pinned = self.select_pinned(model, owner).await;
-        if self
-            .account_enabled(owner)
-            .await
-            .map_err(|_| SelectError::UpstreamUnavailable)?
-            && (!self.routing_policy().await?.codex()
-                || (matches!(pinned, Ok(_) | Err(SelectError::Cooldown(_)))
-                    && self.quota_exhausted(owner).await?))
+        if matches!(pinned, Err(SelectError::ModelUnavailable)) {
+            return self
+                .linked_platform_model_switch(model, owner)
+                .await
+                .or(pinned);
+        }
+        if matches!(pinned, Ok(_) | Err(SelectError::Cooldown(_)))
+            && self.quota_exhausted(owner).await?
         {
             if let Ok(project) = self.linked_platform(model, owner).await {
                 return Ok(project);
@@ -53,26 +70,41 @@ impl Upstream {
         excluded: &[i64],
         same_pair: bool,
     ) -> std::result::Result<Selection, SelectError> {
-        if same_pair {
-            let alternate = if previous > 0 {
+        self.check_migration_source(previous).await?;
+        let alternate = if previous < 0 {
+            self.recovered_codex(model, previous)
+                .await
+                .ok_or(SelectError::UpstreamUnavailable)?
+        } else if excluded.iter().any(|&id| id < 0) {
+            // This retry chain already attempted Platform and returned to Codex.
+            return Err(SelectError::UpstreamUnavailable);
+        } else if same_pair {
+            self.linked_platform(model, previous).await?
+        } else {
+            let alternate = self.select_excluding(model, None, excluded).await?;
+            if alternate.info.id < 0 {
                 self.linked_platform(model, previous).await?
             } else {
-                self.recovered_codex(model, previous)
-                    .await
-                    .ok_or(SelectError::UpstreamUnavailable)?
-            };
-            return if excluded.contains(&alternate.info.id) {
-                Err(SelectError::UpstreamUnavailable)
-            } else {
-                Ok(alternate)
-            };
-        }
-        let alternate = self.select_excluding(model, None, excluded).await?;
-        if previous > 0 && alternate.info.id < 0 {
-            self.linked_platform(model, previous).await
+                alternate
+            }
+        };
+        self.check_migration_source(previous).await?;
+        if excluded.contains(&alternate.info.id) {
+            Err(SelectError::UpstreamUnavailable)
         } else {
             Ok(alternate)
         }
+    }
+
+    pub(super) async fn linked_platform_model_switch(
+        &self,
+        model: &str,
+        parent: i64,
+    ) -> std::result::Result<Selection, SelectError> {
+        if crate::catalog::embedding_model(model) {
+            return Err(SelectError::ModelUnavailable);
+        }
+        self.select_linked_platform(model, parent, true).await
     }
 
     pub(crate) async fn linked_platform(
@@ -80,34 +112,160 @@ impl Upstream {
         model: &str,
         parent: i64,
     ) -> std::result::Result<Selection, SelectError> {
-        let model_id = model.to_owned();
-        let route = self
-            .db
+        self.select_linked_platform(model, parent, false).await
+    }
+
+    async fn select_linked_platform(
+        &self,
+        model: &str,
+        parent: i64,
+        platform_only: bool,
+    ) -> std::result::Result<Selection, SelectError> {
+        let route = match self
+            .linked_platform_route(model, parent, platform_only, None)
+            .await?
+        {
+            Some(route) => route,
+            None => {
+                self.refresh_stale_codex_catalogs().await;
+                self.linked_platform_route(model, parent, platform_only, None)
+                    .await?
+                    .ok_or(SelectError::ModelUnavailable)?
+            }
+        };
+        let selection = self.select_pinned(model, route).await?;
+        let selected = Some((route, selection.info.generation));
+        if self
+            .linked_platform_route(model, parent, platform_only, selected)
+            .await?
+            != Some(route)
+        {
+            return Err(SelectError::ModelUnavailable);
+        }
+        Ok(selection)
+    }
+
+    async fn linked_platform_route(
+        &self,
+        model: &str,
+        parent: i64,
+        platform_only: bool,
+        selected: Option<(i64, i64)>,
+    ) -> std::result::Result<Option<i64>, SelectError> {
+        let requested = model.to_owned();
+        let vault = self.vault.clone();
+        self.db
             .call(move |conn| {
-                if !routes::fallback_eligible(conn, &model_id, Utc::now().timestamp())? {
-                    return Ok(None);
+                let tx = conn.transaction()?;
+                let now = Utc::now().timestamp();
+                let Some(route) = routes::linked_project(&tx, parent)? else {
+                    return Ok(Err(SelectError::ModelUnavailable));
+                };
+                if let Err(error) = migration_source(&tx, &vault, parent, now)? {
+                    return Ok(Err(error));
                 }
-                routes::linked_project(conn, parent)
+                if !routes::linked_platform_eligible(&tx, &requested, now, platform_only)? {
+                    return Ok(Ok(None));
+                }
+                if let Some((id, generation)) = selected {
+                    let current = routes::account(&tx, &vault, route, now)?;
+                    if route != id || current.info.generation != generation {
+                        return Ok(Err(SelectError::UpstreamUnavailable));
+                    }
+                    if let Some(error) =
+                        owned_pause(current.info.cooldown_until, current.info.health_until)
+                    {
+                        return Ok(Err(error));
+                    }
+                    if !routes::models(&tx, route, now)?
+                        .iter()
+                        .any(|entry| entry.id == requested)
+                    {
+                        return Ok(Err(SelectError::ModelUnavailable));
+                    }
+                }
+                Ok(Ok(Some(route)))
             })
             .await
-            .map_err(|_| SelectError::UpstreamUnavailable)?;
-        self.select_pinned(model, route.ok_or(SelectError::ModelUnavailable)?)
-            .await
+            .map_err(|_| SelectError::UpstreamUnavailable)?
+    }
+
+    async fn refresh_stale_codex_catalogs(&self) {
+        // Share discovery's lock and concurrency bound. This deadline can drop
+        // catalog reads, so use only existing access credentials. Starting an
+        // OAuth rotation here could lose a rotated token before it is saved.
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            if !self
+                .db
+                .call(|conn| stale_codex_catalogs(conn, Utc::now().timestamp()))
+                .await
+                .is_ok_and(|ids| !ids.is_empty())
+            {
+                return;
+            }
+            let _guard = self.catalog_lock.lock().await;
+            let Ok(ids) = self
+                .db
+                .call(|conn| stale_codex_catalogs(conn, Utc::now().timestamp()))
+                .await
+            else {
+                return;
+            };
+            futures_util::stream::iter(ids)
+                .map(|id| self.refresh_codex_catalog_with_current_access(id))
+                .buffer_unordered(4)
+                .for_each(|_| async {})
+                .await;
+        })
+        .await;
+    }
+
+    async fn refresh_codex_catalog_with_current_access(&self, id: i64) -> Result<()> {
+        let vault = self.vault.clone();
+        let account = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let now = Utc::now().timestamp();
+                if !account_enabled(&tx, id)? || crate::health::paused(&tx, id, now)?.is_some() {
+                    return Ok(None);
+                }
+                let account = oauth::load(&tx, &vault, id)?;
+                let usable = account.info.state == "active"
+                    && account.info.expires_at > now + oauth::MIN_ACCESS_VALIDITY_SECONDS;
+                Ok(usable.then_some(account))
+            })
+            .await?;
+        if let Some(account) = account {
+            self.codex_account_models(account).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn recovered_codex(&self, model: &str, project: i64) -> Option<Selection> {
-        let parent = self
-            .db
+        let parent = self.recovered_codex_parent(project).await?;
+        let selection = self.select_pinned(model, parent).await.ok()?;
+        self.check_cooldown(&selection).await.ok()?;
+        (self.recovered_codex_parent(project).await == Some(parent)).then_some(selection)
+    }
+
+    async fn recovered_codex_parent(&self, project: i64) -> Option<i64> {
+        let vault = self.vault.clone();
+        self.db
             .call(move |conn| {
-                let policy = crate::platform::Policy::read(conn)?;
-                if !policy.codex() {
+                let tx = conn.transaction()?;
+                let policy = crate::platform::Policy::read(&tx)?;
+                let now = Utc::now().timestamp();
+                if !policy.codex() || migration_source(&tx, &vault, project, now)?.is_err() {
                     return Ok(None);
                 }
-                let parent = routes::parent(conn, project)?;
-                if routes::linked_project(conn, parent)? != Some(project) {
+                let parent = routes::parent(&tx, project)?;
+                if !account_enabled(&tx, parent)?
+                    || routes::linked_project(&tx, parent)? != Some(project)
+                {
                     return Ok(None);
                 }
-                let quota = crate::quota::summary(conn, parent, Utc::now().timestamp())?;
+                let quota = crate::quota::summary(&tx, parent, now)?;
                 let ready = !policy.platform()
                     || (quota.status == "observed"
                         && quota.windows.iter().all(|w| w.remaining_percent > 0.));
@@ -115,8 +273,7 @@ impl Upstream {
             })
             .await
             .ok()
-            .flatten()?;
-        self.select_pinned(model, parent).await.ok()
+            .flatten()
     }
 
     pub(crate) async fn linked_resources(&self, first: i64, second: i64) -> crate::Result<bool> {
@@ -280,4 +437,15 @@ impl Upstream {
             SelectError::ModelUnavailable
         })
     }
+}
+
+fn stale_codex_catalogs(conn: &rusqlite::Connection, now: i64) -> Result<Vec<i64>> {
+    let policy = crate::platform::Policy::read(conn)?;
+    if !policy.codex() || !policy.platform() {
+        return Ok(Vec::new());
+    }
+    Ok(routes::incomplete_codex_catalogs(conn, now)?
+        .into_iter()
+        .filter_map(|(id, has_current_access)| has_current_access.then_some(id))
+        .collect())
 }

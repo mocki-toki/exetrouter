@@ -81,6 +81,9 @@ test("packed plugin loads and recovers legacy history on stock OpenCode against 
     tokens.push(req.headers.authorization ?? "")
     const value = catalog()
     value.providers.exetrouter.models["test-reasoner"].limit.input = req.headers.authorization === "Bearer synthetic-second" ? 70000 : firstLimit
+    if (enableReplay) Object.assign(value.providers.exetrouter.models, {
+      "test-platform": { ...value.providers.exetrouter.models["test-reasoner"], name: "Test Platform" },
+    })
     const reply = () => {
       res.setHeader("content-type", "application/json")
       res.end(JSON.stringify(value))
@@ -203,7 +206,9 @@ test("packed plugin loads and recovers legacy history on stock OpenCode against 
 
   if (!testReplay) return
   enableReplay = true
-  const selected = { providerID: "exetrouter", id: "test-reasoner", variant: "high" }
+  await client.rpc(ExetRouter).refresh({}, { ...request, location })
+  const previousModel = { providerID: "exetrouter", id: "test-reasoner", variant: "high" }
+  const selected = { ...previousModel, id: "test-platform" }
   const now = Date.now()
   const time = { created: now }
   const template = await client.session.create({ location, title: "Template" })
@@ -218,20 +223,21 @@ test("packed plugin loads and recovers legacy history on stock OpenCode against 
     assert.ok(response.ok, `${path} returned ${response.status}: ${await response.text()}`)
   }
   await post("/api/experimental/session/import", {
-    location, info: { ...template, id: sessionID, title: "Legacy test", model: selected },
+    location, info: { ...template, id: sessionID, title: "Legacy test", model: previousModel },
     messages: [
       { id: "msg_saved_user", type: "user", time, text: "Original user text" },
-      { id: "msg_saved_assistant", type: "assistant", agent: "build", model: selected, time: { ...time, completed: now }, finish: "stop", content: [
+      { id: "msg_saved_assistant", type: "assistant", agent: "build", model: previousModel, time: { ...time, completed: now }, finish: "stop", content: [
         { type: "text", text: "Saved assistant text" },
         { type: "tool", id: "call_saved", name: "echo", time: { ...time, completed: now }, state: {
           status: "completed", input: { text: "Saved tool input" }, content: [{ type: "text", text: "Saved tool result" }],
         } },
       ] },
-      { id: "msg_saved_checkpoint", type: "compaction", status: "completed", reason: "manual", time, model: selected,
+      { id: "msg_saved_checkpoint", type: "compaction", status: "completed", reason: "manual", time, model: previousModel,
         summary: "", native: { messages: [{ role: "assistant", content: [{ type: "compaction", provider: "exetrouter", encrypted: syntheticProof }] }] } },
     ],
   })
   const wait = () => client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(15_000) })
+  await client.session.switchModel({ sessionID, model: selected })
   await client.session.prompt({ sessionID, text: "First post-checkpoint question" })
   await wait()
   assert.equal(exchanges.length, 1)

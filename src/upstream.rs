@@ -105,13 +105,17 @@ impl std::fmt::Display for HttpPostFailure {
 impl std::error::Error for HttpPostFailure {}
 
 async fn send_inference_post(
-    request: reqwest::RequestBuilder,
+    client: &reqwest::Client,
+    request: reqwest::Request,
 ) -> std::result::Result<reqwest::Response, HttpPostFailure> {
     let start = std::time::Instant::now();
-    request.send().await.map_err(|error| HttpPostFailure {
-        elapsed_ms: start.elapsed().as_millis() as u64,
-        kind: http_error_kind(&error),
-    })
+    client
+        .execute(request)
+        .await
+        .map_err(|error| HttpPostFailure {
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            kind: http_error_kind(&error),
+        })
 }
 
 pub(crate) fn websocket_error_kind(error: &codex_tungstenite::Error) -> &'static str {
@@ -448,6 +452,10 @@ impl Upstream {
                 .await;
         }
         let account = self.account(id).await?;
+        self.codex_account_models(account).await
+    }
+
+    async fn codex_account_models(&self, account: Account) -> Result<Vec<Model>> {
         let id = account.info.id;
         let now = Utc::now().timestamp();
         if crate::catalog::fresh(account.info.catalog_updated_at, now) {
@@ -543,23 +551,21 @@ impl Upstream {
     }
 
     pub async fn account_enabled(&self, id: i64) -> crate::Result<bool> {
+        self.db.call(move |conn| account_enabled(conn, id)).await
+    }
+
+    pub(crate) async fn check_migration_source(
+        &self,
+        id: i64,
+    ) -> std::result::Result<(), SelectError> {
+        let vault = self.vault.clone();
         self.db
             .call(move |conn| {
-                if !crate::platform::Policy::read(conn)?.allows(id) {
-                    return Ok(false);
-                }
-                if id < 0 {
-                    return crate::platform::routes::enabled(conn, id);
-                }
-                // Explicit deactivation permits transfer; auth and backoff do not.
-                let disabled = conn.query_row(
-                    "SELECT state='disabled' FROM oauth_accounts WHERE id=?1",
-                    [id],
-                    |row| row.get::<_, bool>(0),
-                )?;
-                Ok(!disabled && crate::account_preferences::effective(conn, id)?.enabled)
+                let tx = conn.transaction()?;
+                migration_source(&tx, &vault, id, Utc::now().timestamp())
             })
             .await
+            .map_err(|_| SelectError::UpstreamUnavailable)?
     }
 
     pub async fn select(&self, model: &str) -> std::result::Result<Selection, SelectError> {
@@ -764,21 +770,14 @@ impl Upstream {
             if let Some(parent) = self.recovered_codex(model, id).await {
                 return Ok(parent);
             }
-            // Cross-resource replay is decided by transport after validating the input.
             if !self
                 .account_enabled(id)
                 .await
                 .map_err(|_| SelectError::UpstreamUnavailable)?
             {
-                return self.select_excluding(model, affinity, &[id]).await;
+                return Err(SelectError::UpstreamUnavailable);
             }
-            let pinned = self.select_pinned(model, id).await;
-            if matches!(&pinned, Err(SelectError::Cooldown(_))) {
-                if let Ok(alternate) = self.select_excluding(model, affinity, &[id]).await {
-                    return Ok(alternate);
-                }
-            }
-            return pinned;
+            return self.select_pinned(model, id).await;
         }
         if !self
             .account_enabled(id)
@@ -787,16 +786,27 @@ impl Upstream {
         {
             return match self.select_excluding(model, affinity, &[id]).await {
                 Ok(alternate) if alternate.info.id < 0 => self.linked_platform(model, id).await,
+                Ok(alternate) => {
+                    self.check_migration_source(id).await?;
+                    Ok(alternate)
+                }
                 result => result,
             };
         }
         let pinned = self.select_pinned(model, id).await;
+        if matches!(pinned, Err(SelectError::ModelUnavailable)) {
+            return self
+                .linked_platform_model_switch(model, id)
+                .await
+                .or(pinned);
+        }
+        if !matches!(pinned, Ok(_) | Err(SelectError::Cooldown(_))) {
+            return pinned;
+        }
         let exhausted = self.quota_exhausted(id).await?;
         let threshold = self.threshold_reached(id).await?;
         let preempted = self.routing_preempted(model, id).await?;
-        if (exhausted || threshold || preempted)
-            && matches!(pinned, Ok(_) | Err(SelectError::Cooldown(_)))
-        {
+        if exhausted || threshold || preempted {
             if let Ok(alternate) = self.select_excluding(model, affinity, &[id]).await {
                 // Avoid leaving credit-backed capacity for another exhausted subscription.
                 let better = if !exhausted && !threshold {
@@ -820,6 +830,7 @@ impl Upstream {
                         || !self.threshold_reached(alternate.info.id).await?)
                 {
                     if alternate.info.id > 0 {
+                        self.check_migration_source(id).await?;
                         return Ok(alternate);
                     }
                     if let Ok(project) = self.linked_platform(model, id).await {
@@ -1004,17 +1015,12 @@ impl Upstream {
                 let now = Utc::now().timestamp();
                 let cooldown = crate::quota::blocked_until(conn, id, now)?;
                 let health = crate::health::paused(conn, id, now)?;
-                Ok(match (cooldown, health) {
-                    (Some(c), Some(h)) => Some((c.max(h), c >= h)),
-                    (Some(c), None) => Some((c, true)),
-                    (None, Some(h)) => Some((h, false)),
-                    _ => None,
-                })
+                Ok(owned_pause(cooldown, health))
             })
             .await
             .map_err(|_| SelectError::UpstreamUnavailable)?;
-        if paused.is_some() {
-            return Err(wait_error(paused));
+        if let Some(error) = paused {
+            return Err(error);
         }
         let reservation = self
             .pool
@@ -1102,16 +1108,8 @@ impl Upstream {
             if current.info.generation != generation {
                 return Err(SelectError::UpstreamUnavailable);
             }
-            return match (current.info.cooldown_until, current.info.health_until) {
-                (Some(c), Some(h)) => Err(if c >= h {
-                    SelectError::Cooldown(c)
-                } else {
-                    SelectError::Backoff(h)
-                }),
-                (Some(c), None) => Err(SelectError::Cooldown(c)),
-                (None, Some(h)) => Err(SelectError::Backoff(h)),
-                (None, None) => Ok(()),
-            };
+            return owned_pause(current.info.cooldown_until, current.info.health_until)
+                .map_or(Ok(()), Err);
         }
         match self
             .db
@@ -1124,10 +1122,7 @@ impl Upstream {
             })
             .await
         {
-            Ok((Some(c),Some(h)))=>Err(if c>=h {SelectError::Cooldown(c)} else {SelectError::Backoff(h)}),
-            Ok((Some(until),None)) => Err(SelectError::Cooldown(until)),
-            Ok((None,Some(until)))=>Err(SelectError::Backoff(until)),
-            Ok((None,None)) => Ok(()),
+            Ok((cooldown, health)) => owned_pause(cooldown, health).map_or(Ok(()), Err),
             Err(_) => Err(SelectError::UpstreamUnavailable),
         }
     }
@@ -1141,6 +1136,34 @@ impl Upstream {
         order: i64,
         options: InferenceHeaders<'_>,
     ) -> Result<reqwest::Response> {
+        let request = self.prepare_post(account, path, body, session, options)?;
+        if account.info.id < 0 {
+            self.check_cooldown(account)
+                .await
+                .map_err(|_| "Platform route is unavailable")?;
+            let model = body["model"]
+                .as_str()
+                .ok_or("model is required")?
+                .to_owned();
+            if !self
+                .db
+                .call(move |conn| crate::platform::routes::model_spending_permitted(conn, &model))
+                .await?
+            {
+                return Err("Platform routing is disabled for this model".into());
+            }
+        }
+        self.submit_post(account, request, order).await
+    }
+
+    pub(crate) fn prepare_post(
+        &self,
+        account: &Account,
+        path: &str,
+        body: &Value,
+        session: Option<(&str, &str)>,
+        options: InferenceHeaders<'_>,
+    ) -> Result<reqwest::Request> {
         let embedding = path == "embeddings";
         if embedding
             != body["model"]
@@ -1158,20 +1181,6 @@ impl Upstream {
             {
                 return Err("unsupported Platform operation".into());
             }
-            self.check_cooldown(account)
-                .await
-                .map_err(|_| "Platform route is unavailable")?;
-            let model = body["model"]
-                .as_str()
-                .ok_or("model is required")?
-                .to_owned();
-            if !self
-                .db
-                .call(move |conn| crate::platform::routes::model_spending_permitted(conn, &model))
-                .await?
-            {
-                return Err("Platform routing is disabled for this model".into());
-            }
             let prepared;
             let body = if embedding {
                 body
@@ -1179,7 +1188,7 @@ impl Upstream {
                 prepared = crate::platform::inference_payload(body, path == "responses/compact")?;
                 &prepared
             };
-            let request = self
+            return Ok(self
                 .inference_client
                 .post(format!("{}/{path}", self.config.platform_base))
                 .bearer_auth(&account.credentials.access_token)
@@ -1191,38 +1200,8 @@ impl Upstream {
                         "text/event-stream"
                     },
                 )
-                .json(body);
-            return match send_inference_post(request).await {
-                Ok(response) => {
-                    let status = response.status().as_u16();
-                    if status == 401 {
-                        self.unauthorized(account, crate::health::Scope::Responses, order)
-                            .await?;
-                    } else if status == 408 || (500..=599).contains(&status) {
-                        self.failure(
-                            account,
-                            crate::health::Scope::Responses,
-                            order,
-                            "upstream_5xx",
-                            retry_at(response.headers()),
-                        )
-                        .await?;
-                    }
-                    Ok(response)
-                }
-                Err(failure) => {
-                    let _ = self
-                        .failure(
-                            account,
-                            crate::health::Scope::Responses,
-                            order,
-                            "transport",
-                            None,
-                        )
-                        .await;
-                    Err(failure.into())
-                }
-            };
+                .json(body)
+                .build()?);
         }
         let mut headers = inference_headers(account, body, options.responses_lite)?;
         if let Some(value) = options.turn_state {
@@ -1239,12 +1218,21 @@ impl Upstream {
         if let Some(session) = session {
             session_headers(&mut headers, session)?;
         }
-        let request = self
+        Ok(self
             .inference_client
             .post(format!("{}/{path}", self.config.base_url))
             .headers(headers)
-            .json(body);
-        match send_inference_post(request).await {
+            .json(body)
+            .build()?)
+    }
+
+    pub(crate) async fn submit_post(
+        &self,
+        account: &Account,
+        request: reqwest::Request,
+        order: i64,
+    ) -> Result<reqwest::Response> {
+        match send_inference_post(&self.inference_client, request).await {
             Ok(response) => {
                 let status = response.status().as_u16();
                 let observed = if status == 401 {
@@ -1262,7 +1250,9 @@ impl Upstream {
                 } else {
                     Ok(())
                 };
-                if observed.is_err() {
+                if account.info.id < 0 {
+                    observed?;
+                } else if observed.is_err() {
                     tracing::error!(event = "health_store_failed");
                 }
                 Ok(response)
@@ -1452,6 +1442,7 @@ impl Upstream {
                     .await?;
                 return match self.check_cooldown(account).await {
                     Err(SelectError::Cooldown(until)) => Err(SocketError::Cooldown(until)),
+                    Err(SelectError::Backoff(until)) => Err(SocketError::Backoff(until)),
                     Err(_) => Err(SocketError::Storage),
                     Ok(()) => Err(SocketError::Cooldown(Utc::now().timestamp())),
                 };
@@ -1596,6 +1587,70 @@ impl Upstream {
             })
             .await
     }
+}
+
+// Retain the admission deadline without letting a later quota deadline hide
+// an operational pause on an owned route.
+pub(crate) fn owned_pause(cooldown: Option<i64>, health: Option<i64>) -> Option<SelectError> {
+    if let Some(health) = health {
+        return Some(SelectError::Backoff(health.max(cooldown.unwrap_or(health))));
+    }
+    cooldown.map(SelectError::Cooldown)
+}
+
+pub(crate) fn migration_source(
+    conn: &rusqlite::Connection,
+    vault: &Vault,
+    id: i64,
+    now: i64,
+) -> Result<std::result::Result<(), SelectError>> {
+    if !account_enabled(conn, id)? {
+        return Ok(Ok(())); // An explicit operator change supersedes affinity.
+    }
+    if id < 0 {
+        let Ok(current) = crate::platform::routes::account(conn, vault, id, now) else {
+            return Ok(Err(SelectError::UpstreamUnavailable));
+        };
+        return Ok(current.info.health_until.map_or(Ok(()), |health| {
+            Err(SelectError::Backoff(
+                health.max(current.info.cooldown_until.unwrap_or(health)),
+            ))
+        }));
+    }
+    if let Some(retry) = crate::health::paused(conn, id, now)? {
+        let cooldown = crate::quota::blocked_until(conn, id, now)?;
+        return Ok(Err(SelectError::Backoff(
+            retry.max(cooldown.unwrap_or(retry)),
+        )));
+    }
+    let Ok(current) = oauth::load(conn, vault, id) else {
+        return Ok(Err(SelectError::UpstreamUnavailable));
+    };
+    Ok(
+        if current.info.state == "active" && current.info.expires_at > now + 60 {
+            Ok(())
+        } else {
+            Err(SelectError::UpstreamUnavailable)
+        },
+    )
+}
+
+pub(crate) fn account_enabled(conn: &rusqlite::Connection, owner: i64) -> Result<bool> {
+    if !crate::platform::Policy::read(conn)?.allows(owner) {
+        return Ok(false);
+    }
+    let id = if owner < 0 {
+        crate::platform::routes::parent(conn, owner)?
+    } else {
+        owner
+    };
+    // Explicit deactivation permits transfer; an authentication failure does not.
+    let disabled = conn.query_row(
+        "SELECT state='disabled' FROM oauth_accounts WHERE id=?1",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(!disabled && crate::account_preferences::effective(conn, id)?.enabled)
 }
 
 fn wait_error(wait: Option<(i64, bool)>) -> SelectError {
@@ -1784,9 +1839,15 @@ mod tests {
             .dns_resolver(std::sync::Arc::new(UnavailableDns))
             .build()
             .unwrap();
-        let failure = send_inference_post(client.post("http://upstream.invalid/responses"))
-            .await
-            .unwrap_err();
+        let failure = send_inference_post(
+            &client,
+            client
+                .post("http://upstream.invalid/responses")
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(failure.kind, "dns");
         assert_eq!(failure.to_string(), "upstream connection failed");
     }

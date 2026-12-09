@@ -21,6 +21,54 @@ pub(crate) fn model_spending_permitted(conn: &Connection, model: &str) -> Result
     super::Policy::read(conn)?.platform_model(conn, model, chrono::Utc::now().timestamp())
 }
 
+/// A missing or unusable catalog prevents proof. Mark accounts whose catalog
+/// can be fetched with their existing access credentials.
+pub(crate) fn incomplete_codex_catalogs(conn: &Connection, now: i64) -> Result<Vec<(i64, bool)>> {
+    let min_expiry = now + crate::oauth::MIN_ACCESS_VALIDITY_SECONDS;
+    let mut stmt = conn.prepare("SELECT a.id,a.state='active' AND a.expires_at>?3 FROM oauth_accounts a LEFT JOIN account_policy p ON p.account_id=a.id WHERE a.state<>'disabled' AND COALESCE(p.enabled,1)=1 AND (a.state<>'active' OR a.expires_at<=?3 OR a.catalog_updated_at IS NULL OR a.catalog_updated_at>?1 OR a.catalog_updated_at<=?1-?2) ORDER BY a.id")?;
+    let ids = stmt.query_map(params![now, catalog::CACHE_TTL_SECONDS, min_expiry], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    Ok(ids.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// Owned replay needs evidence from the whole eligible pool. A catalog that
+/// cannot prove absence may hide a usable Codex route for the requested model.
+pub(crate) fn linked_platform_eligible(
+    conn: &Connection,
+    model: &str,
+    now: i64,
+    platform_only: bool,
+) -> Result<bool> {
+    let policy = super::Policy::read(conn)?;
+    if !policy.platform() {
+        return Ok(false);
+    }
+    if !policy.codex() {
+        return Ok(true);
+    }
+    if !incomplete_codex_catalogs(conn, now)?.is_empty() {
+        return Ok(false);
+    }
+    if platform_only {
+        let native = conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_models m JOIN oauth_accounts a ON a.id=m.account_id LEFT JOIN account_policy p ON p.account_id=a.id WHERE m.model=?1 AND a.state='active' AND COALESCE(p.enabled,1)=1)", [model], |r| r.get::<_,bool>(0))?;
+        if native {
+            return Ok(false);
+        }
+    }
+    fallback_eligible(conn, model, now)
+}
+
+fn codex_inventory(conn: &Connection, model: &str, now: i64) -> Result<(bool, bool)> {
+    let known = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM oauth_models WHERE model=?1)",
+        [model],
+        |r| r.get::<_, bool>(0),
+    )?;
+    let incomplete=conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_accounts a LEFT JOIN account_policy p ON p.account_id=a.id WHERE a.state<>'disabled' AND COALESCE(p.enabled,1)=1 AND (a.state<>'active' OR a.catalog_updated_at IS NULL OR a.catalog_updated_at>?1 OR a.catalog_updated_at<=?1-?2))",params![now,catalog::CACHE_TTL_SECONDS],|r|r.get::<_,bool>(0))?;
+    Ok((known, incomplete))
+}
+
 /// Shared by admission and passive diagnostics: only actual native exhaustion
 /// authorizes replacing a known Codex route; operational/auth failures do not.
 pub(crate) fn fallback_eligible(conn: &Connection, model: &str, now: i64) -> Result<bool> {
@@ -31,12 +79,7 @@ pub(crate) fn fallback_eligible(conn: &Connection, model: &str, now: i64) -> Res
     if !policy.codex() || catalog::embedding_model(model) {
         return Ok(true);
     }
-    let known = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM oauth_models WHERE model=?1)",
-        [model],
-        |r| r.get::<_, bool>(0),
-    )?;
-    let incomplete=conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_accounts a LEFT JOIN account_policy p ON p.account_id=a.id WHERE a.state<>'disabled' AND COALESCE(p.enabled,1)=1 AND (a.state<>'active' OR a.catalog_updated_at IS NULL OR a.catalog_updated_at>?1 OR a.catalog_updated_at<=?1-?2))",params![now,catalog::CACHE_TTL_SECONDS],|r|r.get::<_,bool>(0))?;
+    let (known, incomplete) = codex_inventory(conn, model, now)?;
     if !known {
         return Ok(!incomplete || policy.shared_platform());
     }

@@ -9,6 +9,40 @@ pub(crate) struct Affinity {
     pub identity_session: String,
     pub thread: String,
     pub preferred: bool,
+    prompt_hint: Option<String>,
+}
+
+pub(crate) struct WebSocketScope {
+    initial_model: String,
+    prompt_hint: Option<String>,
+    identity_session: String,
+    thread: String,
+}
+
+impl WebSocketScope {
+    pub(crate) fn new(model: &str, cache: &Affinity) -> Self {
+        Self {
+            initial_model: model.to_owned(),
+            prompt_hint: cache.prompt_hint.clone(),
+            identity_session: cache.identity_session.clone(),
+            thread: cache.thread.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ScopeError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ScopeError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_request_error",
+            message: message.into(),
+        }
+    }
 }
 
 /// The default separates users without pretending to identify a conversation.
@@ -19,10 +53,16 @@ pub(crate) fn prepare(
     payload: &mut Value,
     hint: Option<&str>,
     thread_hint: Option<&str>,
-) -> Result<Affinity> {
-    let model = payload["model"].as_str().ok_or("model is required")?;
+    bound: Option<&WebSocketScope>,
+) -> std::result::Result<Affinity, ScopeError> {
+    let model = payload["model"]
+        .as_str()
+        .ok_or_else(|| ScopeError::invalid("model is required"))?;
     let supplied = match payload.get("prompt_cache_key") {
-        None | Some(Value::Null) => hint,
+        None | Some(Value::Null) => match bound {
+            Some(bound) => bound.prompt_hint.as_deref(),
+            None => hint,
+        },
         Some(Value::String(value))
             if !value.is_empty()
                 && value.chars().count() <= 64
@@ -31,76 +71,110 @@ pub(crate) fn prepare(
             Some(value.as_str())
         }
         _ => {
-            return Err(
-                "prompt_cache_key must be a nonempty string of at most 64 characters".into(),
-            )
+            return Err(ScopeError::invalid(
+                "prompt_cache_key must be a nonempty string of at most 64 characters",
+            ));
         }
     };
-    if supplied.is_some_and(|value| {
-        value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
-    }) {
-        return Err("invalid client session hint".into());
+    if supplied.is_some_and(invalid_hint) {
+        return Err(ScopeError::invalid("invalid client session hint"));
     }
-    let mut mac = Hmac::<Sha256>::new_from_slice(key)?;
-    mac.update(b"exetrouter-cache-v1\0");
-    mac.update(&user.to_be_bytes());
-    mac.update(&(model.len() as u64).to_be_bytes());
-    mac.update(model.as_bytes());
-    mac.update(if supplied.is_some() {
-        b"explicit\0"
-    } else {
-        b"default\0"
-    });
-    mac.update(supplied.unwrap_or("").as_bytes());
-    let session = hex::encode(mac.finalize().into_bytes());
+    let session = cache_scope(key, user, model, supplied);
     let preferred = supplied.is_some();
     let identity_hint = match payload.pointer("/client_metadata/session_id") {
         None | Some(Value::Null) => hint,
         Some(Value::String(value)) => Some(value.as_str()),
-        _ => return Err("invalid client session hint".into()),
+        _ => return Err(ScopeError::invalid("invalid client session hint")),
     };
-    let identity_session = if let Some(hint) = identity_hint {
-        if hint.is_empty() || hint.len() > 256 || hint.chars().any(char::is_control) {
-            return Err("invalid client session hint".into());
-        }
-        let mut mac = Hmac::<Sha256>::new_from_slice(key)?;
-        mac.update(b"exetrouter-cache-v1\0");
-        mac.update(&user.to_be_bytes());
-        mac.update(&(model.len() as u64).to_be_bytes());
-        mac.update(model.as_bytes());
-        mac.update(b"explicit\0");
-        mac.update(hint.as_bytes());
-        hex::encode(mac.finalize().into_bytes())
-    } else {
-        session.clone()
-    };
-    let thread_hint = match payload.pointer("/client_metadata/thread_id") {
-        None | Some(Value::Null) => thread_hint,
+    if identity_hint.is_some_and(invalid_hint) {
+        return Err(ScopeError::invalid("invalid client session hint"));
+    }
+    let explicit_thread = match payload.pointer("/client_metadata/thread_id") {
+        None | Some(Value::Null) => None,
         Some(Value::String(value)) => Some(value.as_str()),
-        _ => return Err("invalid client thread hint".into()),
+        _ => return Err(ScopeError::invalid("invalid client thread hint")),
     };
-    let thread = if let Some(hint) = thread_hint {
-        if hint.is_empty() || hint.len() > 256 || hint.chars().any(char::is_control) {
-            return Err("invalid client thread hint".into());
+    let thread_hint = explicit_thread.or(thread_hint);
+    if thread_hint.is_some_and(invalid_hint) {
+        return Err(ScopeError::invalid("invalid client thread hint"));
+    }
+    let (identity_session, thread) = if let Some(bound) = bound {
+        if explicit_thread
+            .is_some_and(|hint| thread_scope(key, user, &bound.initial_model, hint) != bound.thread)
+        {
+            return Err(ScopeError {
+                code: "thread_changed",
+                message: "thread identity is fixed for this WebSocket; open a new connection with full context".into(),
+            });
         }
-        let mut mac = Hmac::<Sha256>::new_from_slice(key)?;
-        mac.update(b"exetrouter-thread-v1\0");
-        mac.update(&user.to_be_bytes());
-        mac.update(&(model.len() as u64).to_be_bytes());
-        mac.update(model.as_bytes());
-        mac.update(hint.as_bytes());
-        hex::encode(mac.finalize().into_bytes())
+        if supplied != bound.prompt_hint.as_deref() {
+            return Err(ScopeError {
+                code: "cache_key_changed",
+                message:
+                    "cache key is fixed for this WebSocket; open a new connection with full context"
+                        .into(),
+            });
+        }
+        (bound.identity_session.clone(), bound.thread.clone())
     } else {
-        session.clone()
+        (
+            identity_hint.map_or_else(
+                || session.clone(),
+                |hint| cache_scope(key, user, model, Some(hint)),
+            ),
+            thread_hint.map_or_else(
+                || session.clone(),
+                |hint| thread_scope(key, user, model, hint),
+            ),
+        )
+    };
+    // The first validated hint is retained only in socket memory, to inherit it
+    // on omission while keeping the same user/model HMAC as HTTP requests.
+    let prompt_hint = if bound.is_none() {
+        supplied.map(str::to_owned)
+    } else {
+        None
     };
     payload["prompt_cache_key"] = json!(session);
-    identity_metadata(payload, &identity_session, &thread)?;
+    identity_metadata(payload, &identity_session, &thread)
+        .map_err(|error| ScopeError::invalid(error.to_string()))?;
     Ok(Affinity {
         session,
         identity_session,
         thread,
         preferred,
+        prompt_hint,
     })
+}
+
+fn invalid_hint(value: &str) -> bool {
+    value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
+}
+
+fn scope(key: &[u8], user: i64, model: &str, domain: &[u8]) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(domain);
+    mac.update(&user.to_be_bytes());
+    mac.update(&(model.len() as u64).to_be_bytes());
+    mac.update(model.as_bytes());
+    mac
+}
+
+fn cache_scope(key: &[u8], user: i64, model: &str, hint: Option<&str>) -> String {
+    let mut mac = scope(key, user, model, b"exetrouter-cache-v1\0");
+    mac.update(if hint.is_some() {
+        b"explicit\0"
+    } else {
+        b"default\0"
+    });
+    mac.update(hint.unwrap_or("").as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn thread_scope(key: &[u8], user: i64, model: &str, hint: &str) -> String {
+    let mut mac = scope(key, user, model, b"exetrouter-thread-v1\0");
+    mac.update(hint.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
 /// Native identities appear both directly and inside serialized turn metadata.
@@ -147,7 +221,7 @@ mod tests {
     fn serialized_turn_identity_matches_scoped_frame_and_preserves_tool_inventory() {
         let inventory = json!({"namespaces":[{"name":"functions","tools":["exec"]}]});
         let mut body = json!({"model":"a","client_metadata":{"session_id":"raw-native-session","thread_id":"raw-native-thread","x-codex-turn-metadata":json!({"session_id":"raw-native-session","thread_id":"raw-native-thread","tool_namespaces_info":inventory,"request_kind":"model"}).to_string()}});
-        let scoped = prepare(&[1; 32], 1, &mut body, None, None).unwrap();
+        let scoped = prepare(&[1; 32], 1, &mut body, None, None, None).unwrap();
         let turn: Value = serde_json::from_str(
             body["client_metadata"]["x-codex-turn-metadata"]
                 .as_str()
@@ -188,10 +262,11 @@ mod tests {
                 &mut json!({"model":"a","client_metadata":{"x-codex-turn-metadata":encoded}}),
                 None,
                 None,
+                None,
             )
             .err()
             .unwrap();
-            assert!(!error.to_string().contains("private-invalid-json"));
+            assert!(!error.message.contains("private-invalid-json"));
         }
     }
     #[test]
@@ -203,6 +278,7 @@ mod tests {
                 &mut json!({"model":model,"prompt_cache_key":"session"}),
                 None,
                 None,
+                None,
             )
             .unwrap()
             .session
@@ -211,13 +287,13 @@ mod tests {
         assert_ne!(explicit(1, "a"), explicit(2, "a"));
         assert_ne!(explicit(1, "a"), explicit(1, "b"));
         let mut body = json!({"model":"a"});
-        let default = prepare(&[1; 32], 1, &mut body, None, None).unwrap();
+        let default = prepare(&[1; 32], 1, &mut body, None, None, None).unwrap();
         assert!(!default.preferred);
         assert_eq!(default.session.len(), 64);
         assert_ne!(default.session, explicit(1, "a"));
         assert_eq!(
             default.session,
-            prepare(&[1; 32], 1, &mut json!({"model":"a"}), None, None)
+            prepare(&[1; 32], 1, &mut json!({"model":"a"}), None, None, None)
                 .unwrap()
                 .session
         );
@@ -227,7 +303,8 @@ mod tests {
                 1,
                 &mut json!({"model":"a","prompt_cache_key":value}),
                 None,
-                None
+                None,
+                None,
             )
             .is_err());
         }

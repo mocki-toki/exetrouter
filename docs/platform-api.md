@@ -262,7 +262,8 @@ Platform [compaction](https://developers.openai.com/api/reference/resources/resp
 uses the public unary `/responses/compact` operation, not Codex's SSE trigger.
 Its returned visible prefix and opaque checkpoint are both preserved.
 An in-band Codex `compaction_trigger` on a Platform route is rejected before
-submission. The OpenCode plugin uses portable summary compaction instead.
+Platform submission or accounting. A rejected WebSocket switch keeps the
+existing upstream binding. The OpenCode plugin uses portable summary compaction instead.
 
 With both resources enabled, Codex remains first choice. Same-model Platform
 fallback requires exhaustion of **every eligible Codex subscription for that model**.
@@ -284,8 +285,17 @@ For an existing chat, a Codex account and its configured Platform project are
 paired. When Platform serves the chat, the next portable request returns to the
 same Codex account as soon as a fresh observation confirms usable quota (or the
 operator selects Codex-only). Ordinary model, availability and backoff checks
-continue to apply. Mixed-mode spending still requires all eligible Codex routes
-for the model to be exhausted.
+continue to apply. In mixed mode, switching to a Platform-only model offered by
+the linked project does not require exhausting quota on other models. For a
+shared model, Platform spending still requires all eligible Codex routes for
+that model to be exhausted. Incomplete Codex catalogs do not establish that a
+model is Platform-only.
+
+A bound Platform WebSocket rechecks that rule when the model changes. HTTP
+requests and new WebSockets with Platform-owned context also check it because
+ownership does not prove which model last served the chat. If the check or final
+replacement admission fails, the router rejects the request before submission
+and keeps any existing upstream binding.
 
 Opaque state remains user- and project-owned. Cross-resource replay requires a
 self-contained transcript or recoverable current WebSocket history. Standalone
@@ -293,8 +303,9 @@ backend-specific reasoning can be omitted from the outbound replay of a full
 text/tool transcript; it stays in the client's saved chat and is never sent to
 the other resource. Mixed reasoning from a full resend is accepted only when its
 proofs belong to the same linked pair. Checkpoints, encrypted tool arguments,
-saved conversations and project-owned file/container references still prevent
-cross-resource replay. Codex receipts cannot authorize Platform state.
+saved conversations and project-owned references (including files, containers
+and vector stores) still prevent cross-resource replay. Codex receipts cannot
+authorize Platform state.
 Same-project HTTP continuations and bounded WS recovery preserve exact input;
 unrecoverable incremental WS requests fail before accounting/submission and need
 client-supplied full input. Public HTTP cannot emulate `generate=false` native
