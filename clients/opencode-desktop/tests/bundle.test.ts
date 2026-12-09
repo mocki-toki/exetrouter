@@ -141,7 +141,11 @@ test("rendered panel has five native web views, account details, usage graph, to
     ] }) },
     quotaHistory: async (input: typeof historyInputs[number]) => { historyInputs.push(input); const h=report.accounts[0].history!; const to=input.before??h.to; const days=input.period==="24h"?1:Number(input.period.slice(0,-1)); return {...h,from:to-days*86400,to,points:h.points.filter((p)=>p.hour>=to-days*86400&&p.hour<to),platformBalance:input.before===undefined?platformHistory:undefined} },
     profile: async () => ({ mode: "Standalone", destination: "127.0.0.1:8787", fields: [{ label: "SSH host", value: "router.example.com" }], accounts: [{id:1,email:"account@example.com",state:"active"}], clientVersion: "0.0.0-test", connection: {mode:"standalone",host:"router.example.com",port:2222,ssh_user:"routercli",identity:"/synthetic/key",api_url:null,state_dir:"/synthetic/state",listen:"127.0.0.1:8787"} }),
-    desktop: async (input: Record<string, unknown>) => { nativeActions.push(input); return {status:"saved",copied:input.action === "token_create" || input.action === "token_rotate",retryCopy:false,profile:null,update:null,login:input.action === "login_start" ? {url:"https://auth.openai.com/activate",code:"TEST-CODE"} : null} },
+    desktop: async (input: Record<string, unknown>) => {
+      nativeActions.push(input)
+      if (input.action === "token_revoke") tokenRows = tokenRows.filter((token) => token.id !== input.id)
+      return {status:"saved",copied:input.action === "token_create" || input.action === "token_rotate",retryCopy:false,profile:null,update:null,login:input.action === "login_start" ? {url:"https://auth.openai.com/activate",code:"TEST-CODE"} : null}
+    },
     update: async () => { calls.updates++; return { current: "0.0.0-test", latest: "0.0.0-test", available: false } },
   }
   type UI = Parameters<Plugin.Setup>[0]["ui"]
@@ -440,6 +444,24 @@ test("rendered panel has five native web views, account details, usage graph, to
     assert.equal(nativeActions.at(-1)?.confirmed,true)
     click("Actions for Refreshed token"); click("Revoke"); click("Revoke"); await delay(10)
     assert.equal(nativeActions.at(-1)?.action,"token_revoke")
+    assert.doesNotMatch(root.textContent, /Refreshed token/)
+    tokenRows = tokens([
+      { ...tokenList()[0], id: "tok_expired_fixture", name: "Expired fixture", expires_at: 1 },
+      { ...tokenList()[0], id: "tok_remaining_fixture", name: "Remaining fixture" },
+    ])
+    click("Refresh router snapshot"); await delay(10)
+    assert.match(root.textContent, /Expired fixture.*Expired/s)
+    click("Actions for Expired fixture")
+    const rotateExpired = [...window.document.querySelectorAll('button[role="menuitem"]')].find((button) => button.textContent === "Rotate")!
+    assert.ok(rotateExpired.hasAttribute("disabled"))
+    const beforeExpired = nativeActions.length
+    click("Rotate")
+    assert.equal(window.document.querySelector('[role="dialog"]'), null)
+    assert.equal(nativeActions.length, beforeExpired)
+    click("Revoke"); click("Revoke"); await delay(10)
+    assert.equal(nativeActions.length, beforeExpired + 1)
+    assert.deepEqual({ ...nativeActions[beforeExpired] }, { action: "token_revoke", id: "tok_expired_fixture", confirmed: true })
+    assert.doesNotMatch(root.textContent, /Expired fixture/)
     await selectTab("Usage")
     assert.doesNotMatch(root.textContent, /Could not display usage/)
     const groupControl = [...root.querySelectorAll("button")].find((b) => b.textContent === "Group: Total")!
@@ -492,9 +514,9 @@ test("rendered panel has five native web views, account details, usage graph, to
     click("Retry usage"); await delay(10)
     assert.ok(root.querySelector('.exr-compact-stats'))
     await selectTab("Tokens")
-    assert.match(root.textContent, /Refreshed token/)
+    assert.match(root.textContent, /Remaining fixture/)
     assert.ok(root.querySelector('[data-component="exr-settings-list"] [data-slot="row-control"]'))
-    assert.equal(root.querySelector('button[aria-label="View Refreshed token details"]'), null)
+    assert.equal(root.querySelector('button[aria-label="View Remaining fixture details"]'), null)
     assert.doesNotMatch(root.textContent, /Fast: Default/)
     assert.match(root.textContent, /Created/)
     await selectTab("Models")
