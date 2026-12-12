@@ -2,6 +2,8 @@
 
 Local operator commands run without SSH or upstream access. A snapshot contains SQLite, the bearer HMAC key, the OAuth encryption key and backup.json. It contains existing operational state, not new conversation bodies.
 
+The disposable `<database>.catalog.json` [public metadata cache](model-catalog.md#automatic-discovery) is outside the snapshot. A clean restore starts with bundled contracts and prices; frozen Platform request costs remain in SQLite.
+
 ## Create
 
 ```sh

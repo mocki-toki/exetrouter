@@ -83,6 +83,8 @@ You can change mode or connection later in **Settings**.
 
 In **Tokens**, create a token for the tool you want to connect. Its secret is copied directly to your clipboard. You need the **API endpoint and router token** to connect. For tools that ask for a model ID, choose one in **Models** and press Enter to copy it; Codex can select a model interactively.
 
+The running router [discovers compatible models and refreshes Standard prices](docs/model-catalog.md#automatic-discovery) in the background. Use `exr models` to see what your accounts can serve and `exr doctor` to check catalog freshness.
+
 Store the token in your password manager or service secret store. For the examples below, expose it to the client process as `EXETROUTER_TOKEN`. In Bash or Zsh, this reads a pasted token without displaying it or putting it in shell history:
 
 ```sh

@@ -3,14 +3,14 @@
 Codex models and capabilities come from the account-visible upstream catalog. Export verification is recorded in [compatibility](compatibility.md#opencode-model-import); reviewed revisions are pinned in [protocol-sources.json](protocol-sources.json).
 
 Configured [Platform routes](platform-api.md#read-only-model-availability) add
-working-key-visible IDs with reviewed Responses streaming or embeddings support.
+working-key-visible IDs with validated Responses streaming or embeddings support.
 Platform-only models follow Codex models with `source: "platform"`. Shared IDs
 keep a single Codex descriptor and gain `platform_fallback: true` only when
 permitted by routing policy and observed for a usable Platform project. This
 marks a fallback route, not an override or a guarantee of current capacity.
 Search for `Platform API` in Models or `exr models --search 'Platform API'` to see
 both categories. Unknown inventory entries are inspection-only. Embeddings
-are listed in Models, not in generation-only client exports. A reviewed
+are listed in Models, not in generation-only client exports. A compatible
 Platform-only Responses ID can route and appear in `/v1/models` without client
 metadata. Client exports omit Platform-only entries that lack the fields needed
 by that format; Codex entries still require their existing metadata validation.
@@ -29,6 +29,59 @@ exr models --search sol --capability reasoning --capability tools
 
 Repeated capabilities match all selected functions and combine with text search.
 
+## Automatic discovery
+
+A running standalone API or shared server checks which public sources are due
+for refresh at startup and every 15 minutes in the background.
+New compatible model IDs and Standard token prices do not require a router
+release. A new endpoint, request format or unsupported pricing unit still
+requires adapter work.
+
+| Data | Source and cadence | What it can change |
+| --- | --- | --- |
+| Codex query revision | The stable [`@openai/codex` release](https://registry.npmjs.org/@openai%2fcodex/latest), hourly with Codex enabled | The `client_version` for account catalog GETs, after an authenticated compatibility check. |
+| Platform contracts | [Model index](https://developers.openai.com/api/docs/models.md) and its public Markdown cards, every six hours with Platform configured and enabled | Which exact IDs in a project's working-key inventory can use a supported endpoint. |
+| Standard prices | [API pricing](https://developers.openai.com/api/docs/pricing.md), every six hours | [Token estimates](usage-pricing.md), independently of routing and availability. |
+
+Public reads require an active, enabled account. They use fixed HTTPS origins,
+no redirects and no account credentials. Only IDs in the **public index**
+generate card URLs. The router fetches at most four cards concurrently, with
+12 seconds per GET and 90 seconds per source. It never submits inference,
+redeems a credit, downloads client code or installs software to discover models.
+Set `EXR_NO_UPDATE_CHECK=1` on the process serving the API to disable these
+public checks. Authenticated account and working-key inventory reads still work.
+
+The bundled Codex query revision is `0.177.3`. A newer stable release is tried
+with current access on one eligible account, without rotating credentials.
+The reply must contain visible models with usable Codex and OpenCode metadata.
+A failed format check leaves the working version in place and defers the same
+candidate for six hours. If a promoted version becomes incompatible, discovery
+can try the previous working revision once. Authentication errors, access
+denials, throttling, retry hints and transport failures do not trigger this
+fallback. Account-specific catalogs expire normally after 15 minutes; the
+trial does not replace them or give another account access.
+
+Platform Responses cards must match their ID and declare text input and output,
+`v1/responses`, streaming, function calling, a context window and an output limit.
+Embeddings require an explicit `v1/embeddings` contract and text input.
+Deprecated, incompatible, open-weight and separately gated variants are excluded.
+The adapter exports its supported subset of modalities and explicit reasoning
+options. An unsupported or unrecognized public format cannot create a route.
+An unavailable card retains its last good contract; a partial pass retries
+after an hour. A complete pass can retire models missing from the index.
+Newly eligible IDs appear on the next working-key observation. Withdrawn
+contracts are checked even against cached inventories and at request admission.
+
+The router starts with a bundled snapshot and keeps normalized metadata in a
+private, atomically replaced `<database>.catalog.json` cache (at most 256 KiB).
+If a source is unavailable, the last usable data for that source remains in
+effect. Missing or invalid cache files fall back to the bundle on startup.
+No database migration or cache backup is required. `exr doctor --json` exposes
+the working and latest Codex revisions, check and retry times, contract and
+price counts, and refresh state under `catalog.discovery` (under `server` for
+a remote profile). `bundled`, `current`, `partial` and `stale` refer to public
+metadata, not account access or model availability.
+
 ## Metadata
 
 Schema 6 saves an allowlist of Codex ModelInfo fields: context/compaction limits, reasoning levels/default, modalities, shell/tool modes, instruction settings, Responses Lite and other request-relevant capabilities. Arbitrary account fields are excluded. Per-model metadata is bounded to 256 KiB and the upstream catalog to 1 MiB.
@@ -44,7 +97,7 @@ Duplicate Codex IDs use minimum numeric limits, intersected reasoning/modalities
 
 Optional `additional_speed_tiers` and `service_tiers` advertise only entries shared by all accounts offering the model. A missing list contributes no tiers. Different optional tiers do not discard the shared context limits or capabilities. This does not override inference service-tier policy or relax checks on incompatible defaults.
 
-OpenCode receives reported context/input headroom, reasoning variants and modalities. Unreported output limits export as `output: 0`, its unknown-limit convention. Its output reserve is a heuristic; backend support for requested output caps is validated upstream. Public API prices are not inferred.
+OpenCode receives reported context/input headroom, reasoning variants and modalities. Unreported output limits export as `output: 0`, its unknown-limit convention. Its output reserve is a heuristic; backend support for requested output caps is validated upstream. Client exports do not infer prices from model names.
 
 ```sh
 exr models

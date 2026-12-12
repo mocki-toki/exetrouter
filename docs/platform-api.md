@@ -91,7 +91,7 @@ entered amount minus standard token-cost estimates for Platform requests admitte
 after the entry. Native Codex requests and other accounts are excluded. The entry
 atomically captures a durable usage-event boundary; requests already admitted
 before it remain excluded even if they finish later. Token estimates are exact
-integer nanodollars at the implementation's reviewed standard prices, including
+integer nanodollars at the [current Standard prices](usage-pricing.md), including
 cached input and the existing long-context tier. Each new finalized estimate is
 frozen atomically with usage, not repriced on dashboard reads. This is not an
 invoice: external activity, tool/storage fees and service-tier adjustments are
@@ -177,40 +177,21 @@ The bounded, atomic inventory contains at most 2,048 unique model IDs with norma
 display names. Owner names, arbitrary metadata and payloads are discarded. The
 public Models API establishes availability only, not endpoint capabilities or a
 cash balance; no capability is guessed from a model name. The operator inventory
-retains all observed IDs. Routing uses the intersection of observed IDs with
-exact IDs reviewed for public Responses streaming or
-[embeddings](https://developers.openai.com/api/reference/resources/embeddings).
+retains all observed IDs. Routing intersects those IDs with the current
+[public endpoint contracts](model-catalog.md#automatic-discovery) for streaming
+Responses and [embeddings](https://developers.openai.com/api/reference/resources/embeddings).
 Client presentation metadata does not determine endpoint eligibility. JSON
 `routing_enabled` indicates whether that intersection is nonempty, not whether
 a particular request has available funds.
 
-The reviewed descriptors are `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`,
-`gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna` and `gpt-5.5`:
-Responses, function calling, text/image input, 1,050,000-token
-context and 128,000-token output. Public model pages were reviewed November 13,
-2026 ([Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol),
-[Astra](https://developers.openai.com/api/docs/models/gpt-6-astra),
-[5.6 Sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol),
-[5.6 Terra](https://developers.openai.com/api/docs/models/gpt-5.6-terra),
-[6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra),
-[6 Sol](https://developers.openai.com/api/docs/models/gpt-6-sol),
-[6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna),
-[5.6 Luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna),
-[5.5](https://developers.openai.com/api/docs/models/gpt-5.5)).
-GPT-5.5 supports reasoning through `xhigh`, not `max`.
-The December 12 review adds the exact [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
-ID `gpt-6.3-astra` for streaming Responses when observed on the working key.
-Standard token estimates use the published short and long tiers. The adapter
-exports its text/image and fixed-effort subset; specialized variants are not
-enabled by prefix.
-
-Additional streaming Responses IDs reviewed against the [public model pages](https://developers.openai.com/api/docs/models)
-on November 23, 2026: `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-5.4`, `gpt-5.4-pro`,
-`gpt-5.4-mini`, `gpt-5.2`, `gpt-5.2-pro` and `chat-latest`. Limits and reasoning
-settings are model-specific. A Responses listing alone does not establish streaming
-support; for example, the GPT-5.5 Pro page does not list streaming.
-Unknown inventory entries remain inspection-only until their endpoint contract
-is reviewed. No inference probe is used. Availability caches last 15 minutes.
+The [bundled snapshot](../src/discovery/bundled.json) includes 18 streaming
+Responses models and three embedding models. For example, [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+supports the text/image and fixed-effort subset of the adapter. A Responses
+listing alone is insufficient: the [GPT-5.5 Pro card](https://developers.openai.com/api/docs/models/gpt-5.5-pro)
+does not advertise streaming. Limits and reasoning options are model-specific.
+The router never grants access by prefix or by price. Inventory entries without
+a supported contract remain inspection-only. Availability is cached for 15 minutes;
+no inference probe is used.
 Distinct eligible Platform IDs follow Codex models; shared IDs retain their
 Codex descriptor and are marked as Platform fallbacks when the policy permits it.
 

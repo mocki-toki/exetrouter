@@ -151,7 +151,7 @@ Copy [the client prompt](../prompts/install-client.md) for an existing server, o
 
 ## Updates
 
-The dashboard highlights **Settings ↑** when a client update is available. Use its update action or the commands below, then reopen the dashboard. `EXR_NO_UPDATE_CHECK=1` disables automatic release checks, which send no router credentials, account or usage data. See [dashboard controls](cli.md#software-updates).
+The dashboard highlights **Settings ↑** when a client update is available. Use its update action or the commands below, then reopen the dashboard. `EXR_NO_UPDATE_CHECK=1` disables automatic release checks, which send no router credentials, account or usage data. See [dashboard controls](cli.md#software-updates). On the API host, the same setting disables [automatic public model and price checks](model-catalog.md#automatic-discovery).
 
 ```sh
 exr update --check          # Read-only version check

@@ -147,6 +147,12 @@ The TUI shows one depletion estimate, such as `-21h 30m`, in Overview and accoun
 
 Doctor reads local metadata and decrypts credentials only to extract account email labels. It does not refresh tokens, make upstream calls or run inference. Its public TLS/WSS and upstream network status remain `not_checked`. The JSON report retains `schema_version=1` and the older single-account `quota` field; `quota_accounts` adds per-account summaries for pools. Older servers may only expose the single-account summary.
 
+**Catalog data** shows the Codex query revision and freshness of public Platform
+contracts and Standard prices. For timestamps and any deferred Codex candidate,
+inspect `catalog.discovery` in standalone `exr doctor --json`, or
+`server.catalog.discovery` on a remote profile. These are metadata counts;
+`exr models` shows actual account availability. See [automatic discovery](model-catalog.md#automatic-discovery).
+
 Human dates use English weekday/month names and the local time zone of the computer running `exr`; whole percentages omit `.0`. Terminal command colors respect `NO_COLOR`, and piped output has no ANSI styling.
 
 The client sends its system IANA time zone for Usage calendar boundaries. The server adds hourly buckets for day/24h and daily buckets for week/month, including DST changes. `24h` is a rolling 86,400-second window ending at report time, with 24 hourly buckets; `day` starts at local midnight. Legacy requests without a time zone retain `Europe/Moscow` boundaries. JSON keeps Unix timestamps and counters; the `timeline` field is additive. Cached tokens are included in input; reasoning tokens are included in output. Missing counters are `null` in JSON and `—` in human output. Token plots sum reported input/output only and flag incomplete usage; missing counters are not presented as zero consumption. See [usage accounting](implementation.md#usage-accounting).
