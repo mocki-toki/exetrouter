@@ -66,6 +66,18 @@ pub(crate) fn initialize(conn: &Connection) -> Result<()> {
     registry.install(conn, false)
 }
 
+/// A dashboard attached to another standalone runtime has a separate SQLite
+/// connection. Observe its owner's atomic publishes without starting a second
+/// public refresh loop or running startup recovery on that database.
+pub(crate) fn follow(conn: &Connection) -> Result<()> {
+    if let Some(registry) = path(conn).as_deref().and_then(load) {
+        if registry != Registry::read(conn)? {
+            registry.install(conn, false)?;
+        }
+    }
+    Ok(())
+}
+
 impl Registry {
     pub(crate) fn install(&self, conn: &Connection, persist: bool) -> Result<()> {
         let json = serde_json::to_string(self)?;
@@ -89,8 +101,14 @@ impl Registry {
                     .models
                     .get(id)
                     .map(|spec| matches!(spec, Contract::Embeddings));
-                let [a, b, c, d, e, f] =
-                    self.prices.get(id).map(|r| r.map(Some)).unwrap_or_default();
+                // A zero output rate is specific to the embeddings table.
+                // Independently refreshed sources may briefly disagree.
+                let [a, b, c, d, e, f] = self
+                    .prices
+                    .get(id)
+                    .filter(|r| embedding.is_none_or(|is_vector| is_vector == (r[1] == 0)))
+                    .map(|r| r.map(Some))
+                    .unwrap_or_default();
                 statement.execute(params![id, embedding, a, b, c, d, e, f])?;
             }
         }
@@ -165,6 +183,9 @@ mod tests {
         registry
             .prices
             .insert("cost-only".into(), [1, 2, 1, 3, 4, 2]);
+        registry
+            .prices
+            .insert("new-embedding".into(), [1, 2, 1, 1, 2, 1]);
         registry.install(&conn, true).unwrap();
         assert!(embedding(&conn, "new-embedding").unwrap());
         assert_eq!(rates(&conn, "new-embedding").unwrap(), None);

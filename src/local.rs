@@ -236,6 +236,18 @@ impl Local {
         }))
     }
     pub async fn request(&self, request: ControlRequest) -> Result<Value> {
+        if self.status.is_none()
+            && matches!(
+                &request,
+                ControlRequest::Doctor
+                    | ControlRequest::Limits
+                    | ControlRequest::Models
+                    | ControlRequest::Usage { .. }
+                    | ControlRequest::UsageRange { .. }
+            )
+        {
+            self.db.call(|conn| crate::discovery::follow(conn)).await?;
+        }
         match request {
             ControlRequest::Models => {
                 Ok(json!({"object":"list","data":self.upstream.models().await?}))
@@ -361,6 +373,55 @@ impl Drop for Local {
 mod tests {
     use super::mock;
     use super::*;
+    #[tokio::test]
+    async fn attached_dashboard_tracks_catalog_publishes_without_a_second_worker() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let config = upstream::Config::new(
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+            true,
+        )
+        .unwrap();
+        let address = "127.0.0.1:0".parse().unwrap();
+        let owner = Local::open_with(root.path(), address, true, config.clone())
+            .await
+            .unwrap();
+        let reader = Local::open_with(root.path(), address, true, config)
+            .await
+            .unwrap();
+        assert!(reader.attached);
+        let before = reader.request(ControlRequest::Doctor).await.unwrap();
+        let count = before["catalog"]["discovery"]["platform_contracts"]
+            .as_u64()
+            .unwrap();
+        owner
+            .db
+            .call(|conn| {
+                let mut registry = crate::discovery::Registry::read(conn)?;
+                registry.models.insert(
+                    "new-embedding".into(),
+                    crate::discovery::Contract::Embeddings,
+                );
+                registry.install(conn, true)
+            })
+            .await
+            .unwrap();
+        let after = reader.request(ControlRequest::Doctor).await.unwrap();
+        assert_eq!(
+            after["catalog"]["discovery"]["platform_contracts"],
+            count + 1
+        );
+        std::fs::write(root.path().join("state.sqlite.catalog.json"), b"invalid").unwrap();
+        let retained = reader.request(ControlRequest::Doctor).await.unwrap();
+        assert_eq!(
+            retained["catalog"]["discovery"]["platform_contracts"],
+            count + 1
+        );
+        reader.stop().await.unwrap();
+        owner.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn standalone_recovers_abandoned_requests_only_when_starting_the_runtime_owner() {
         async fn pending(local: &Local) -> i64 {

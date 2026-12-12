@@ -62,7 +62,8 @@ def allowed_path(name):
     elif parts[0] not in ROOT_FILES | SOURCE_DIRS:
         return False
     return not any(p in {"target", ".local-state", ".git", "node_modules", "__pycache__"} for p in parts) and not (
-        name.endswith((".sqlite", ".sqlite-shm", ".sqlite-wal", ".db", ".key", ".pem", ".p12", ".pfx", ".log", ".pyc"))
+        name.endswith((".sqlite", ".sqlite-shm", ".sqlite-wal", ".catalog.json", ".db", ".key", ".pem", ".p12", ".pfx", ".log", ".pyc"))
+        or Path(name).match("*.catalog.*.tmp")
         or Path(name).name.startswith(".env")
     )
 

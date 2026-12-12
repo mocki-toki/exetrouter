@@ -8,6 +8,8 @@
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+*.catalog.json
+*.catalog.*.tmp
 *.db
 *.key
 *.privacy-key

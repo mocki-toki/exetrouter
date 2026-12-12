@@ -20,7 +20,7 @@ const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", 
 // Standard nanodollars/token: input, output, cached input; same three for long context.
 pub(crate) type Rates = [i64; 6];
 
-pub(crate) use cache::{embedding, embeddings, initialize, rates};
+pub(crate) use cache::{embedding, embeddings, follow, initialize, rates};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -263,8 +263,9 @@ impl Registry {
             && self.prices.iter().all(|(id, rates)| {
                 public_id(id)
                     && rates.iter().all(|v| (0..=1_000_000_000).contains(v))
-                    && rates[0] > 0
-                    && rates[3] > 0
+                    && (1..=rates[0]).contains(&rates[2])
+                    && (1..=rates[3]).contains(&rates[5])
+                    && (rates[1] == 0) == (rates[4] == 0)
             })
     }
 
