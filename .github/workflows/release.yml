@@ -42,10 +42,21 @@ jobs:
           mkdir -p dist staging
           cp target/release/exr target/release/exrd LICENSE staging/
           COPYFILE_DISABLE=1 tar -czf "dist/exetrouter-$TARGET_NAME.tar.gz" -C staging exr exrd LICENSE
+      - name: Test and package the Rune dashboard from the release tag
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          python3 scripts/test-rune-plugin.py
+          git archive --format=zip --prefix=exetrouter-dashboard/ --add-file=LICENSE \
+            --output=dist/exetrouter-rune.zip HEAD:clients/opencode-rune plugin.toml '*.js'
+          awk -v version="${GITHUB_REF_NAME#v}" '
+            $1 == "##" { if (selected) exit; selected = ($2 == version); next }
+            selected { print }
+          ' CHANGELOG.md > dist/release-notes.md
+          grep -q '^- ' dist/release-notes.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: dist/
           if-no-files-found: error
   container-build:
     strategy:
@@ -137,8 +148,9 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           test "$(find dist -name '*.tar.gz' | wc -l)" -eq 4
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
-          gh release create "$RELEASE_TAG" dist/*.tar.gz dist/SHA256SUMS dist/CONTAINER_IMAGE --verify-tag --generate-notes --title "ExetRouter $RELEASE_TAG"
+          (cd dist && sha256sum *.tar.gz exetrouter-rune.zip > SHA256SUMS)
+          gh release create "$RELEASE_TAG" dist/*.tar.gz dist/exetrouter-rune.zip dist/SHA256SUMS dist/CONTAINER_IMAGE \
+            --verify-tag --title "ExetRouter $RELEASE_TAG" --notes "$(cat dist/release-notes.md)" --generate-notes
       - name: Update binary Homebrew formula
         env:
           GH_TOKEN: ${{ github.token }}

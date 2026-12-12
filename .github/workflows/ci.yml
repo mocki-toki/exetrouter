@@ -35,6 +35,7 @@ jobs:
       - run: python3 scripts/test-compat-agent.py
       - run: python3 scripts/test-native-tools.py
       - run: node --test clients/opencode-v1/context.test.js
+      - run: python3 scripts/test-rune-plugin.py
       - name: Publication, package and Docker updater checks
         run: |
           python3 scripts/check-publication.py

@@ -138,6 +138,8 @@ V2 defaults to WebSocket and native compaction; `--standalone` starts a private 
 
 An optional [experimental OpenCode Desktop plugin](docs/opencode-desktop.md) adds dynamic model discovery and a native web dashboard with Overview, Usage, Tokens, Models and Settings tabs. It is built from source separately and supports OpenCode 2.2.x and 2.3.x.
 
+For [Rune Desktop](docs/opencode-desktop.md#rune-desktop), the same server plugin supplies the provider. Install the separate `exetrouter-rune.zip` dashboard and the matching `exr` client from the [release](https://github.com/mocki-toki/exetrouter/releases).
+
 ### VS Code
 
 Build the [ExetRouter extension for VS Code](docs/vscode.md) as a local VSIX. It adds discovered models to the Chat picker, a dashboard in the Activity Bar and a status bar item for all accounts in your `exr` profile.
