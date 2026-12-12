@@ -526,7 +526,7 @@ mod tests {
         let preview = f.upstream.preview_manual_reset("1").await.unwrap();
         assert!(f.mock.bodies.lock().unwrap().is_empty());
         let current = f.upstream.live_limits(1).await.unwrap();
-        let cycle = ledger::cycle(&current, now).unwrap();
+        let cycle = ledger::cycle(&current, Utc::now().timestamp()).unwrap();
         let result = f.upstream.confirm_manual_reset(preview).await.unwrap();
         assert_eq!(result.status, "reset");
         assert!(result.verified);
