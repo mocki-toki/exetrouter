@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.0
+
+- Discover compatible Codex and Platform models without rebuilding the router. Validate newer stable Codex catalog revisions in the background and keep a working fallback. Platform routing requires both a supported public contract and access through the project's working key.
+- Add GPT-6.3 Astra to the bundled catalog. Refresh Standard token prices independently of model availability, correct GPT-5.6 Sol rates and keep finalized Platform usage at its original estimate. Unknown costs stay unknown.
+- Fix Platform cost refreshes for high-precision USD amounts by summing daily line items exactly before rounding.
+- Show the active Codex query revision and public catalog and price freshness in `exr doctor`. Set `EXR_NO_UPDATE_CHECK=1` on the API host to disable public metadata checks.
+- Ship the five-tab Rune Desktop dashboard in `exetrouter-rune.zip` for Psychoscript contract 1.19. Use the matching `exr` client for profile-guarded actions, token management and Platform refresh status.
+- The server still uses database schema 21. No migration is required from 0.12.x.
+
 ## 0.12.3
 
 - Preserve conversation replay within linked Codex and Platform resources when switching models. Keep the existing WebSocket binding when the new route fails its eligibility or admission checks.
