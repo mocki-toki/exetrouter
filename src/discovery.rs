@@ -3,6 +3,8 @@
 mod cache;
 mod cards;
 mod pricing;
+#[cfg(test)]
+mod revision_tests;
 mod sources;
 pub(crate) use sources::worker;
 
@@ -127,6 +129,69 @@ pub(crate) struct Revisions {
     retry_at: Option<i64>,
 }
 
+impl Revisions {
+    fn candidate(&self, now: i64) -> Option<&str> {
+        let latest = self.latest.as_deref()?;
+        (version(latest) > version(&self.working)
+            && self
+                .checked_at
+                .is_some_and(|at| (at..at + sources::VERSION_TTL).contains(&now))
+            && self.retry_at.is_none_or(|at| now >= at))
+        .then_some(latest)
+    }
+
+    pub(crate) fn fallback(&self) -> Option<&str> {
+        let previous = self.previous.as_deref().unwrap_or(CODEX_CLIENT_VERSION);
+        (version(previous) < version(&self.working)).then_some(previous)
+    }
+}
+
+impl Registry {
+    pub(crate) fn candidate(conn: &Connection, now: i64) -> Result<Option<String>> {
+        Ok(Self::read(conn)?.codex.candidate(now).map(str::to_owned))
+    }
+
+    /// Only a response for the still-pending candidate may change the revision.
+    /// No account model list is copied into the shared metadata cache.
+    pub(crate) fn trial(
+        conn: &Connection,
+        revision: &str,
+        compatible: bool,
+        now: i64,
+    ) -> Result<()> {
+        let mut registry = Self::read(conn)?;
+        let current = &mut registry.codex;
+        if current.candidate(now) != Some(revision) {
+            return Ok(());
+        }
+        if compatible {
+            current.previous = Some(std::mem::replace(&mut current.working, revision.into()));
+            current.retry_at = None;
+        } else {
+            current.retry_at = Some(now + sources::DOCS_TTL);
+            tracing::warn!(event = "codex_catalog_revision_incompatible");
+        }
+        registry.install(conn, true)
+    }
+
+    pub(crate) fn rollback(conn: &Connection, failed: &Revisions, now: i64) -> Result<()> {
+        let mut registry = Self::read(conn)?;
+        let current = &mut registry.codex;
+        if current.working == failed.working && current.fallback() == failed.fallback() {
+            if let Some(previous) = current.fallback() {
+                current.working = previous.to_owned();
+                current.previous = None;
+                if current.latest.as_ref() == Some(&failed.working) {
+                    current.retry_at = Some(now + sources::DOCS_TTL);
+                }
+                tracing::warn!(event = "codex_catalog_revision_rolled_back");
+                registry.install(conn, true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for Revisions {
     fn default() -> Self {
         Self {
@@ -168,6 +233,14 @@ impl Registry {
             .into_iter()
             .flatten()
             .all(|v| version(v).is_some() && version(v) >= version(CODEX_CLIENT_VERSION))
+            && rev
+                .previous
+                .as_ref()
+                .is_none_or(|v| version(v) < version(&rev.working))
+            && rev
+                .latest
+                .as_ref()
+                .is_none_or(|v| version(v) >= version(&rev.working))
             && [self.models_at, self.prices_at, rev.checked_at]
                 .into_iter()
                 .flatten()

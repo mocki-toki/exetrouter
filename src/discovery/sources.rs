@@ -206,9 +206,14 @@ pub(crate) async fn worker(upstream: &Upstream, mut stop: watch::Receiver<bool>)
         tokio::select! {
             biased;
             _ = stop.changed() => break,
-            result = sources.refresh(&upstream.db) => {
-                if result.is_err() { tracing::warn!(event="model_registry_refresh_failed"); }
-            }
+            _ = async {
+                if sources.refresh(&upstream.db).await.is_err() {
+                    tracing::warn!(event="model_registry_refresh_failed");
+                }
+                if upstream.check_catalog_revision().await.is_err() {
+                    tracing::warn!(event="codex_catalog_revision_check_failed");
+                }
+            } => {}
         }
     }
 }

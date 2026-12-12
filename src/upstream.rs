@@ -1,4 +1,5 @@
 mod activation;
+mod models;
 pub(crate) mod native;
 mod platform;
 use crate::{
@@ -474,86 +475,7 @@ impl Upstream {
                 Ok(rows)
             }).await;
         }
-        let order = self.db.call(|conn| crate::health::next(conn)).await?;
-        let fetched = self
-            .client
-            .get(format!("{}/models", self.config.base_url))
-            .query(&[("client_version", CODEX_CLIENT_VERSION)])
-            .headers(account_headers(&account)?)
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await;
-        let response = match fetched {
-            Ok(response) => response,
-            Err(_) => {
-                self.failure(
-                    &account,
-                    crate::health::Scope::Catalog,
-                    order,
-                    "catalog",
-                    None,
-                )
-                .await?;
-                return Err("model discovery unavailable".into());
-            }
-        };
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            if status == 401 {
-                self.unauthorized(&account, crate::health::Scope::Catalog, order)
-                    .await?;
-            } else {
-                self.failure(
-                    &account,
-                    crate::health::Scope::Catalog,
-                    order,
-                    "catalog",
-                    retry_at(response.headers()),
-                )
-                .await?;
-            }
-            return Err("model discovery rejected".into());
-        }
-        let result: Result<Vec<Model>> = async {
-            let value = oauth::read_json(response, 1_048_576).await?;
-            let rows = value
-                .get("models")
-                .and_then(Value::as_array)
-                .ok_or("invalid model catalog")?;
-            let mut models = Vec::new();
-            for row in rows {
-                if row.get("visibility").and_then(Value::as_str) != Some("list") {
-                    continue;
-                }
-                models.push(Model::parse(row)?);
-            }
-            Ok(models)
-        }
-        .await;
-        let models = match result {
-            Ok(models) => models,
-            Err(_) => {
-                self.failure(
-                    &account,
-                    crate::health::Scope::Catalog,
-                    order,
-                    "catalog",
-                    None,
-                )
-                .await?;
-                return Err("invalid model discovery reply".into());
-            }
-        };
-        self.success(&account, crate::health::Scope::Catalog, order)
-            .await?;
-        let cache = models.clone();
-        let generation = account.info.generation;
-        self.db
-            .call(move |conn| {
-                store_model_catalog(conn, id, generation, cache, Utc::now().timestamp())
-            })
-            .await?;
-        Ok(models)
+        self.refresh_catalog(&account).await
     }
 
     pub async fn account_enabled(&self, id: i64) -> crate::Result<bool> {
