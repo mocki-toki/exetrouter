@@ -517,9 +517,14 @@ pub(crate) async fn read_json(response: reqwest::Response, limit: usize) -> Resu
 }
 
 pub(crate) async fn read_json_as<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     limit: usize,
 ) -> Result<T> {
+    let bytes = read_bounded(response, limit).await?;
+    serde_json::from_slice(&bytes).map_err(|_| "invalid upstream JSON".into())
+}
+
+pub(crate) async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "upstream read failed")? {
         if bytes.len() + chunk.len() > limit {
@@ -527,7 +532,7 @@ pub(crate) async fn read_json_as<T: serde::de::DeserializeOwned>(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).map_err(|_| "invalid upstream JSON".into())
+    Ok(bytes)
 }
 
 fn random_id() -> String {

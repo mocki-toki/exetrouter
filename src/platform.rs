@@ -597,6 +597,7 @@ impl crate::upstream::Upstream {
     pub(crate) async fn maintain_accounts(&self, stop: tokio::sync::watch::Receiver<bool>) {
         tokio::join!(
             self.automatic_accounts(stop.clone()),
+            crate::discovery::worker(self, stop.clone()),
             client::worker(self.db.clone(), self.vault.clone(), stop)
         );
     }

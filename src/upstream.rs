@@ -220,6 +220,12 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn production(&self) -> bool {
+        self.base_url == BACKEND
+            && self.issuer == oauth::ISSUER
+            && self.platform_base == crate::platform::BASE
+    }
+
     #[cfg(test)]
     pub(crate) fn mock_platform(mut self, base: &str) -> Result<Self> {
         crate::platform::validate_mock_endpoint(base)?;

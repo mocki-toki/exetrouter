@@ -1,6 +1,10 @@
 //! Public model contracts, distinct from an account's short-lived proof of access.
 //! Only the normalized, bounded fields below survive a public metadata refresh.
 mod cache;
+mod cards;
+mod pricing;
+mod sources;
+pub(crate) use sources::worker;
 
 use crate::{catalog, upstream::CODEX_CLIENT_VERSION, Result};
 use rusqlite::Connection;
