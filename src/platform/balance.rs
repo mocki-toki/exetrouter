@@ -450,6 +450,32 @@ mod tests {
         );
     }
     #[test]
+    fn usage_keeps_final_platform_prices_and_unknowns_across_rate_changes() {
+        let (db, token) = database();
+        for (request, model) in [("first", "gpt-5.5"), ("unknown", "future")] {
+            begin(&db, &token, request, 1, model, "platform_http_sse");
+            finish(&db, request, "platform_http_sse", Some(100));
+        }
+        // A later publish raises one rate and prices a previously unknown ID.
+        db.execute_batch(
+            "UPDATE temp.exr_model_rates SET short_input=6000 WHERE model='gpt-5.5';
+             INSERT INTO temp.exr_model_rates
+             SELECT 'future',embedding,short_input,short_output,short_cached,long_input,long_output,long_cached
+             FROM temp.exr_model_rates WHERE model='gpt-5.5';",
+        ).unwrap();
+        begin(&db, &token, "later", 1, "gpt-5.5", "platform_http_json");
+        finish(&db, "later", "platform_http_json", Some(100));
+        for group in [None, Some("token")] {
+            let report = usage::usage_report_for_user(&db, 1, "day", group, Some("UTC")).unwrap();
+            let row = &report.rows[0];
+            assert_eq!(row.requests, 3);
+            assert_eq!(row.unpriced_requests, 1);
+            // 98 uncached + 2 cached input tokens and 10 output tokens each.
+            assert!((row.estimated_usd.unwrap() - 0.001680).abs() < 1e-12);
+        }
+    }
+
+    #[test]
     fn standard_price_estimate_is_exact_for_cached_long_and_unknown_counters() {
         let db = Connection::open_in_memory().unwrap();
         crate::init(&db).unwrap();

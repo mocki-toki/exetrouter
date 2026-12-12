@@ -475,7 +475,7 @@ fn aggregate(
     let source = if group == "e.token_id" {
         "usage_events"
     } else {
-        "(SELECT at_utc,user_id,token_id,model,input_tokens,output_tokens,cached_input_tokens,reasoning_output_tokens FROM usage_events UNION ALL SELECT attempted_at,user_id,NULL,model,input_tokens,output_tokens,cached_input_tokens,reasoning_output_tokens FROM quota_activation_attempts)"
+        "(SELECT id,upstream_transport,at_utc,user_id,token_id,model,input_tokens,output_tokens,cached_input_tokens,reasoning_output_tokens FROM usage_events UNION ALL SELECT NULL,NULL,attempted_at,user_id,NULL,model,input_tokens,output_tokens,cached_input_tokens,reasoning_output_tokens FROM quota_activation_attempts)"
     };
     let label = if group == "e.token_id" && user_id.is_some() {
         "(SELECT t.name FROM access_tokens t WHERE t.id=e.token_id AND t.user_id=e.user_id)"
@@ -485,7 +485,11 @@ fn aggregate(
     // Rates are standard API USD per million tokens (not subscription charges).
     // Keep pricing at the request level: aggregating Astra and Sol tokens first
     // would erase both the model rate and the >272K long-context tier.
-    let price = "CASE WHEN p.short_input IS NOT NULL AND e.input_tokens IS NOT NULL AND e.output_tokens IS NOT NULL
+    // Platform rows must match the ledger, including a NULL cost when the
+    // price/counters were unknown at completion. Codex is a current equivalent.
+    let price = "CASE WHEN e.upstream_transport IN ('platform_http_sse','platform_http_json')
+        THEN (SELECT usd_nanos FROM platform_request_costs WHERE usage_id=e.id)/1000000000.0
+        WHEN p.short_input IS NOT NULL AND e.input_tokens IS NOT NULL AND e.output_tokens IS NOT NULL
         AND e.cached_input_tokens IS NOT NULL AND e.cached_input_tokens BETWEEN 0 AND e.input_tokens
         THEN ((e.input_tokens-e.cached_input_tokens)*
           CASE WHEN e.input_tokens>272000 THEN p.long_input ELSE p.short_input END
