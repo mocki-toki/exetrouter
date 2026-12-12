@@ -1,9 +1,9 @@
-//! Exact daily organization costs. Missing days remain absent, never zero-filled.
+//! Daily organization costs. Missing days remain absent, never zero-filled.
 use crate::Result;
 use chrono::{Datelike, TimeZone, Utc};
 use rusqlite::{params, Connection};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::collections::BTreeSet;
 
 pub const DAY: i64 = 86400;
@@ -34,105 +34,131 @@ pub struct Snapshot {
     pub complete: bool,
 }
 
-/// Decimal/scientific JSON numbers to exact nanodollars; never sum binary floats.
-fn nanos(value: &Value) -> Result<i64> {
-    let number = value
-        .as_number()
-        .ok_or("invalid Platform cost amount")?
-        .to_string();
-    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((&number, "0"));
+// Keep only Costs amounts as their original JSON tokens. Converting to Value
+// first can change even an exact nanodollar amount on a floating-point round trip.
+// Flattened extras require named JSON objects: Serde otherwise accepts positional
+// arrays for structs, which must not qualify as a successful read for key renewal.
+#[derive(Deserialize)]
+pub(super) struct Page {
+    object: String,
+    pub(super) has_more: bool,
+    pub(super) next_page: Option<String>,
+    data: Vec<Bucket>,
+    #[serde(flatten)]
+    _extra: IgnoredAny,
+}
+#[derive(Deserialize)]
+struct Bucket {
+    object: String,
+    start_time: i64,
+    end_time: i64,
+    results: Vec<Line>,
+    #[serde(flatten)]
+    _extra: IgnoredAny,
+}
+#[derive(Deserialize)]
+struct Line {
+    object: String,
+    amount: Amount,
+    #[serde(flatten)]
+    _extra: IgnoredAny,
+}
+#[derive(Deserialize)]
+struct Amount {
+    currency: String,
+    value: Box<RawValue>,
+    #[serde(flatten)]
+    _extra: IgnoredAny,
+}
+
+const ATTOS_PER_NANO: i128 = 1_000_000_000;
+const MAX_LINE_ATTOS: i128 = 1_000_000_000 * NANOS as i128 * ATTOS_PER_NANO;
+
+/// Parse a nonnegative JSON decimal or scientific number at 10^-18 USD.
+fn attodollars(raw: &RawValue) -> Result<i128> {
+    let number = raw.get();
+    // RawValue has already validated JSON syntax; exclude strings, negatives
+    // and other non-numeric tokens before interpreting any digits.
+    if !matches!(number.as_bytes().first(), Some(b'0'..=b'9')) {
+        return Err("invalid Platform cost amount".into());
+    }
+    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
     let exponent: i32 = exponent
         .parse()
         .map_err(|_| "invalid Platform cost precision")?;
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if whole.is_empty()
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|c| c.is_ascii_digit())
-    {
-        return Err("invalid Platform cost amount".into());
-    }
     let digits = format!("{whole}{fraction}");
-    let mut value: i128 = digits.parse().map_err(|_| "Platform cost out of range")?;
-    let shift = 9 + exponent - fraction.len() as i32;
-    if !(-32..=18).contains(&shift) {
+    let significant = digits.trim_end_matches('0');
+    if significant.is_empty() {
+        return Ok(0);
+    }
+    // Count places relative to the original decimal point, ignoring trailing
+    // zeroes. Widen before adding even an extreme, untrusted JSON exponent.
+    let shift = 18 + i64::from(exponent) + whole.len() as i64 - significant.len() as i64;
+    if !(0..=27).contains(&shift) {
         return Err("invalid Platform cost precision".into());
     }
-    if shift >= 0 {
-        value = value
-            .checked_mul(10_i128.pow(shift as u32))
-            .ok_or("Platform cost out of range")?;
-    } else {
-        let divisor = 10_i128.pow((-shift) as u32);
-        if value % divisor != 0 {
-            return Err("invalid Platform cost precision".into());
-        }
-        value /= divisor;
-    }
-    i64::try_from(value)
+    significant
+        .parse::<i128>()
         .ok()
-        .filter(|v| *v <= 1_000_000_000 * NANOS)
+        .and_then(|v| v.checked_mul(10_i128.pow(shift as u32)))
+        .filter(|v| *v <= MAX_LINE_ATTOS)
         .ok_or_else(|| "Platform cost out of range".into())
 }
 
-pub(super) fn parse_page(value: &Value, from: i64, to: i64, now: i64) -> Result<Vec<Point>> {
-    parse_range_page(value, from, to, now)
-}
-
-/// The query filters [from,to), including a partial first UTC day. Normalize
-/// only the labels, never prorate the amount returned for that explicit query.
-pub(super) fn parse_range_page(value: &Value, from: i64, to: i64, now: i64) -> Result<Vec<Point>> {
-    if value["object"] != "page" || value["has_more"].as_bool().is_none() {
-        return Err("invalid Platform costs page".into());
-    }
-    let rows = value["data"]
-        .as_array()
-        .filter(|r| r.len() <= 180)
-        .ok_or("invalid Platform costs page")?;
-    let mut points = Vec::new();
-    for row in rows {
-        let start = row["start_time"]
-            .as_i64()
-            .ok_or("invalid Platform cost interval")?;
-        let end = row["end_time"]
-            .as_i64()
-            .ok_or("invalid Platform cost interval")?;
-        if row["object"] != "bucket"
-            || (start % DAY != 0 && (start - from) % DAY != 0)
-            || start < from.div_euclid(DAY) * DAY
-            || end <= start
-            || start >= to
-            || end > start + DAY
-        {
-            return Err("invalid Platform cost interval".into());
+impl Bucket {
+    fn usd_nanos(&self) -> Result<i64> {
+        if self.results.len() > 1024 {
+            return Err("invalid Platform costs bucket".into());
         }
-        let mut amount = 0_i64;
-        for result in row["results"]
-            .as_array()
-            .filter(|r| r.len() <= 1024)
-            .ok_or("invalid Platform costs bucket")?
-        {
-            if result["object"] != "organization.costs.result"
-                || result["amount"]["currency"] != "usd"
-            {
+        let mut total = 0_i128;
+        for line in &self.results {
+            if line.object != "organization.costs.result" || line.amount.currency != "usd" {
                 return Err("unsupported Platform cost result".into());
             }
-            amount = amount
-                .checked_add(nanos(&result["amount"]["value"])?)
-                .ok_or("Platform cost out of range")?;
+            total += attodollars(&line.amount.value)?;
         }
-        points.push(Point {
-            from_utc: start.max(from),
-            // The Costs query's end_time is exclusive. A provider may label
-            // its final bucket with the full UTC day boundary; do not claim
-            // observation beyond the requested cutoff or rescale its amount.
-            to_utc: end.min(to),
-            observed_at: now,
-            usd_nanos: amount,
-        });
+        // At most 1024 * 10^27 attodollars fit comfortably in i128. Round
+        // once per bucket, half up, never reporting a positive charge as zero.
+        let nanos = (total + ATTOS_PER_NANO / 2) / ATTOS_PER_NANO;
+        if total > 0 && nanos == 0 {
+            return Err("invalid Platform cost precision".into());
+        }
+        i64::try_from(nanos).map_err(|_| "Platform cost out of range".into())
     }
-    Ok(points)
+}
+
+impl Page {
+    /// The query filters [from,to), including a partial first UTC day. Normalize
+    /// only the labels, never prorate the amount returned for that explicit query.
+    pub(super) fn points(&self, from: i64, to: i64, now: i64) -> Result<Vec<Point>> {
+        if self.object != "page" || self.data.len() > 180 {
+            return Err("invalid Platform costs page".into());
+        }
+        let mut points = Vec::with_capacity(self.data.len());
+        for row in &self.data {
+            let start = row.start_time;
+            let end = row.end_time;
+            if row.object != "bucket"
+                || start < from.div_euclid(DAY) * DAY
+                || start >= to
+                || (start % DAY != 0 && (start - from) % DAY != 0)
+                || end <= start
+                || end > start + DAY
+            {
+                return Err("invalid Platform cost interval".into());
+            }
+            points.push(Point {
+                from_utc: start.max(from),
+                // The provider may label the final bucket with the full UTC
+                // day boundary. Never claim observation past the query cutoff.
+                to_utc: end.min(to),
+                observed_at: now,
+                usd_nanos: row.usd_nanos()?,
+            });
+        }
+        Ok(points)
+    }
 }
 
 pub(super) fn save(
@@ -270,26 +296,98 @@ fn reporting_start(now: i64, day: Option<u8>) -> Result<i64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn bucket_nanos(values: &[&str]) -> Result<i64> {
+        // Use the wire tokens rather than json!(), which would round through f64.
+        let results = values
+            .iter()
+            .map(|value| format!(r#"{{"object":"organization.costs.result","amount":{{"currency":"usd","value":{value}}}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let bucket: Bucket = serde_json::from_str(&format!(
+            r#"{{"object":"bucket","start_time":0,"end_time":86400,"results":[{results}]}}"#
+        ))?;
+        bucket.usd_nanos()
+    }
+
     #[test]
-    fn exact_costs_do_not_accept_foreign_currencies_missing_amounts_or_unknown_results() {
+    fn costs_keep_wire_precision_and_round_only_the_bucket_total() {
+        assert_eq!(bucket_nanos(&[]).unwrap(), 0);
+        assert_eq!(bucket_nanos(&["0", "0.000", "0e-12"]).unwrap(), 0);
+        assert_eq!(
+            bucket_nanos(&["0.9223470770000000000"]).unwrap(),
+            922_347_077
+        );
+        assert_eq!(bucket_nanos(&["0.06", "1.25E-6"]).unwrap(), 60_001_250);
+        assert_eq!(
+            bucket_nanos(&["0.2500000004", "4e-10"]).unwrap(),
+            250_000_001
+        );
+        assert_eq!(bucket_nanos(&["0.0000000005", "5e-10"]).unwrap(), 1);
+        assert_eq!(bucket_nanos(&["0.9999999995"]).unwrap(), NANOS);
+        assert_eq!(
+            bucket_nanos(&["123456789.123456789499999999"]).unwrap(),
+            123_456_789_123_456_789
+        );
+        assert_eq!(
+            bucket_nanos(&["123456789.123456789499999999", "10e-19"]).unwrap(),
+            123_456_789_123_456_790
+        );
+        assert_eq!(bucket_nanos(&["1e+9"]).unwrap(), 1_000_000_000 * NANOS);
+    }
+
+    #[test]
+    fn invalid_or_out_of_range_costs_do_not_become_zero_or_overflow() {
+        for invalid in [
+            "null",
+            "true",
+            r#""0.25""#,
+            "{}",
+            "[]",
+            "-1",
+            "1e-10",
+            "1e-19",
+            "1.0000000000000000001",
+            "1e2147483647",
+            "1e-2147483648",
+            "1e99999999999",
+            "1000000000.0000000001",
+        ] {
+            assert!(bucket_nanos(&[invalid]).is_err(), "{invalid}");
+        }
+        assert!(bucket_nanos(&["1e9"; 10]).is_err());
+        assert!(bucket_nanos(&["0"; 1025]).is_err());
+    }
+
+    #[test]
+    fn filtered_costs_require_usd_amounts_and_known_results() {
         let base = 1_800_000_000 / DAY * DAY;
         let mut page = json!({"object":"page","has_more":false,"data":[{"object":"bucket","start_time":base,"end_time":base+DAY,"results":[{"object":"organization.costs.result","amount":{"currency":"usd","value":0.00000125}}]}]});
-        assert_eq!(
-            parse_page(&page, base, base + DAY, base + DAY).unwrap()[0].usd_nanos,
-            1250
-        );
-        let partial = parse_page(&page, base, base + 3600, base + 3600).unwrap();
+        let parse = |value: &serde_json::Value| -> Result<Vec<Point>> {
+            let page: Page = serde_json::from_str(&value.to_string())?;
+            page.points(base, base + 3600, base + 3600)
+        };
+        let partial = parse(&page).unwrap();
         assert_eq!(partial[0].to_utc, base + 3600);
         assert_eq!(
             partial[0].usd_nanos, 1250,
             "a filtered partial-day amount is not interpolated"
         );
-        for invalid in [json!(null), json!(-1), json!(1e-10)] {
-            page["data"][0]["results"][0]["amount"]["value"] = invalid;
-            assert!(parse_page(&page, base, base + DAY, base + DAY).is_err());
+        for result in [
+            json!({"object":"organization.costs.result","amount":{"currency":"eur","value":1}}),
+            json!({"object":"organization.costs.result","amount":{"currency":"usd"}}),
+            json!({"object":"other","amount":{"currency":"usd","value":1}}),
+            json!({"object":"organization.costs.result","amount":["usd",1]}),
+            json!(["organization.costs.result",{"currency":"usd","value":1}]),
+        ] {
+            page["data"][0]["results"][0] = result;
+            assert!(parse(&page).is_err());
         }
-        assert_eq!(nanos(&json!(0.06)).unwrap(), 60_000_000);
+        page["data"][0] = json!(["bucket", base, base + DAY, []]);
+        assert!(parse(&page).is_err());
+        assert!(parse(&json!(["page", false, null, []])).is_err());
     }
+
     #[test]
     fn reporting_days_clamp_short_months_without_claiming_a_grant() {
         let now = Utc

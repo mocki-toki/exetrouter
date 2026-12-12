@@ -203,7 +203,8 @@ async fn reply(
         let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
         let from = query["start_time"].parse::<i64>().unwrap();
         let to = query["end_time"].parse::<i64>().unwrap();
-        let points:Vec<_>=(from..to).step_by(86400).map(|day|json!({"object":"bucket","start_time":day,"end_time":(day+86400).min(to),"results":[{"object":"organization.costs.result","amount":{"value":0.25,"currency":if state.bad_costs {"invalid"}else{"usd"}},"private_canary":"platform-private-payload"}]})).collect();
+        // A fractional nanodollar on the wire must not block key checks or renewal.
+        let points:Vec<_>=(from..to).step_by(86400).map(|day|json!({"object":"bucket","start_time":day,"end_time":(day+86400).min(to),"results":[{"object":"organization.costs.result","amount":{"value":0.2500000004,"currency":if state.bad_costs {"invalid"}else{"usd"}},"private_canary":"platform-private-payload"}]})).collect();
         json!({"object":"page","has_more":false,"next_page":null,"data":points})
     } else if path == "/organization/projects/proj_fixture" {
         json!({"id":"proj_fixture","status":"active","name":"Synthetic"})

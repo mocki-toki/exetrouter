@@ -55,6 +55,16 @@ impl Client {
         query: &[(String, String)],
         body: Option<Value>,
     ) -> Result<Value> {
+        self.request_as(access, method, path, query, body).await
+    }
+    async fn request_as<T: serde::de::DeserializeOwned>(
+        &self,
+        access: &Access,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<Value>,
+    ) -> Result<T> {
         let parts = path.split('/').collect::<Vec<_>>();
         let allowed = match parts.as_slice() {
             ["", "organization", "costs"] => method == Method::GET,
@@ -95,7 +105,7 @@ impl Client {
             )
             .into());
         }
-        crate::oauth::read_json(response, 1024 * 1024)
+        crate::oauth::read_json_as(response, 1024 * 1024)
             .await
             .map_err(|_| "invalid Platform reply".into())
     }
@@ -189,29 +199,24 @@ impl Client {
             if let Some(page) = &page {
                 query.push(("page".into(), page.clone()));
             }
-            let value = self
-                .request(access, Method::GET, "/organization/costs", &query, None)
+            let value: costs::Page = self
+                .request_as(access, Method::GET, "/organization/costs", &query, None)
                 .await?;
-            points.extend(costs::parse_page(
-                &value,
-                from,
-                now,
-                chrono::Utc::now().timestamp(),
-            )?);
+            points.extend(value.points(from, now, chrono::Utc::now().timestamp())?);
             if points.len() > 367 {
                 return Err("Platform costs exceed the requested range".into());
             }
-            if value["has_more"] == false {
+            if !value.has_more {
                 return Ok(points);
             }
-            let next = value["next_page"]
-                .as_str()
+            let next = value
+                .next_page
                 .filter(|p| p.len() <= 512 && !p.is_empty() && !p.chars().any(char::is_control))
                 .ok_or("invalid Platform costs cursor")?;
-            if !seen.insert(next.to_owned()) {
+            if !seen.insert(next.clone()) {
                 return Err("repeated Platform costs cursor".into());
             }
-            page = Some(next.to_owned());
+            page = Some(next);
         }
         Err("Platform costs exceed the bounded scan".into())
     }

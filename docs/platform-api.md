@@ -36,9 +36,13 @@ The [organization Costs API](https://developers.openai.com/api/reference/resourc
 provides **daily USD costs across the organization**, including activity outside
 ExetRouter. It does not report verified remaining subscription credits.
 
-Only numeric daily observations are retained, with exact integer nanodollars,
-observation time and interval. Empty returned buckets confirm zero; missing
-buckets, unsupported precision/currency and failed reads never imply zero.
+Only numeric daily observations are retained, with integer nanodollars,
+observation time and interval. The router reads decimal and scientific USD
+amounts directly from JSON, sums them exactly to 18 decimal places and rounds
+each bucket once to the nearest nanodollar (ties up). A positive total too small
+to round to one nanodollar is rejected rather than recorded as zero. Empty
+returned buckets confirm zero; missing buckets, unsupported precision/currency
+and failed reads never imply zero.
 Duplicate buckets or malformed pages cannot partially overwrite a refresh.
 History retains at most 366 UTC daily buckets per configured account, even after
 a backward clock change. The refresh rereads 90 days to accept provider revisions.

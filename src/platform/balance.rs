@@ -435,8 +435,8 @@ mod tests {
         let day = 1800000000 / 86400 * 86400;
         let from = day + 1234;
         let page = serde_json::json!({"object":"page","has_more":false,"data":[{"object":"bucket","start_time":day,"end_time":day+86400,"results":[{"object":"organization.costs.result","amount":{"value":0.25,"currency":"usd"}}]}]});
-        let points =
-            super::super::costs::parse_range_page(&page, from, day + 86400, day + 86400).unwrap();
+        let page: super::super::costs::Page = serde_json::from_str(&page.to_string()).unwrap();
+        let points = page.points(from, day + 86400, day + 86400).unwrap();
         assert_eq!(
             reported(&points, from),
             Some((250_000_000, day + 86400)),

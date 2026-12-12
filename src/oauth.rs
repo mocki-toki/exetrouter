@@ -512,7 +512,14 @@ fn expires_at(response: &Value, access: &str) -> Result<i64> {
         .ok_or("OAuth expiry missing or invalid".into())
 }
 
-pub(crate) async fn read_json(mut response: reqwest::Response, limit: usize) -> Result<Value> {
+pub(crate) async fn read_json(response: reqwest::Response, limit: usize) -> Result<Value> {
+    read_json_as(response, limit).await
+}
+
+pub(crate) async fn read_json_as<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<T> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "upstream read failed")? {
         if bytes.len() + chunk.len() > limit {
