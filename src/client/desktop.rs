@@ -12,12 +12,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 struct Request {
     id: u64,
     input: Action,
+    #[serde(default)]
+    guard_profile: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Profile {},
+    TokenList {},
     TokenCreate {
         name: String,
         days: i64,
@@ -97,11 +100,60 @@ fn reply(status: &str) -> Value {
 
 impl Desktop {
     async fn request(&mut self, request: ControlRequest) -> Result<Value> {
-        self.session.connection.validate()?;
-        if self.session.connection.mode == config::Mode::Standalone {
+        let c = &self.session.connection;
+        c.validate()?;
+        if c.mode == config::Mode::Standalone {
+            if c.local.is_none() && matches!(&request, ControlRequest::TokenList) {
+                // Preserve passive token reads until an action starts the API.
+                let local =
+                    crate::local::Local::open(std::path::Path::new(&c.state_dir), c.listen, false)
+                        .await?;
+                let mut connection = c.clone();
+                connection.local = Some(local.clone());
+                let result = ssh_request(
+                    &Session {
+                        connection,
+                        json: false,
+                        command: CommandLine::Desktop,
+                    },
+                    request,
+                )
+                .await;
+                local.stop().await?;
+                return result;
+            }
             self.local().await?;
         }
         ssh_request(&self.session, request).await
+    }
+
+    async fn dispatch(&mut self, request: Request) -> Result<Value> {
+        if request.guard_profile {
+            let mut saved: config::Connection = match std::fs::read(&self.path) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                Err(error) => return Err(error.into()),
+            };
+            // Only persisted fields participate. The privacy key path belongs to the
+            // config path (or environment), and the attached runtime is process-local.
+            if serde_json::to_value(&saved)? != serde_json::to_value(&self.session.connection)? {
+                if self.secret.is_some() {
+                    return Ok(reply("profile_change_pending_copy"));
+                }
+                self.cancel_login();
+                if let Some(local) = &self.session.connection.local {
+                    local.stop().await?;
+                }
+                saved
+                    .privacy_key
+                    .clone_from(&self.session.connection.privacy_key);
+                self.session.connection = saved;
+                // The caller must reload metadata under the new revision. Never
+                // execute the triggering operation against the new connection.
+                return Ok(reply("profile_changed"));
+            }
+        }
+        self.action(request.input).await
     }
     async fn local(&mut self) -> Result<std::sync::Arc<crate::local::Local>> {
         let c = &mut self.session.connection;
@@ -185,6 +237,11 @@ impl Desktop {
             Action::Profile {} => {
                 let mut value = reply("ready");
                 value["profile"] = self.profile().await?;
+                Ok(value)
+            }
+            Action::TokenList {} => {
+                let mut value = reply("ready");
+                value["tokens"] = self.request(ControlRequest::TokenList).await?;
                 Ok(value)
             }
             Action::TokenCreate { name, days } => {
@@ -394,10 +451,11 @@ pub(super) async fn run(connection: config::Connection, path: PathBuf) -> Result
             if n == 0 { return Ok(()); }
             if n > 65_536 || !line.ends_with(b"\n") { return Err("invalid desktop frame".into()); }
             let request: Request = serde_json::from_slice(&line).map_err(|_| "invalid desktop request")?;
-            let value = match desktop.action(request.input).await {
-                Ok(value) => json!({"id":request.id,"value":value}),
+            let id = request.id;
+            let value = match desktop.dispatch(request).await {
+                Ok(value) => json!({"id":id,"value":value}),
                 // Never expose arbitrary native/upstream errors, credentials or request data.
-                Err(_) => json!({"id":request.id,"error":"Operation failed. The outcome may be unknown; refresh metadata before repeating a mutation."}),
+                Err(_) => json!({"id":id,"error":"Operation failed. The outcome may be unknown; refresh metadata before repeating a mutation."}),
             };
             let mut bytes = serde_json::to_vec(&value)?;
             if bytes.len() > 8_388_608 { return Err("desktop response too large".into()); }
@@ -426,6 +484,55 @@ mod tests {
         assert!(confirmed(false).is_err());
         assert!(confirmed(true).is_ok());
         assert!(!reply("copy_failed").to_string().contains("secret"));
+    }
+    #[tokio::test]
+    async fn rune_guard_reloads_changed_profile_without_applying_action_or_losing_pending_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("exr.json");
+        let original = config::Connection {
+            host: "old.example.test".into(),
+            ..Default::default()
+        };
+        let mut saved = original.clone();
+        saved.mode = config::Mode::Standalone;
+        let state = directory.path().join("other-state");
+        saved.state_dir = state.to_str().unwrap().into();
+        config::save(&path, &saved).unwrap();
+        let mut desktop = Desktop {
+            session: Session {
+                connection: original,
+                json: false,
+                command: CommandLine::Desktop,
+            },
+            path,
+            secret: Some(("synthetic-secret".into(), Clipboard::fixture())),
+            login: None,
+        };
+
+        // Existing Desktop frames still read the connection loaded at launch.
+        let legacy = serde_json::from_str(r#"{"id":1,"input":{"action":"profile"}}"#).unwrap();
+        let profile = desktop.dispatch(legacy).await.unwrap();
+        assert_eq!(profile["profile"]["connection"]["host"], "old.example.test");
+
+        let disable = || Request {
+            id: 2,
+            guard_profile: true,
+            input: Action::AccountDisable {
+                account: 1,
+                confirmed: true,
+            },
+        };
+        let blocked = desktop.dispatch(disable()).await.unwrap();
+        assert_eq!(blocked["status"], "profile_change_pending_copy");
+        assert!(desktop.session.connection.mode == config::Mode::Remote);
+        let retry = serde_json::from_str(r#"{"id":3,"input":{"action":"copy_retry"}}"#).unwrap();
+        assert_eq!(desktop.dispatch(retry).await.unwrap()["retryCopy"], true);
+        desktop.action(Action::CopyDiscard {}).await.unwrap();
+
+        let invalidated = desktop.dispatch(disable()).await.unwrap();
+        assert_eq!(invalidated["status"], "profile_changed");
+        assert_eq!(desktop.session.connection.state_dir, saved.state_dir);
+        assert!(!state.exists(), "stale action opened the replacement state");
     }
     #[tokio::test]
     async fn unconfirmed_mutations_do_not_open_state_or_submit_requests() {
