@@ -1,0 +1,11 @@
+id = "exetrouter-dashboard"
+name = "ExetRouter Dashboard"
+version = "0.1.0"
+os = ["macos", "linux"]
+contract = "1.19"
+entry = "init.js"
+app = "app.js"
+description = "Account capacity, usage, tokens, model catalog and native profile"
+
+[[stores]]
+name = "preferences"

@@ -10,6 +10,12 @@ from urllib.parse import urlsplit
 
 ROOT_FILES = {"AGENTS.md", "CLAUDE.md", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", ".gitignore", ".dockerignore", "flake.nix", "flake.lock"}
 SOURCE_DIRS = {"src", "tests", "docs", "deploy", "scripts", "skills", "prompts", ".github", "Formula", "nix"}
+RUNE_PLUGIN = "clients/opencode-rune"
+RUNE_FILES = {
+    "AGENTS.md", "plugin.toml", "app.js", "bridge.js", "chart.js", "components.js",
+    "dialogs.js", "forecast.js", "format.js", "init.js", "native.js", "overview.js",
+    "resources.js", "usage.js",
+}
 DESKTOP_PLUGIN = "clients/opencode-desktop"
 DESKTOP_ROOT_FILES = {".gitignore", "README.md", "package.json", "package-lock.json", "tsconfig.json", "vite.config.ts"}
 VSCODE_EXTENSION = "clients/vscode"
@@ -39,6 +45,8 @@ def allowed_path(name):
             return parts[2] in V1_FILES
         if len(parts) < 3:
             return False
+        if parts[1] == "opencode-rune":
+            return len(parts) == 3 and parts[2] in RUNE_FILES
         if parts[1] == "opencode-desktop":
             if not (len(parts) == 3 and parts[2] in DESKTOP_ROOT_FILES) and not (
                 parts[2] in {"src", "tests"} and Path(name).suffix in {".ts", ".tsx", ".css", ".mjs", ".mts"}
@@ -92,7 +100,7 @@ def main():
             paths = [root / name for name in names if name]
         else:
             paths = []
-            for entry in ROOT_FILES | SOURCE_DIRS | {DESKTOP_PLUGIN, VSCODE_EXTENSION, "clients/opencode-v1"}:
+            for entry in ROOT_FILES | SOURCE_DIRS | {RUNE_PLUGIN, DESKTOP_PLUGIN, VSCODE_EXTENSION, "clients/opencode-v1"}:
                 candidate = root / entry
                 if candidate.is_file():
                     paths.append(candidate)
@@ -126,7 +134,7 @@ def main():
                 except ValueError:
                     continue  # Deliberately malformed URL fixtures.
                 reviewed_funding = name == f"{DESKTOP_PLUGIN}/package-lock.json" and host in LOCKFILE_FUNDING_HOSTS
-                svg_namespace = name in {VSCODE_ICON, VSCODE_CHART_SCRIPT} and parsed == ("http", "www.w3.org", "/2000/svg", "", "")
+                svg_namespace = name in {VSCODE_ICON, VSCODE_CHART_SCRIPT, f"{RUNE_PLUGIN}/chart.js"} and parsed == ("http", "www.w3.org", "/2000/svg", "", "")
                 if not allowed_host(host) and not (reviewed_funding or svg_namespace):
                     errors.append((name, "unreviewed concrete endpoint"))
                     break

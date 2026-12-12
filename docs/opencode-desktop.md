@@ -202,3 +202,53 @@ The optional native test loads a packed/installed package in an isolated 2.2.x o
 server against a loopback catalog without generation. It does not prove the
 rendered Electron UI, live upstream inference, long sessions or compaction;
 the [existing compatibility matrix](compatibility.md) retains its recorded scope.
+
+## Rune Desktop
+
+The server entry of the existing OpenCode plugin supplies the ExetRouter provider,
+model catalog and session account observations to Rune as well. ExetRouter
+image tools are available separately through the [MCP endpoint](mcp.md).
+Rune uses a distinct GUI package. Use an `exr` binary built from the same source
+revision. Earlier releases, including the stock 0.12.3 client, reject guarded
+profile frames and the `token_list` action. The dashboard does not fall back to
+unguarded requests.
+
+For a source installation, run `cargo build --release --locked --bin exr` at the
+checkout root. To use the result only in Rune, install `target/release/exr` as
+`plugin-data/exetrouter-dashboard/bin/exr` under Rune's data folder. Keep the
+directory private and the binary executable. The dashboard checks, in order:
+`EXR_RUNE_BINARY` (an absolute path in Rune's app environment), this private
+installation, `exr` on `PATH`, then `~/.local/bin/exr`. Both plugin halves use
+the same lookup for reports, updates and the desktop bridge.
+
+Install `plugin.toml` and the JavaScript files from `clients/opencode-rune/` in
+`plugins/exetrouter-dashboard/` under Rune's data folder. If upgrading from the
+Luau dashboard, replace the old plugin folder with the new one. In Settings →
+Extensions → Plugins, reload plugins and enable **ExetRouter Dashboard**.
+Rune asks you to enable the plugin again when its files change.
+Choose **Open ExetRouter Dashboard** in the command palette or side panel menu.
+The dashboard requires a Psychoscript Rune host with plugin contract 1.19 or newer
+on macOS and Linux, plus `exr` from the same ExetRouter release. Set
+`EXR_CONFIG` for a non-default native profile. Native reports use the saved local
+`exr` profile; token issuance and rotation use the native clipboard. A remote
+session cannot submit local profile mutations through the panel.
+
+The five tabs follow the Electron dashboard. In Overview, open the chevron on
+an account to see its limit history, subscription and recent clients. On either
+chart, move the pointer over the plot or use the arrow keys, Home and End to
+inspect a time interval. Escape clears the cursor. In Tokens and Models, Escape
+clears the search and keeps the field focused. Rune remembers the selected tab
+and Usage filters across sessions.
+
+Rune windows share one native bridge. Settings and token actions use the profile
+revision that supplied their rows or forms. After a profile change, refresh those
+views and review any pending action again. A pending clipboard copy can still be
+retried or discarded when the saved profile changes. An unavailable remote Doctor
+report retains the last valid Overview snapshot as historical. If the router
+cannot refresh Platform data, Overview and account details dim the Platform
+meter. Hover over it for an explanation. The composer pill shows Platform quota
+as Unknown when the snapshot is stale or the Platform refresh failed.
+
+Run `python3 scripts/test-rune-plugin.py` from the source checkout with Node.js
+on PATH (or set `NODE`). This uses a synthetic offline host and does not exercise
+a live Rune window, a real profile or inference.
