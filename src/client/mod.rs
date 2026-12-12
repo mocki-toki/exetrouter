@@ -776,11 +776,12 @@ async fn doctor(args: &Session) -> Result<()> {
             println!("Next: select an accessible private key file readable only by its owner.");
         }
         if let Some(report) = &server {
-            println!("Server config      {}\nOAuth              {} · {} active · {} reauth required\nCatalog            {} · {} models\nGenerations        {}/{} for this user · {} global limit\nWebSocket          {}/{} for this user · {} global limit",
-                render::routing(&serde_json::to_value(report)?),report.oauth.status,report.oauth.active_accounts,report.oauth.reauth_required_accounts,
+            let snapshot = serde_json::to_value(report)?;
+            println!("Server config      {}\nOAuth              {} · {} active · {} reauth required\nCatalog            {} · {} models\nGenerations        {}/{} for this user · {} global limit\nWebSocket          {}/{} for this user · {} global limit{}",
+                render::routing(&snapshot),report.oauth.status,report.oauth.active_accounts,report.oauth.reauth_required_accounts,
                 report.catalog.status,report.catalog.models,
                 report.limits.generations.active_for_user,report.limits.generations.per_user_limit,report.limits.generations.global_limit,
-                report.limits.websockets.active_for_user,report.limits.websockets.per_user_limit,report.limits.websockets.global_limit);
+                report.limits.websockets.active_for_user,report.limits.websockets.per_user_limit,report.limits.websockets.global_limit,render::discovery(&snapshot,19));
             if let Some(pool) = &report.pool {
                 println!("Account pool       {} configured · {} cooling down · {} without current catalog\nPool quota         {} fresh · {} stale · {} unknown",pool.configured_accounts,pool.cooldown_accounts,pool.catalog_unavailable_accounts,pool.fresh_quota_accounts,pool.stale_quota_accounts,pool.unknown_quota_accounts);
                 if pool.backoff_accounts > 0 {

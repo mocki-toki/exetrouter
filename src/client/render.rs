@@ -243,10 +243,40 @@ pub(super) fn response(kind: &str, v: &Value) -> String {
             }
             text
         },
-        "doctor" => format!("Server       Connected\nRouting      {}\nOAuth        {} active accounts · {} require login\nModels       {} · {}\nGenerations  {} active / {} per user\nWebSockets   {} active / {} per user",routing(v),field(&v["oauth"],"active_accounts"),field(&v["oauth"],"reauth_required_accounts"),field(&v["catalog"],"models"),catalog_status(v),field(&v["limits"]["generations"],"active_for_user"),field(&v["limits"]["generations"],"per_user_limit"),field(&v["limits"]["websockets"],"active_for_user"),field(&v["limits"]["websockets"],"per_user_limit")),
+        "doctor" => format!("Server       Connected\nRouting      {}\nOAuth        {} active accounts · {} require login\nModels       {} · {}\nGenerations  {} active / {} per user\nWebSockets   {} active / {} per user",routing(v),field(&v["oauth"],"active_accounts"),field(&v["oauth"],"reauth_required_accounts"),field(&v["catalog"],"models"),catalog_status(v),field(&v["limits"]["generations"],"active_for_user"),field(&v["limits"]["generations"],"per_user_limit"),field(&v["limits"]["websockets"],"active_for_user"),field(&v["limits"]["websockets"],"per_user_limit")) + &discovery(v, 13),
         _ => "Request completed.\n".into(),
     }
 }
+pub(super) fn discovery(v: &Value, width: usize) -> String {
+    let source = &v["catalog"]["discovery"];
+    if !source.is_object() {
+        return String::new();
+    }
+    let mut revision = field(source, "codex_client_version");
+    if source["codex_latest"].is_string()
+        && source["codex_latest"] != source["codex_client_version"]
+    {
+        let latest = field(source, "codex_latest");
+        if source["codex_retry_at"].is_i64() {
+            revision.push_str(&format!(
+                " ({latest} deferred until {})",
+                date(&source["codex_retry_at"])
+            ));
+        } else {
+            revision.push_str(&format!(" ({latest} pending validation)"));
+        }
+    }
+    format!(
+        "\n{:<width$}Codex {} · {} Platform contracts ({}) · {} prices ({})",
+        "Catalog data",
+        revision,
+        field(source, "platform_contracts"),
+        field(source, "platform_status"),
+        field(source, "prices"),
+        field(source, "prices_status")
+    )
+}
+
 pub(super) fn routing(v: &Value) -> String {
     if v["configuration_status"] == "configured" {
         return "Ready".into();

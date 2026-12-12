@@ -211,6 +211,7 @@ pub(crate) struct Registry {
     #[serde(default)]
     pub(crate) codex: Revisions,
     models_at: Option<i64>,
+    models_partial_at: Option<i64>,
     prices_at: Option<i64>,
     pub(crate) models: BTreeMap<String, Contract>,
     prices: BTreeMap<String, Rates>,
@@ -241,10 +242,15 @@ impl Registry {
                 .latest
                 .as_ref()
                 .is_none_or(|v| version(v) >= version(&rev.working))
-            && [self.models_at, self.prices_at, rev.checked_at]
-                .into_iter()
-                .flatten()
-                .all(|at| at > 0 && at <= now)
+            && [
+                self.models_at,
+                self.models_partial_at,
+                self.prices_at,
+                rev.checked_at,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|at| at > 0 && at <= now)
             && rev.retry_at.is_none_or(|at| at > 0 && at <= now + 86400)
             && !self.models.is_empty()
             && self.models.len() <= MAX_MODELS
@@ -260,6 +266,32 @@ impl Registry {
                     && rates[0] > 0
                     && rates[3] > 0
             })
+    }
+
+    pub(crate) fn report(&self, now: i64) -> crate::doctor::DiscoveryReport {
+        let status = |at: Option<i64>| match at {
+            Some(t) if (t..t + sources::DOCS_TTL).contains(&now) => "current",
+            Some(_) => "stale",
+            None => "bundled",
+        };
+        crate::doctor::DiscoveryReport {
+            codex_client_version: self.codex.working.clone(),
+            codex_latest: self.codex.latest.clone(),
+            codex_checked_at: self.codex.checked_at,
+            codex_retry_at: self.codex.retry_at.filter(|at| *at > now),
+            platform_contracts: self.models.len(),
+            platform_status: match self.models_partial_at {
+                Some(at) if status(Some(at)) == "current" => "partial",
+                Some(_) => "stale",
+                None => status(self.models_at),
+            }
+            .into(),
+            platform_updated_at: self.models_at,
+            platform_partial_at: self.models_partial_at,
+            prices: self.prices.len(),
+            prices_status: status(self.prices_at).into(),
+            prices_updated_at: self.prices_at,
+        }
     }
 
     pub(crate) fn read(conn: &Connection) -> Result<Self> {

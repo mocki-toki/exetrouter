@@ -119,6 +119,24 @@ pub struct CatalogReport {
     pub status: String,
     pub models: usize,
     pub updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<DiscoveryReport>,
+}
+
+/// Source freshness is distinct from account visibility, quota and route health.
+#[derive(Serialize, Deserialize)]
+pub struct DiscoveryReport {
+    pub codex_client_version: String,
+    pub codex_latest: Option<String>,
+    pub codex_checked_at: Option<i64>,
+    pub codex_retry_at: Option<i64>,
+    pub platform_contracts: usize,
+    pub platform_status: String,
+    pub platform_updated_at: Option<i64>,
+    pub platform_partial_at: Option<i64>,
+    pub prices: usize,
+    pub prices_status: String,
+    pub prices_updated_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -326,6 +344,7 @@ pub(crate) fn snapshot(
             status: catalog_status.into(),
             models,
             updated_at: updated,
+            discovery: Some(crate::discovery::Registry::read(conn)?.report(now)),
         },
         limits,
         quota,
@@ -367,6 +386,8 @@ mod tests {
         crate::init(&conn).unwrap();
         conn.execute("INSERT INTO oauth_accounts(account_id,state,encrypted_credentials,expires_at,catalog_updated_at,created_at) VALUES('synthetic-account','active',X'00',2000,1000,1000)",[]).unwrap();
         let mut value = serde_json::to_value(report(&conn, 1050)).unwrap();
+        assert_eq!(value["catalog"]["discovery"]["prices_status"], "bundled");
+        value["catalog"]["discovery"]["unexpected"] = serde_json::json!("private-body-marker");
         let account = &mut value["quota_accounts"][0];
         account["subscription"] = serde_json::json!({"billing_day":8,"plan_usd":100,"api_budget_cents":null,"effective_api_budget_cents":10000,"secret":"private-body-marker"});
         account["routing"] = serde_json::json!({"reason":"short_window_first","best":true,"observed_at":1050,"valid_until":1110,"target_share_percent":75,"secret":"private-body-marker"});

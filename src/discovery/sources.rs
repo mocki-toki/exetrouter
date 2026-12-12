@@ -136,7 +136,7 @@ impl Sources<'_> {
                 self.prices()
             ),
             fetch_if(
-                platform && due(prior.models_at, DOCS_TTL),
+                platform && due(prior.models_at, DOCS_TTL) && due(prior.models_partial_at, 3600),
                 self.models(&prior)
             )
         );
@@ -165,6 +165,7 @@ impl Sources<'_> {
             }
             if let Some((models, complete)) = models {
                 next.models = models;
+                next.models_partial_at = (!complete).then_some(now);
                 if complete {
                     next.models_at = Some(now);
                 } else {
@@ -304,6 +305,17 @@ mod tests {
         assert_eq!(state.lock().unwrap().hits, 5);
         let initial = db.call(|conn| Registry::read(conn)).await.unwrap();
         assert_eq!(initial.models.len(), 2);
+        let report = initial.report(chrono::Utc::now().timestamp());
+        assert_eq!(report.platform_status, "current");
+        assert_eq!(report.prices_status, "current");
+        assert_eq!(report.platform_contracts, 2);
+        assert_eq!(report.codex_latest.as_deref(), Some("0.200.0"));
+        assert_eq!(
+            initial
+                .report(report.prices_updated_at.unwrap() + DOCS_TTL)
+                .prices_status,
+            "stale"
+        );
         assert_eq!(initial.models["vector"], Contract::Embeddings);
         assert_eq!(initial.prices["next"], [2000, 10000, 10, 2000, 10000, 10]);
         assert!(!initial.models.contains_key("price-only"));
