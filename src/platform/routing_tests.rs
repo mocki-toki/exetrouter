@@ -296,6 +296,121 @@ async fn newly_supported_platform_models_are_callable_only_when_observed() {
 }
 
 #[tokio::test]
+async fn runtime_contracts_require_key_visibility_and_bind_the_endpoint_even_after_withdrawal() {
+    use crate::discovery::{Contract, Registry};
+    let (dir, db, mock, upstream) = fixture().await;
+    let api = Api::open(&dir, &db, upstream.clone()).await;
+    let inventory = client::Client::new(&mock.base, true).unwrap();
+    // These are not names in the release bundle. Neither a known price nor
+    // an unrecognized working-key ID constitutes an endpoint contract.
+    mock.state.lock().unwrap().response_models = ["future-text", "vector-next", "gpt-5.5"]
+        .map(str::to_owned)
+        .into();
+    db.call(|conn| {
+        let mut registry = Registry::read(conn)?;
+        registry.models.remove("gpt-5.5");
+        registry.install(conn, true)
+    })
+    .await
+    .unwrap();
+    inventory::read(&db, Vault::new([7; 32]), &inventory, 1)
+        .await
+        .unwrap();
+    assert_eq!(upstream.models().await.unwrap().len(), 1);
+    db.call(|conn| {
+        let mut registry = Registry::read(conn)?;
+        let text = Contract::Responses {
+            context: 100000,
+            input: 90000,
+            output: 10000,
+            image: true,
+            efforts: vec![],
+            default_effort: None,
+            verbosity: false,
+        };
+        registry.models.insert("future-text".into(), text.clone());
+        registry.models.insert("docs-only".into(), text);
+        registry
+            .models
+            .insert("vector-next".into(), Contract::Embeddings);
+        registry.install(conn, true)?;
+        conn.execute("UPDATE platform_routes SET observed_at=0", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let list = api.get("models").await;
+    let models = list["data"].as_array().unwrap();
+    assert_eq!(models.len(), 3);
+    assert!(models
+        .iter()
+        .any(|m| m["id"] == "vector-next" && m["capabilities"] == json!(["embeddings"])));
+    let codex = api.get("models/codex").await;
+    let rows = codex["models"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .any(|m| m["slug"] == "future-text" && m["context_window"] == 100000));
+    for (route, key) in [
+        ("models/opencode-v1", "provider"),
+        ("models/opencode-v2", "providers"),
+    ] {
+        let export = api.get(route).await;
+        let models = &export[key]["exetrouter"]["models"];
+        assert_eq!(models["future-text"]["limit"]["input"], 90000);
+        assert!(models.get("vector-next").is_none());
+    }
+    for (path, model) in [
+        ("embeddings", "future-text"),
+        ("responses", "vector-next"),
+        ("responses", "gpt-5.5"),
+        ("responses", "docs-only"),
+    ] {
+        assert_eq!(
+            api.post(path, &json!({"model":model,"input":"fixture"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert!(mock.state.lock().unwrap().inferences.is_empty());
+    for (path, model) in [("responses", "future-text"), ("embeddings", "vector-next")] {
+        assert_eq!(
+            api.post(path, &json!({"model":model,"input":"fixture"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    db.call(|conn| {
+        assert!(snapshot(conn, 1)?.unwrap().inference_enabled);
+        let mut registry = Registry::read(conn)?;
+        registry.models.remove("future-text");
+        registry.models.remove("vector-next");
+        registry.install(conn, true)?;
+        assert!(!snapshot(conn, 1)?.unwrap().inference_enabled);
+        assert!(!routes::supports(
+            conn,
+            -1,
+            "future-text",
+            false,
+            chrono::Utc::now().timestamp()
+        )?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(upstream.models().await.unwrap().len(), 1);
+    assert!(upstream.select("future-text").await.is_err());
+    assert!(upstream.select_embedding("vector-next").await.is_err());
+    assert_eq!(mock.state.lock().unwrap().inferences.len(), 2);
+}
+
+#[tokio::test]
 async fn reviewed_platform_routes_publish_and_serve_without_client_metadata() {
     let (dir, db, mock, upstream) = fixture().await;
     let model = "gpt-5.4";

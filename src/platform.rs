@@ -465,7 +465,11 @@ pub fn snapshot(conn: &Connection, account: i64) -> Result<Option<Status>> {
         status.costs = Some(costs::snapshot(conn, account, now)?);
         status.balance = balance::snapshot(conn, account, now)?;
         status.key = keys::snapshot(conn, account, now)?;
-        status.inference_enabled=policy.platform() && conn.query_row("SELECT EXISTS(SELECT 1 FROM platform_routes r JOIN account_platform_credentials c ON c.account_id=r.account_id AND c.generation=r.credential_generation JOIN platform_settings s ON s.account_id=r.account_id AND s.project_id=r.project_id JOIN platform_working_keys k ON k.account_id=r.account_id AND k.generation=c.generation AND k.key_id=r.key_id AND k.project_id=r.project_id JOIN oauth_accounts a ON a.id=r.account_id LEFT JOIN account_policy p ON p.account_id=a.id WHERE r.account_id=?1 AND k.state='active' AND k.expires_at>?2 AND a.state='active' AND COALESCE(p.enabled,1)=1 AND r.observed_at<=?2 AND r.observed_at>?2-?3 AND r.catalog<>'[]' AND NOT EXISTS(SELECT 1 FROM platform_key_operations o WHERE o.account_id=r.account_id AND o.status<>'confirmed'))",params![account,now,crate::catalog::CACHE_TTL_SECONDS],|r|r.get::<_,bool>(0))?;
+        // Use the same key, policy and current contract fences as /models.
+        status.inference_enabled = match routes::linked_project(conn, account)? {
+            Some(owner) => !routes::observed(conn, owner, now)?.is_empty(),
+            None => false,
+        };
         status.refresh_error=conn.query_row("SELECT error FROM platform_refresh r JOIN account_platform_credentials c USING(account_id) WHERE r.account_id=?1 AND r.generation=c.generation",[account],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
     }
     Ok(result)
