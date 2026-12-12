@@ -110,7 +110,7 @@ impl Policy {
         if !self.platform() {
             return Ok(false);
         }
-        if self.shared_platform() || crate::catalog::embedding_model(model) {
+        if self.shared_platform() || crate::discovery::embedding(conn, model)? {
             return Ok(true);
         }
         // Preserve the legacy default until the operator explicitly selects resources.

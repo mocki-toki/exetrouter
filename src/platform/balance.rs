@@ -451,8 +451,11 @@ mod tests {
     }
     #[test]
     fn standard_price_estimate_is_exact_for_cached_long_and_unknown_counters() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::init(&db).unwrap();
         assert_eq!(
             usage::token_cost_nanos(
+                &db,
                 "gpt-5.5",
                 &Counters {
                     input: Some(300000),
@@ -460,15 +463,17 @@ mod tests {
                     cached_input: Some(200000),
                     reasoning_output: None
                 }
-            ),
+            )
+            .unwrap(),
             Some(1_204_500_000)
         );
         assert_eq!(
-            usage::token_cost_nanos("gpt-5.5", &Counters::default()),
+            usage::token_cost_nanos(&db, "gpt-5.5", &Counters::default()).unwrap(),
             None
         );
         assert_eq!(
             usage::token_cost_nanos(
+                &db,
                 "unknown",
                 &Counters {
                     input: Some(0),
@@ -476,7 +481,8 @@ mod tests {
                     cached_input: Some(0),
                     reasoning_output: None
                 }
-            ),
+            )
+            .unwrap(),
             None
         );
     }

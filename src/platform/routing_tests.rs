@@ -333,7 +333,7 @@ async fn reviewed_platform_routes_publish_and_serve_without_client_metadata() {
             &ids,
             chrono::Utc::now().timestamp(),
             // Supply no client descriptors, without changing production metadata.
-            |_| None,
+            |_, _| None,
         )?);
         Ok(())
     })

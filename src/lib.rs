@@ -9,6 +9,7 @@ pub mod catalog;
 mod chat;
 pub mod client;
 mod control;
+mod discovery;
 pub mod doctor;
 mod health;
 mod local;

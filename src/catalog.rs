@@ -5,13 +5,6 @@ use serde_json::{json, Map, Value};
 
 pub(crate) const CACHE_TTL_SECONDS: i64 = 15 * 60;
 
-pub(crate) fn embedding_model(id: &str) -> bool {
-    matches!(
-        id,
-        "text-embedding-3-small" | "text-embedding-3-large" | "text-embedding-ada-002"
-    )
-}
-
 pub(crate) fn fresh(updated_at: Option<i64>, now: i64) -> bool {
     updated_at.is_some_and(|at| at <= now && now.saturating_sub(at) < CACHE_TTL_SECONDS)
 }
@@ -128,6 +121,10 @@ pub fn display_name(name: &str) -> String {
 }
 
 impl Model {
+    pub(crate) fn is_embedding(&self) -> bool {
+        self.source == "platform" && self.capabilities.iter().any(|c| c == "embeddings")
+    }
+
     pub(crate) fn present(&mut self) {
         self.display_name = display_name(&self.display_name);
         self.capabilities.clear();
@@ -348,7 +345,7 @@ fn codex_metadata(model: &Model) -> Result<&Value> {
 pub fn codex(models: &[Model]) -> Result<Value> {
     let metadata = models
         .iter()
-        .filter(|model| !embedding_model(&model.id))
+        .filter(|model| !model.is_embedding())
         .filter_map(|model| match codex_metadata(model) {
             Err(_) if model.source == "platform" => None,
             result => Some(result),
@@ -438,7 +435,7 @@ fn opencode_model(model: &Model, v1: bool) -> Result<Value> {
 
 fn opencode_projection(models: &[Model], v1: bool) -> Result<Value> {
     let mut entries = Map::new();
-    for model in models.iter().filter(|model| !embedding_model(&model.id)) {
+    for model in models.iter().filter(|model| !model.is_embedding()) {
         match opencode_model(model, v1) {
             Ok(entry) => entries.insert(model.id.clone(), entry),
             Err(_) if model.source == "platform" => continue,

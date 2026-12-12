@@ -101,9 +101,7 @@ impl Upstream {
         model: &str,
         parent: i64,
     ) -> std::result::Result<Selection, SelectError> {
-        if crate::catalog::embedding_model(model) {
-            return Err(SelectError::ModelUnavailable);
-        }
+        self.policy_for_model(model, false).await?;
         self.select_linked_platform(model, parent, true).await
     }
 
@@ -295,19 +293,38 @@ impl Upstream {
             .map_err(|_| SelectError::UpstreamUnavailable)
     }
 
+    async fn policy_for_model(
+        &self,
+        model: &str,
+        embedding: bool,
+    ) -> std::result::Result<crate::platform::Policy, SelectError> {
+        let id = model.to_owned();
+        let (policy, is_embedding) = self
+            .db
+            .call(move |conn| {
+                Ok((
+                    crate::platform::Policy::read(conn)?,
+                    crate::discovery::embedding(conn, &id)?,
+                ))
+            })
+            .await
+            .map_err(|_| SelectError::UpstreamUnavailable)?;
+        if is_embedding != embedding {
+            return Err(SelectError::ModelUnavailable);
+        }
+        Ok(policy)
+    }
+
     pub(crate) async fn select_excluding(
         &self,
         model: &str,
         affinity: Option<&str>,
         excluded: &[i64],
     ) -> std::result::Result<Selection, SelectError> {
-        if crate::catalog::embedding_model(model) {
-            return Err(SelectError::ModelUnavailable);
-        }
-        let policy = self.routing_policy().await?;
+        let policy = self.policy_for_model(model, false).await?;
         if !policy.codex() {
             return self
-                .select_platform_discover(model, affinity, excluded)
+                .select_platform_discover(model, affinity, excluded, false)
                 .await;
         }
         let native = self.select_codex_excluding(model, affinity, excluded).await;
@@ -328,7 +345,7 @@ impl Upstream {
         if !eligible {
             return native;
         }
-        self.select_platform_discover(model, affinity, excluded)
+        self.select_platform_discover(model, affinity, excluded, false)
             .await
             .or(native)
     }
@@ -337,10 +354,10 @@ impl Upstream {
         &self,
         model: &str,
     ) -> std::result::Result<Selection, SelectError> {
-        if !crate::catalog::embedding_model(model) || !self.routing_policy().await?.platform() {
+        if !self.policy_for_model(model, true).await?.platform() {
             return Err(SelectError::ModelUnavailable);
         }
-        self.select_platform_discover(model, None, &[]).await
+        self.select_platform_discover(model, None, &[], true).await
     }
 
     async fn select_platform_discover(
@@ -348,8 +365,12 @@ impl Upstream {
         model: &str,
         affinity: Option<&str>,
         excluded: &[i64],
+        embedding: bool,
     ) -> std::result::Result<Selection, SelectError> {
-        match self.select_platform(model, affinity, excluded).await {
+        match self
+            .select_platform(model, affinity, excluded, embedding)
+            .await
+        {
             Err(SelectError::ModelUnavailable) => {
                 {
                     let _guard = self.catalog_lock.lock().await;
@@ -361,7 +382,8 @@ impl Upstream {
                     .await
                     .map_err(|_| SelectError::UpstreamUnavailable)?;
                 }
-                self.select_platform(model, affinity, excluded).await
+                self.select_platform(model, affinity, excluded, embedding)
+                    .await
             }
             result => result,
         }
@@ -372,6 +394,7 @@ impl Upstream {
         model: &str,
         affinity: Option<&str>,
         excluded: &[i64],
+        embedding: bool,
     ) -> std::result::Result<Selection, SelectError> {
         let vault = self.vault.clone();
         let requested = model.to_owned();
@@ -392,9 +415,11 @@ impl Upstream {
                     let Ok(account) = routes::account(conn, &vault, id, now) else {
                         continue;
                     };
-                    if routes::models(conn, id, now)
-                        .is_ok_and(|models| models.iter().any(|m| m.id == requested))
-                    {
+                    if routes::models(conn, id, now).is_ok_and(|models| {
+                        models
+                            .iter()
+                            .any(|m| m.id == requested && m.is_embedding() == embedding)
+                    }) {
                         if let Some((until, quota)) = account
                             .info
                             .cooldown_until
@@ -423,7 +448,11 @@ impl Upstream {
             let id = reservation.id;
             candidates.retain(|c| c.id != id);
             if let Ok(account) = self.account(id).await {
-                if self.validate_model(&account, model).await.is_ok() {
+                if self
+                    .validate_model(&account, model, embedding)
+                    .await
+                    .is_ok()
+                {
                     return Ok(Selection {
                         account,
                         _reservation: reservation,

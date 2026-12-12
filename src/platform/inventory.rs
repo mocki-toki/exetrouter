@@ -46,11 +46,7 @@ pub(super) fn parse(value: &Value) -> Result<Vec<Model>> {
             object: "model",
             display_name: catalog::display_name(id),
             source: "platform",
-            capabilities: if catalog::embedding_model(id) {
-                vec!["embeddings".into()]
-            } else {
-                Vec::new()
-            },
+            capabilities: Vec::new(),
         });
     }
     models.sort_by(|a, b| a.id.cmp(&b.id));
@@ -69,19 +65,25 @@ pub(super) async fn read(
             keys::working_secret(conn, &vault, account, chrono::Utc::now().timestamp())
         })
         .await?;
-    let models = client.models(&key.secret).await?;
+    let mut models = client.models(&key.secret).await?;
     let observed = models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
-    let routing_enabled = db
+    let (routing_enabled, embeddings) = db
         .call(move |conn| {
-            super::routes::publish(
+            let enabled = super::routes::publish(
                 conn,
                 account,
                 &key.identity,
                 &observed,
                 chrono::Utc::now().timestamp(),
-            )
+            )?;
+            Ok((enabled, crate::discovery::embeddings(conn)?))
         })
         .await?;
+    for model in &mut models {
+        if embeddings.contains(&model.id) {
+            model.capabilities.push("embeddings".into());
+        }
+    }
     Ok(
         json!({"object":"list","data":models,"observed_at":chrono::Utc::now().timestamp(),"routing_enabled":routing_enabled}),
     )
@@ -91,9 +93,9 @@ pub(super) fn render(value: &Value) -> String {
     let mut text = format!(
         "Platform model availability\n{}\n",
         if value["routing_enabled"] == true {
-            "Only reviewed Responses and embedding models are eligible for routing; other entries are availability only."
+            "Only models with a supported Responses or embeddings contract are eligible for routing; other entries are availability only."
         } else {
-            "Availability only; no reviewed model is available for routing."
+            "Availability only; no compatible model is available for routing."
         }
     );
     for row in value["data"].as_array().into_iter().flatten() {

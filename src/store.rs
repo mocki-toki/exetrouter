@@ -47,7 +47,7 @@ pub fn init(conn: &Connection) -> Result<()> {
     crate::quota_history::prune(&tx, chrono::Utc::now().timestamp())?;
     crate::platform::prune(&tx, chrono::Utc::now().timestamp())?;
     tx.commit()?;
-    Ok(())
+    crate::discovery::initialize(conn)
 }
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -77,6 +77,7 @@ impl Database {
                     "This command requires an initialized database with the current schema".into(),
                 );
             }
+            crate::discovery::initialize(&conn)?;
             Ok(conn)
         })
         .await

@@ -268,6 +268,7 @@ struct Admission {
     account_id: i64,
     generation: i64,
     model: String,
+    embedding: bool,
     vault: crate::oauth::Vault,
     platform: PlatformAdmission,
     sources: [Option<i64>; 2],
@@ -325,6 +326,9 @@ impl Admission {
         };
         if let Some(failure) = crate::upstream::owned_pause(cooldown, health) {
             return Ok(Err(AdmissionError::Target(failure)));
+        }
+        if !crate::platform::routes::supports(conn, id, &self.model, self.embedding, now)? {
+            return Ok(Err(AdmissionError::Target(SelectError::ModelUnavailable)));
         }
         if id < 0 {
             use crate::platform::routes;
@@ -583,6 +587,7 @@ impl RequestLog {
             account_id: account.info.id,
             generation: account.info.generation,
             model: record.model.clone(),
+            embedding: record.surface == "embeddings",
             vault: state
                 .upstream
                 .as_ref()

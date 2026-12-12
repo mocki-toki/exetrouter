@@ -355,17 +355,20 @@ impl Upstream {
 
     pub async fn models(&self) -> Result<Vec<Model>> {
         let _guard = self.catalog_lock.lock().await;
-        let accounts = self
+        let (accounts, embeddings) = self
             .db
             .call(|conn| {
                 if !crate::platform::Policy::read(conn)?.codex() {
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), Default::default()));
                 }
-                Ok(oauth::list(conn)?
-                    .into_iter()
-                    .filter(|info| info.state == "active")
-                    .map(|info| info.id)
-                    .collect::<Vec<_>>())
+                Ok((
+                    oauth::list(conn)?
+                        .into_iter()
+                        .filter(|info| info.state == "active")
+                        .map(|info| info.id)
+                        .collect::<Vec<_>>(),
+                    crate::discovery::embeddings(conn)?,
+                ))
             })
             .await?;
         let has_codex_accounts = !accounts.is_empty();
@@ -381,10 +384,7 @@ impl Upstream {
             match result {
                 Ok(models) => {
                     successful += 1;
-                    for model in models
-                        .into_iter()
-                        .filter(|m| !crate::catalog::embedding_model(&m.id))
-                    {
+                    for model in models.into_iter().filter(|m| !embeddings.contains(&m.id)) {
                         match available.entry(model.id.clone()) {
                             std::collections::btree_map::Entry::Vacant(entry) => {
                                 entry.insert(model);
@@ -1046,16 +1046,14 @@ impl Upstream {
         account: &Account,
         model: &str,
     ) -> std::result::Result<(), SelectError> {
-        if crate::catalog::embedding_model(model) {
-            return Err(SelectError::ModelUnavailable);
-        }
-        self.validate_model(account, model).await
+        self.validate_model(account, model, false).await
     }
 
     async fn validate_model(
         &self,
         account: &Account,
         model: &str,
+        embedding: bool,
     ) -> std::result::Result<(), SelectError> {
         if account.info.id < 0 {
             let requested = model.to_owned();
@@ -1087,7 +1085,7 @@ impl Upstream {
             .await
             .map_err(|_| SelectError::UpstreamUnavailable)?
             .iter()
-            .any(|entry| entry.id == model)
+            .any(|entry| entry.id == model && entry.is_embedding() == embedding)
         {
             return Err(SelectError::ModelUnavailable);
         }
@@ -1137,21 +1135,26 @@ impl Upstream {
         options: InferenceHeaders<'_>,
     ) -> Result<reqwest::Response> {
         let request = self.prepare_post(account, path, body, session, options)?;
-        if account.info.id < 0 {
+        let owner = account.info.id;
+        if owner < 0 {
             self.check_cooldown(account)
                 .await
                 .map_err(|_| "Platform route is unavailable")?;
-            let model = body["model"]
-                .as_str()
-                .ok_or("model is required")?
-                .to_owned();
-            if !self
-                .db
-                .call(move |conn| crate::platform::routes::model_spending_permitted(conn, &model))
-                .await?
-            {
-                return Err("Platform routing is disabled for this model".into());
-            }
+        }
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        let embedding = path == "embeddings";
+        if !self
+            .db
+            .call(move |conn| {
+                use crate::platform::routes;
+                Ok(
+                    routes::supports(conn, owner, &model, embedding, Utc::now().timestamp())?
+                        && (owner > 0 || routes::model_spending_permitted(conn, &model)?),
+                )
+            })
+            .await?
+        {
+            return Err("model unavailable for this endpoint".into());
         }
         self.submit_post(account, request, order).await
     }
@@ -1165,12 +1168,8 @@ impl Upstream {
         options: InferenceHeaders<'_>,
     ) -> Result<reqwest::Request> {
         let embedding = path == "embeddings";
-        if embedding
-            != body["model"]
-                .as_str()
-                .is_some_and(crate::catalog::embedding_model)
-            || (embedding && account.info.id >= 0)
-        {
+        // Direct POST and server admission check the current per-database contract before sending.
+        if embedding && account.info.id >= 0 {
             return Err("model unavailable for this endpoint".into());
         }
         if account.info.id < 0 {

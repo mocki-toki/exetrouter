@@ -138,7 +138,9 @@ pub fn finish_request(conn: &Connection, request_id: &str, outcome: &RequestOutc
                 "platform_http_sse" | "platform_http_json"
             )
         })
-        .and_then(|model| token_cost_nanos(model, counters));
+        .map(|model| token_cost_nanos(&tx, model, counters))
+        .transpose()?
+        .flatten();
     let changed=tx.execute("UPDATE usage_events SET status=?1,input_tokens=?2,output_tokens=?3,cached_input_tokens=?4,reasoning_output_tokens=?5,upstream_transport=?6,upstream_request_id=?7,upstream_response_id=?8,duration_ms=?9 WHERE request_id=?10 AND status IN ('accepted','sent')",params![outcome.status,counters.input,counters.output,counters.cached_input,counters.reasoning_output,outcome.upstream_transport,outcome.upstream_request_id,outcome.upstream_response_id,outcome.duration_ms,request_id])?;
     if changed != 1 {
         return Err("request missing or already finalized".into());
@@ -442,43 +444,24 @@ pub fn usage_range_for_user(
     })
 }
 
-// Standard token prices, nanodollars per token. Shared with the frozen Platform
-// estimate; these are not invoices and exclude tool fees and tier adjustments.
-const TOKEN_PRICES: &[(&str, [i64; 6])] = &[
-    ("text-embedding-3-small", [20, 0, 20, 20, 0, 20]),
-    ("text-embedding-3-large", [130, 0, 130, 130, 0, 130]),
-    ("text-embedding-ada-002", [100, 0, 100, 100, 0, 100]),
-    ("gpt-6.3-astra", [8000, 40000, 400, 16000, 60000, 800]),
-    ("gpt-6.2-astra", [8000, 40000, 400, 16000, 60000, 800]),
-    ("gpt-6.2-sol", [2000, 10000, 100, 4000, 15000, 200]),
-    ("gpt-6-astra", [10000, 50000, 1000, 20000, 75000, 2000]),
-    ("gpt-6.1-sol", [2000, 10000, 100, 4000, 15000, 200]),
-    ("gpt-6.1-terra", [1000, 5000, 50, 2000, 7500, 100]),
-    ("gpt-6-luna", [100, 500, 10, 200, 750, 20]),
-    ("gpt-6-sol", [2000, 10000, 200, 4000, 15000, 400]),
-    ("gpt-5.6-sol", [4000, 20000, 400, 8000, 30000, 800]),
-    ("gpt-5.6-terra", [2000, 12000, 200, 4000, 18000, 400]),
-    ("gpt-5.6-luna", [200, 1200, 20, 400, 1800, 40]),
-    ("gpt-5.5", [5000, 30000, 500, 10000, 45000, 1000]),
-    ("gpt-5.4", [2500, 15000, 250, 5000, 22500, 500]),
-    ("gpt-5.4-pro", [30000, 180000, 30000, 60000, 270000, 60000]),
-    ("gpt-5.4-mini", [750, 4500, 75, 750, 4500, 75]),
-    ("gpt-5.2", [1750, 14000, 175, 1750, 14000, 175]),
-    ("gpt-5.2-pro", [21000, 168000, 21000, 21000, 168000, 21000]),
-    ("chat-latest", [5000, 30000, 500, 5000, 30000, 500]),
-];
-
-pub(crate) fn token_cost_nanos(model: &str, counters: &Counters) -> Option<i64> {
-    let (_, rates) = TOKEN_PRICES.iter().find(|(id, _)| *id == model)?;
-    let (input, output, cached) = (counters.input?, counters.output?, counters.cached_input?);
-    if input < 0 || output < 0 || cached < 0 || cached > input {
-        return None;
-    }
-    let tier = if input > 272000 { 3 } else { 0 };
-    (input - cached)
-        .checked_mul(rates[tier])?
-        .checked_add(output.checked_mul(rates[tier + 1])?)?
-        .checked_add(cached.checked_mul(rates[tier + 2])?)
+// Standard token estimates exclude tool fees and tier adjustments. A missing
+// price or counter is unknown; a finalized Platform estimate is never repriced.
+pub(crate) fn token_cost_nanos(
+    conn: &Connection,
+    model: &str,
+    counters: &Counters,
+) -> Result<Option<i64>> {
+    Ok(crate::discovery::rates(conn, model)?.and_then(|rates| {
+        let (input, output, cached) = (counters.input?, counters.output?, counters.cached_input?);
+        if input < 0 || output < 0 || cached < 0 || cached > input {
+            return None;
+        }
+        let tier = if input > 272000 { 3 } else { 0 };
+        (input - cached)
+            .checked_mul(rates[tier])?
+            .checked_add(output.checked_mul(rates[tier + 1])?)?
+            .checked_add(cached.checked_mul(rates[tier + 2])?)
+    }))
 }
 
 fn aggregate(
@@ -502,31 +485,20 @@ fn aggregate(
     // Rates are standard API USD per million tokens (not subscription charges).
     // Keep pricing at the request level: aggregating Astra and Sol tokens first
     // would erase both the model rate and the >272K long-context tier.
-    let prices = format!(
-        "VALUES {}",
-        TOKEN_PRICES
-            .iter()
-            .map(|(id, r)| format!(
-                "('{id}',{},{},{},{},{},{})",
-                r[0], r[1], r[2], r[3], r[4], r[5]
-            ))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let price = "CASE WHEN p.model IS NOT NULL AND e.input_tokens IS NOT NULL AND e.output_tokens IS NOT NULL
+    let price = "CASE WHEN p.short_input IS NOT NULL AND e.input_tokens IS NOT NULL AND e.output_tokens IS NOT NULL
         AND e.cached_input_tokens IS NOT NULL AND e.cached_input_tokens BETWEEN 0 AND e.input_tokens
         THEN ((e.input_tokens-e.cached_input_tokens)*
           CASE WHEN e.input_tokens>272000 THEN p.long_input ELSE p.short_input END
           + e.cached_input_tokens*CASE WHEN e.input_tokens>272000 THEN p.long_cached ELSE p.short_cached END
           + e.output_tokens*CASE WHEN e.input_tokens>272000 THEN p.long_output ELSE p.short_output END)/1000000000.0 END";
-    let sql = format!("WITH p(model,short_input,short_output,short_cached,long_input,long_output,long_cached) AS ({prices}) SELECT {group},COUNT(*),
+    let sql = format!("SELECT {group},COUNT(*),
         SUM(CASE WHEN e.input_tokens IS NULL OR e.output_tokens IS NULL THEN 1 ELSE 0 END),
         SUM(e.input_tokens),SUM(e.output_tokens),SUM(e.cached_input_tokens),SUM(e.reasoning_output_tokens),
         SUM(CASE WHEN e.input_tokens IS NOT NULL AND e.output_tokens IS NOT NULL THEN 1 ELSE 0 END),
         SUM(CASE WHEN (e.input_tokens IS NULL) != (e.output_tokens IS NULL) THEN 1 ELSE 0 END),
         {label},SUM({price}),SUM({price} IS NULL)
         FROM {source} e JOIN users u ON u.id=e.user_id
-        LEFT JOIN p ON p.model=e.model
+        LEFT JOIN temp.exr_model_rates p ON p.model=e.model
         WHERE e.at_utc>=?1 AND e.at_utc<?2 AND (?3 IS NULL OR e.user_id=?3) GROUP BY {group} ORDER BY {group}");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
@@ -564,6 +536,8 @@ mod tests {
 
     #[test]
     fn platform_gpt_6_prices_include_cached_tokens_and_the_long_context_tier() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
         let counters = |input| Counters {
             input: Some(input),
             output: Some(100),
@@ -572,16 +546,16 @@ mod tests {
         };
         for model in ["gpt-6.2-astra", "gpt-6.3-astra"] {
             assert_eq!(
-                token_cost_nanos(model, &counters(272000)),
+                token_cost_nanos(&db, model, &counters(272000)).unwrap(),
                 Some(271900 * 8000_i64 + 100 * (400 + 40000))
             );
             assert_eq!(
-                token_cost_nanos(model, &counters(272001)),
+                token_cost_nanos(&db, model, &counters(272001)).unwrap(),
                 Some(271901 * 16000_i64 + 100 * (800 + 60000))
             );
         }
         assert_eq!(
-            token_cost_nanos("gpt-6.2-sol", &counters(272001)),
+            token_cost_nanos(&db, "gpt-6.2-sol", &counters(272001)).unwrap(),
             Some(271901 * 4000_i64 + 100 * (200 + 15000))
         );
     }
