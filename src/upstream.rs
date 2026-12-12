@@ -29,7 +29,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 // Catalog discovery revision; this does not claim full native-client compatibility.
-pub const CODEX_CLIENT_VERSION: &str = "0.169.0";
+pub const CODEX_CLIENT_VERSION: &str = "0.177.3";
 pub const BACKEND: &str = "https://chatgpt.com/backend-api/codex";
 
 fn io_error_kind(error: &std::io::Error) -> Option<&'static str> {

@@ -247,6 +247,7 @@ async fn platform_catalog_is_observed_source_ordered_and_fallback_is_only_for_al
 async fn newly_supported_platform_models_are_callable_only_when_observed() {
     let (dir, db, mock, upstream) = fixture().await;
     let ids = [
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-5.4",

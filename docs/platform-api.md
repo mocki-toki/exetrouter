@@ -194,6 +194,12 @@ context and 128,000-token output. Public model pages were reviewed November 13,
 [5.6 Luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna),
 [5.5](https://developers.openai.com/api/docs/models/gpt-5.5)).
 GPT-5.5 supports reasoning through `xhigh`, not `max`.
+The December 12 review adds the exact [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+ID `gpt-6.3-astra` for streaming Responses when observed on the working key.
+Standard token estimates use the published short and long tiers. The adapter
+exports its text/image and fixed-effort subset; specialized variants are not
+enabled by prefix.
+
 Additional streaming Responses IDs reviewed against the [public model pages](https://developers.openai.com/api/docs/models)
 on November 23, 2026: `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-5.4`, `gpt-5.4-pro`,
 `gpt-5.4-mini`, `gpt-5.2`, `gpt-5.2-pro` and `chat-latest`. Limits and reasoning

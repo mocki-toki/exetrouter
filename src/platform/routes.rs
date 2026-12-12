@@ -160,7 +160,8 @@ pub(crate) fn available(conn: &Connection, owner: i64, now: i64) -> Result<bool>
 fn supports_responses(id: &str) -> bool {
     matches!(
         id,
-        "gpt-6.2-astra"
+        "gpt-6.3-astra"
+            | "gpt-6.2-astra"
             | "gpt-6.2-sol"
             | "gpt-6.1-sol"
             | "gpt-6.1-terra"
@@ -187,7 +188,7 @@ fn presentation_metadata(id: &str) -> Option<Value> {
     const THROUGH_XHIGH: &[&str] = &["none", "low", "medium", "high", "xhigh"];
     const PRO: &[&str] = &["medium", "high", "xhigh"];
     let (context, efforts, default) = match id {
-        "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6-astra" => {
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6-astra" => {
             (1050000, REASONING, Some("medium"))
         }
         "gpt-6.1-terra" | "gpt-6-sol" | "gpt-6-luna" | "gpt-5.6-sol" | "gpt-5.6-terra"
@@ -423,6 +424,7 @@ mod tests {
     #[test]
     fn reviewed_descriptors_are_explicit_responses_models_not_slug_inference() {
         let ids = [
+            "gpt-6.3-astra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
             "gpt-6.1-sol",
@@ -459,7 +461,11 @@ mod tests {
                 has_none,
                 !matches!(
                     model.id.as_str(),
-                    "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6-astra"
+                    "gpt-6.3-astra"
+                        | "gpt-6.2-astra"
+                        | "gpt-6.2-sol"
+                        | "gpt-6.1-sol"
+                        | "gpt-6-astra"
                 )
             );
             let has_max = meta["supported_reasoning_levels"]
@@ -493,6 +499,7 @@ mod tests {
             }
         }
         for id in [
+            "gpt-6.3-astra-healthcare",
             "gpt-6.1-sol-new",
             "gpt-image-2",
             "gpt-5.5-pro",
