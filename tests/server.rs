@@ -163,9 +163,13 @@ impl Server {
 
     fn http(&self, method: &str, path: &str, bearer: Option<&str>, body: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(&self.address).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        // Parsing the large JSON fixtures in a debug build can exceed five seconds on CI.
+        let timeout = if body.len() > 16 * 1024 * 1024 {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(5)
+        };
+        stream.set_read_timeout(Some(timeout)).unwrap();
         let authorization = bearer
             .map(|b| format!("Authorization: Bearer {b}\r\n"))
             .unwrap_or_default();
