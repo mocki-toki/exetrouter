@@ -236,7 +236,10 @@ pub async fn access(
         let claimed = db.call(move |conn| {
             let tx=rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
             let now=Utc::now().timestamp();
-            let changed=tx.execute("UPDATE oauth_accounts SET refresh_owner=?1,refresh_until=?2 WHERE id=?3 AND generation=?4 AND state='active' AND (refresh_until IS NULL OR refresh_until<?5) AND NOT EXISTS(SELECT 1 FROM oauth_health h WHERE h.account_id=?3 AND h.generation=?4 AND h.retry_at>?5)",params![lease_owner,now+60,id,generation,now])?;
+            if crate::health::paused(&tx,id,now)?.is_some() {
+                return Err("OAuth account temporarily unavailable".into());
+            }
+            let changed=tx.execute("UPDATE oauth_accounts SET refresh_owner=?1,refresh_until=?2 WHERE id=?3 AND generation=?4 AND state='active' AND (refresh_until IS NULL OR refresh_until<?5)",params![lease_owner,now+60,id,generation,now])?;
             let order=if changed==1 {Some(crate::health::next(&tx)?)} else {None};
             tx.commit()?; Ok(order)
         }).await?;

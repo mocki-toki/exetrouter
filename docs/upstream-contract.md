@@ -84,7 +84,7 @@ TCP keepalive remains enabled; neither it nor downstream heartbeats renew the
 application read deadline. A transport failure still never authorizes replay of
 an ambiguously submitted inference.
 
-Catalog, refresh and Responses have separate 5–300-second backoff, extended by valid `Retry-After`. Upstream 401 returns a redacted authentication error and schedules refresh for a separate next operation; repeated rejection of refreshed credentials requires reauthorization. Transfers never bypass authentication or operational backoff and always require an enabled replacement account.
+Catalog, refresh and Responses have separate 5–300-second backoff, extended by valid `Retry-After`. A transient Codex catalog-only pause can use a bounded [last-known-good catalog](account-pool.md#availability-and-automatic-selection); it does not bypass inference, quota or auth pauses. Upstream 401 returns a redacted authentication error and schedules refresh for a separate next operation; repeated rejection of refreshed credentials requires reauthorization. Transfers never bypass authentication or operational backoff and always require an enabled replacement account.
 
 Tool execution belongs to clients. OpenCode's shell tool may produce an auxiliary HTTP title request even during a WS session. Completed tool items may run before terminal completion. A lost downstream connection may prevent delivery of a error; reviewed interruption fixtures do not cover every client recovery path.
 

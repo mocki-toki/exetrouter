@@ -4,6 +4,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 pub(crate) const CACHE_TTL_SECONDS: i64 = 15 * 60;
+pub(crate) const STALE_GRACE_SECONDS: i64 = 5 * 60;
+
+pub(crate) fn within_grace(updated_at: i64, now: i64) -> bool {
+    updated_at <= now && now.saturating_sub(updated_at) < CACHE_TTL_SECONDS + STALE_GRACE_SECONDS
+}
+
+// `a` is the account alias; ?2 is now and ?3 is the normal TTL.
+pub(crate) const ROUTABLE_SQL: &str = "a.catalog_updated_at<=?2 AND (
+    a.catalog_updated_at>?2-?3 OR (
+        a.catalog_updated_at>?2-?3-?4 AND EXISTS(
+            SELECT 1 FROM oauth_health h WHERE h.account_id=a.id AND h.generation=a.generation
+            AND h.scope='catalog' AND h.reason='catalog_transient' AND h.retry_at>?2
+        )
+    )
+)";
 
 pub(crate) fn fresh(updated_at: Option<i64>, now: i64) -> bool {
     updated_at.is_some_and(|at| at <= now && now.saturating_sub(at) < CACHE_TTL_SECONDS)
