@@ -78,7 +78,7 @@ impl Upstream {
             return Ok(());
         };
         let compatible = self
-            .fetch_catalog(&account, &revision, order)
+            .fetch_catalog(&account, &revision, order, true)
             .await?
             .is_some();
         let (id, generation) = (account.info.id, account.info.generation);
@@ -100,7 +100,7 @@ impl Upstream {
             .await?;
         let (id, generation) = (account.info.id, account.info.generation);
         let mut models = self
-            .fetch_catalog(account, &revision.working, order)
+            .fetch_catalog(account, &revision.working, order, false)
             .await?;
         let mut rollback = false;
         if models.is_none() {
@@ -112,7 +112,7 @@ impl Upstream {
                 {
                     return Err("account changed during model discovery".into());
                 }
-                models = self.fetch_catalog(account, previous, order).await?;
+                models = self.fetch_catalog(account, previous, order, false).await?;
                 rollback = models.as_ref().is_some_and(|entries| !entries.is_empty());
             }
         }
@@ -143,6 +143,7 @@ impl Upstream {
         account: &Account,
         revision: &str,
         order: i64,
+        trial: bool,
     ) -> Result<Option<Vec<Model>>> {
         let response = self
             .client
@@ -153,9 +154,13 @@ impl Upstream {
             .send()
             .await;
         let mut retry = None;
+        let mut transient = response
+            .as_ref()
+            .is_err_and(|error| error.is_timeout() || error.is_connect());
         if let Ok(response) = response {
             retry = retry_at(response.headers());
             let retry_hint = response.headers().contains_key("retry-after");
+            transient = !retry_hint && matches!(response.status().as_u16(), 502..=504);
             match response.status().as_u16() {
                 200 => {
                     if let Ok(bytes) = oauth::read_bounded(response, 1_048_576).await {
@@ -173,8 +178,15 @@ impl Upstream {
                 _ => {}
             }
         }
-        self.failure(account, Scope::Catalog, order, "catalog", retry)
-            .await?;
+        if !(trial && transient) {
+            let reason = if transient {
+                "catalog_transient"
+            } else {
+                "catalog"
+            };
+            self.failure(account, Scope::Catalog, order, reason, retry)
+                .await?;
+        }
         Err("model discovery unavailable".into())
     }
 }

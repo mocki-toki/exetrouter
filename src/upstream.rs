@@ -463,19 +463,42 @@ impl Upstream {
     }
 
     async fn codex_account_models(&self, account: Account) -> Result<Vec<Model>> {
-        let id = account.info.id;
-        let now = Utc::now().timestamp();
-        if crate::catalog::fresh(account.info.catalog_updated_at, now) {
-            return self.db.call(move |conn| {
-                let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_accounts WHERE id=?1 AND generation=?2 AND state='active')",params![id,account.info.generation],|row|row.get(0))?;
-                if !valid { return Err("OAuth account changed during catalog read".into()); }
-                let mut stmt=conn.prepare("SELECT model,display_name,metadata FROM oauth_models WHERE account_id=?1 ORDER BY model")?;
+        if let Some(models) = self.cached_codex_models(&account).await? {
+            return Ok(models);
+        }
+        match self.refresh_catalog(&account).await {
+            Ok(models) => Ok(models),
+            Err(error) => self.cached_codex_models(&account).await?.ok_or(error),
+        }
+    }
+
+    async fn cached_codex_models(&self, account: &Account) -> Result<Option<Vec<Model>>> {
+        let (id, generation) = (account.info.id, account.info.generation);
+        self.db.call(move |conn| {
+            let tx = conn.transaction()?;
+            let now = Utc::now().timestamp();
+            let (updated_at, expires_at): (Option<i64>, i64) = tx.query_row(
+                "SELECT catalog_updated_at,expires_at FROM oauth_accounts WHERE id=?1 AND generation=?2 AND state='active'",
+                params![id,generation], |row| Ok((row.get(0)?,row.get(1)?)),
+            )?;
+            if expires_at <= now + oauth::MIN_ACCESS_VALIDITY_SECONDS || crate::health::paused(&tx,id,now)?.is_some() {
+                return Err("OAuth account unavailable during catalog read".into());
+            }
+            if !crate::catalog::fresh(updated_at, now) {
+                // A failed refresh allows stale reads only until the next
+                // probe is due, and never extends the original cache lifetime.
+                if crate::health::catalog_retry(&tx,id,generation)?.is_none_or(|until| until <= now) {
+                    return Ok(None);
+                }
+                if !updated_at.is_some_and(|at| crate::catalog::within_grace(at,now)) {
+                    return Err("model discovery is in backoff".into());
+                }
+            }
+            let mut stmt=tx.prepare("SELECT model,display_name,metadata FROM oauth_models WHERE account_id=?1 ORDER BY model")?;
                 let rows=stmt.query_map([id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
                 let rows=rows.into_iter().map(|(id,display_name,metadata)|Ok(Model { id,display_name,object:"model".into(),owned_by:"openai".into(),source:"codex".into(),platform_fallback:false,capabilities:Vec::new(),metadata:metadata.map(|value|serde_json::from_str(&value)).transpose()? })).collect::<Result<Vec<_>>>()?;
-                Ok(rows)
-            }).await;
-        }
-        self.refresh_catalog(&account).await
+            Ok(Some(rows))
+        }).await
     }
 
     pub async fn account_enabled(&self, id: i64) -> crate::Result<bool> {
@@ -521,10 +544,10 @@ impl Upstream {
         let cached_excluded = excluded.to_vec();
         let cached=self.db.call(move |conn| {
             let now=Utc::now().timestamp();
-            let mut stmt=conn.prepare("SELECT a.id FROM oauth_accounts a JOIN oauth_models m ON m.account_id=a.id WHERE a.state='active' AND m.model=?1 AND a.expires_at>?2+60 AND a.catalog_updated_at<=?2 AND a.catalog_updated_at>?2-?3 AND (a.cooldown_until IS NULL OR a.cooldown_until<=?2) AND NOT EXISTS(SELECT 1 FROM oauth_health h WHERE h.account_id=a.id AND h.generation=a.generation AND h.retry_at>?2)")?;
+            let mut stmt=conn.prepare("SELECT a.id FROM oauth_accounts a JOIN oauth_models m ON m.account_id=a.id WHERE a.state='active' AND m.model=?1 AND a.expires_at>?2+60 AND a.catalog_updated_at<=?2 AND a.catalog_updated_at>?2-?3 AND (a.cooldown_until IS NULL OR a.cooldown_until<=?2)")?;
             for id in stmt.query_map(params![cached_model,now,crate::catalog::CACHE_TTL_SECONDS],|row|row.get::<_,i64>(0))? {
                 let id=id?;
-                if !cached_excluded.contains(&id) && crate::account_preferences::effective(conn,id)?.enabled {
+                if !cached_excluded.contains(&id) && crate::health::paused(conn,id,now)?.is_none() && crate::account_preferences::effective(conn,id)?.enabled {
                     return Ok(true);
                 }
             }
@@ -551,17 +574,17 @@ impl Upstream {
         let model = selected_model.clone();
         let (mut candidates, earliest, exhausted, thresholds) = self.db.call(move |conn| {
             let now = Utc::now().timestamp();
-            let mut stmt=conn.prepare("SELECT a.id,a.cooldown_until,(SELECT MAX(h.retry_at) FROM oauth_health h WHERE h.account_id=a.id AND h.generation=a.generation),a.expires_at FROM oauth_accounts a JOIN oauth_models m ON m.account_id=a.id WHERE a.state='active' AND m.model=?1 AND a.catalog_updated_at<=?2 AND a.catalog_updated_at>?2-?3 ORDER BY a.id")?;
-            let rows=stmt.query_map(params![model,now,crate::catalog::CACHE_TTL_SECONDS],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,Option<i64>>(1)?,row.get::<_,Option<i64>>(2)?,row.get::<_,i64>(3)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
+            let mut stmt=conn.prepare(&format!("SELECT a.id,a.cooldown_until,a.expires_at FROM oauth_accounts a JOIN oauth_models m ON m.account_id=a.id WHERE a.state='active' AND m.model=?1 AND {} ORDER BY a.id", crate::catalog::ROUTABLE_SQL))?;
+            let rows=stmt.query_map(params![model,now,crate::catalog::CACHE_TTL_SECONDS,crate::catalog::STALE_GRACE_SECONDS],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,Option<i64>>(1)?,row.get::<_,i64>(2)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
             let mut candidates=Vec::new();
             let mut exhausted=Vec::new();
             let mut thresholds=Vec::new();
             let mut earliest=None;
-            for (id,until,health,expires) in rows {
+            for (id,until,expires) in rows {
                 let preference=crate::account_preferences::effective(conn,id)?;
                 if !preference.enabled { continue; }
                 let cooldown=until.filter(|until|*until>now);
-                let health=health.filter(|until|*until>now);
+                let health=crate::health::paused(conn,id,now)?;
                 let wait=match (cooldown,health) { (Some(c),Some(h))=>Some((c.max(h),c>=h)),(Some(c),None)=>Some((c,true)),(None,Some(h))=>Some((h,false)),_=>None };
                 if let Some(wait)=wait { earliest=Some(earliest.map_or(wait,|old:(i64,bool)|if wait.0<old.0 {wait} else {old}));continue; }
                 if expires<=now+60 { continue; }
@@ -828,7 +851,7 @@ impl Upstream {
                         continue;
                     }
                     let cooldown = account.cooldown_until.filter(|until| *until > now);
-                    let health = account.health_until.filter(|until| *until > now);
+                    let health = crate::health::paused(conn, account.id, now)?;
                     let candidate = match (cooldown, health) {
                         (Some(c), Some(h)) => (c.max(h), c >= h),
                         (Some(c), None) => (c, true),
