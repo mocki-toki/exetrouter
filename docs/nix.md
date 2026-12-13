@@ -85,6 +85,23 @@ constructed. Both modules accept `programs.exetrouter.package` overrides.
 
 ## OpenCode plugin integration
 
+### Rune Desktop dashboard
+
+The flake and overlay expose `exetrouter-opencode-rune-plugin` as a directory
+containing only `plugin.toml` and the dashboard JavaScript. From an ExetRouter
+checkout, launch Rune with the matching native client:
+
+```sh
+dashboard=$(nix build --no-link --print-out-paths .#exetrouter-opencode-rune-plugin)
+client=$(nix build --no-link --print-out-paths .#exetrouter)
+EXR_RUNE_BINARY="$client/bin/exr" opencode-desktop --plugin-dir "$dashboard"
+```
+
+Enable [ExetRouter Dashboard](opencode-desktop.md#rune-desktop) in Rune.
+The OpenCode server provider is packaged separately below.
+
+### Server provider and Electron dashboard
+
 The flake also exports `packages.SYSTEM.exetrouter-opencode-plugin`, and the
 overlay exposes `pkgs.exetrouter-opencode-plugin`. This is a local plugin
 directory, not a CLI executable: it includes the existing V2 server plugin,
@@ -118,25 +135,36 @@ The Home Manager module extends `programs.opencode.exr`:
     connections.default.mode = "standalone";
   };
   programs.opencode.exr.enable = true;
-  programs.opencode.package = opencodeV2Package; # Supply your OpenCode 2.2.x or 2.3.x derivation.
+  programs.opencode.package = opencodeV2Package; # Supply a supported OpenCode V2 derivation.
 }
 ```
 
 This enables OpenCode by default and appends
 the packaged plugin to `programs.opencode.settings.plugins`, preserving other
 plugins and settings. It does not enable the web service or install Desktop.
-The same plugin package supplies the server provider and native desktop GUI.
+By default (`programs.opencode.exr.desktop = "electron"`), the same package
+supplies the server provider and Electron GUI.
 The integration does not expose a listener to the
 network, change a model, issue tokens, or restart the shared OpenCode service.
 Supply `programs.opencode.package` from your OpenCode V2 package source. The
-module requires version 2.2.x or 2.3.x to match this plugin's experimental API contract;
-the nixpkgs revision pinned here currently defaults to V1 and is rejected.
+module accepts 2.2.x, 2.3.x, 2.4.x and exactly 2.5.1, including build metadata
+such as `2.5.1+dev.610-linux`. Other 2.5 releases need separate validation.
 The example's `opencodeV2Package` is a placeholder for that derivation, not an
 export of this flake. Later API versions need compatibility validation before
 the guard is widened.
 
-For Desktop, separately add `home.packages = [ pkgs.opencode-desktop ];` using
-a package set that provides a compatible OpenCode 2.2.x or 2.3.x Desktop. Desktop loads
+For Rune, add `programs.opencode.exr.desktop = "rune";` to the example above.
+Home Manager keeps the single server registration and links the dashboard at
+`$XDG_DATA_HOME/rune-opencode/plugins/exetrouter-dashboard` on Linux or under
+`~/Library/Application Support/rune-opencode/plugins/` on macOS. This targets
+the dev channel. For stable or beta, override the Home Manager file's `target`
+to use `rune-opencode.stable` or `rune-opencode.beta` instead. Install Rune
+separately and enable the dashboard in Settings → Extensions → Plugins.
+Rune uses its own app environment: point `EXR_RUNE_BINARY` at the matching
+`exr` and set `EXR_CONFIG` for a non-default profile.
+
+For Electron, separately add `home.packages = [ pkgs.opencode-desktop ];` using
+a package set that provides a compatible Electron Desktop. Desktop loads
 the GUI part from the same global plugin registration. To also run the Home
 Manager web service, independently set `programs.opencode.web.enable = true`;
 the browser uses the server provider, not the native desktop dashboard.

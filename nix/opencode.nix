@@ -6,6 +6,8 @@
 }: let
   cfg = config.programs.opencode.exr;
   exr = config.programs.exetrouter;
+  runePath = "rune-opencode/plugins/exetrouter-dashboard";
+  runePackage = pkgs.exetrouter-opencode-rune-plugin or (pkgs.callPackage ./opencode-rune-plugin.nix {});
   connection = exr.connections.${cfg.connection} or null;
   relativePath = name:
     if name == "default"
@@ -20,6 +22,11 @@
 in {
   options.programs.opencode.exr = {
     enable = lib.mkEnableOption "the packaged ExetRouter OpenCode V2 plugin";
+    desktop = lib.mkOption {
+      type = lib.types.enum ["electron" "rune"];
+      default = "electron";
+      description = "Desktop dashboard to integrate. Rune needs a separate plugin directory alongside the shared server registration.";
+    };
     package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.exetrouter-opencode-plugin or (pkgs.callPackage ./opencode-plugin.nix {});
@@ -40,8 +47,12 @@ in {
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = let version = config.programs.opencode.package.version or "0"; in lib.versionAtLeast version "2.2.0" && lib.versionOlder version "2.4.0";
-        message = "programs.opencode.exr requires programs.opencode.package to provide OpenCode V2 2.2.x or 2.3.x (the packaged plugin's API contract); the nixpkgs default may still be V1.";
+        assertion = let
+          version = config.programs.opencode.package.version or "0";
+        in
+          (lib.versionAtLeast version "2.2.0" && builtins.elem (lib.versions.majorMinor version) ["2.2" "2.3" "2.4"])
+          || builtins.match ''2\.5\.1(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'' version != null;
+        message = "programs.opencode.exr requires programs.opencode.package to provide OpenCode 2.2.x, 2.3.x, 2.4.x or 2.5.1 (optional +build metadata).";
       }
       {
         assertion = exr.enable && connection != null;
@@ -65,6 +76,12 @@ in {
         message = "programs.opencode.exr requires the selected connection's apiUrl to be HTTPS (or loopback HTTP), ending in /v1 without credentials, query or fragment.";
       }
     ];
+    xdg.dataFile.${runePath} = lib.mkIf (cfg.desktop == "rune" && pkgs.stdenv.hostPlatform.isLinux) {
+      source = runePackage;
+    };
+    home.file."Library/Application Support/${runePath}" = lib.mkIf (cfg.desktop == "rune" && pkgs.stdenv.hostPlatform.isDarwin) {
+      source = runePackage;
+    };
     programs.opencode = {
       enable = lib.mkDefault true;
       settings.plugins = [
