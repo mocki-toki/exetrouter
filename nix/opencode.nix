@@ -6,6 +6,8 @@
 }: let
   cfg = config.programs.opencode.exr;
   exr = config.programs.exetrouter;
+  runePath = "rune-opencode/plugins/exetrouter-dashboard";
+  runePackage = pkgs.exetrouter-opencode-rune-plugin or (pkgs.callPackage ./opencode-rune-plugin.nix {});
   connection = exr.connections.${cfg.connection} or null;
   relativePath = name:
     if name == "default"
@@ -20,6 +22,11 @@
 in {
   options.programs.opencode.exr = {
     enable = lib.mkEnableOption "the packaged ExetRouter OpenCode V2 plugin";
+    desktop = lib.mkOption {
+      type = lib.types.enum ["electron" "rune"];
+      default = "electron";
+      description = "Desktop dashboard to integrate. Rune needs a separate plugin directory alongside the shared server registration.";
+    };
     package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.exetrouter-opencode-plugin or (pkgs.callPackage ./opencode-plugin.nix {});
@@ -65,6 +72,12 @@ in {
         message = "programs.opencode.exr requires the selected connection's apiUrl to be HTTPS (or loopback HTTP), ending in /v1 without credentials, query or fragment.";
       }
     ];
+    xdg.dataFile.${runePath} = lib.mkIf (cfg.desktop == "rune" && pkgs.stdenv.hostPlatform.isLinux) {
+      source = runePackage;
+    };
+    home.file."Library/Application Support/${runePath}" = lib.mkIf (cfg.desktop == "rune" && pkgs.stdenv.hostPlatform.isDarwin) {
+      source = runePackage;
+    };
     programs.opencode = {
       enable = lib.mkDefault true;
       settings.plugins = [

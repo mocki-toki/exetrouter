@@ -81,6 +81,12 @@
       ];
     };
   integration = integrated {};
+  rune = integrated {programs.opencode.exr.desktop = "rune";};
+  runePath = "rune-opencode/plugins/exetrouter-dashboard";
+  dashboard = cfg:
+    if isLinux
+    then cfg.xdg.dataFile.${runePath} or null
+    else cfg.home.file."Library/Application Support/${runePath}" or null;
   pluginEntry = lib.findFirst builtins.isAttrs (throw "missing plugin entry") integration.programs.opencode.settings.plugins;
   rejectsIntegration = overrides: let result = builtins.tryEval (valid (integrated overrides)); in !result.success || !result.value;
   withAPI = apiUrl:
@@ -161,6 +167,10 @@ in
   assert !(integration.systemd.user.services ? opencode-web);
   assert !(lib.any (p: (p.pname or "") == "opencode-desktop") integration.home.packages);
   assert builtins.elem "unrelated-plugin" integration.programs.opencode.settings.plugins;
+  assert integration.programs.opencode.exr.desktop == "electron" && dashboard integration == null;
+  assert valid rune;
+  assert rune.programs.opencode.settings.plugins == integration.programs.opencode.settings.plugins;
+  assert builtins.length rune.programs.opencode.settings.plugins == 2;
   assert pluginEntry.package == toString pluginStub;
   assert pluginEntry.options.baseURL == "http://[::1]:8790/v1";
   assert pluginEntry.options.exrConfig == "/home/exetrouter/.config/exr/connections/selected.json";
@@ -212,6 +222,8 @@ in
       test "$(readlink ${namedPackage}/bin/exr)" = ${stub}/bin/exr
       test -x ${namedPackage}/bin/exr-work
       test -x ${pluginEntry.options.exrBinary}
+      test -s ${(dashboard rune).source}/plugin.toml
+      test -s ${(dashboard rune).source}/init.js
       # Execute a wrapper with private state in the sandbox, never a real home.
       substitute ${runtime.wrappers.default}/bin/exr wrapper \
         --replace-fail /tmp/exr-nix-test-placeholder "$TMPDIR/state"

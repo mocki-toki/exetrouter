@@ -142,7 +142,8 @@ The Home Manager module extends `programs.opencode.exr`:
 This enables OpenCode by default and appends
 the packaged plugin to `programs.opencode.settings.plugins`, preserving other
 plugins and settings. It does not enable the web service or install Desktop.
-The same plugin package supplies the server provider and native desktop GUI.
+By default (`programs.opencode.exr.desktop = "electron"`), the same package
+supplies the server provider and Electron GUI.
 The integration does not expose a listener to the
 network, change a model, issue tokens, or restart the shared OpenCode service.
 Supply `programs.opencode.package` from your OpenCode V2 package source. The
@@ -152,7 +153,17 @@ The example's `opencodeV2Package` is a placeholder for that derivation, not an
 export of this flake. Later API versions need compatibility validation before
 the guard is widened.
 
-For Desktop, separately add `home.packages = [ pkgs.opencode-desktop ];` using
+For Rune, add `programs.opencode.exr.desktop = "rune";` to the example above.
+Home Manager keeps the single server registration and links the dashboard at
+`$XDG_DATA_HOME/rune-opencode/plugins/exetrouter-dashboard` on Linux or under
+`~/Library/Application Support/rune-opencode/plugins/` on macOS. This targets
+the dev channel. For stable or beta, override the Home Manager file's `target`
+to use `rune-opencode.stable` or `rune-opencode.beta` instead. Install Rune
+separately and enable the dashboard in Settings → Extensions → Plugins.
+Rune uses its own app environment: point `EXR_RUNE_BINARY` at the matching
+`exr` and set `EXR_CONFIG` for a non-default profile.
+
+For Electron, separately add `home.packages = [ pkgs.opencode-desktop ];` using
 a package set that provides a compatible OpenCode 2.2.x or 2.3.x Desktop. Desktop loads
 the GUI part from the same global plugin registration. To also run the Home
 Manager web service, independently set `programs.opencode.web.enable = true`;
