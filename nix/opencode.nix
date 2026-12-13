@@ -47,8 +47,12 @@ in {
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = let version = config.programs.opencode.package.version or "0"; in lib.versionAtLeast version "2.2.0" && lib.versionOlder version "2.4.0";
-        message = "programs.opencode.exr requires programs.opencode.package to provide OpenCode V2 2.2.x or 2.3.x (the packaged plugin's API contract); the nixpkgs default may still be V1.";
+        assertion = let
+          version = config.programs.opencode.package.version or "0";
+        in
+          (lib.versionAtLeast version "2.2.0" && builtins.elem (lib.versions.majorMinor version) ["2.2" "2.3" "2.4"])
+          || builtins.match ''2\.5\.1(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'' version != null;
+        message = "programs.opencode.exr requires programs.opencode.package to provide OpenCode 2.2.x, 2.3.x, 2.4.x or 2.5.1 (optional +build metadata).";
       }
       {
         assertion = exr.enable && connection != null;

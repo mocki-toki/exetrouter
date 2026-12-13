@@ -81,7 +81,10 @@
       ];
     };
   integration = integrated {};
-  rune = integrated {programs.opencode.exr.desktop = "rune";};
+  rune = integrated {
+    programs.opencode.exr.desktop = "rune";
+    programs.opencode.package = lib.mkForce (stub // {version = "2.5.1+dev.610-linux";});
+  };
   runePath = "rune-opencode/plugins/exetrouter-dashboard";
   dashboard = cfg:
     if isLinux
@@ -89,6 +92,7 @@
     else cfg.home.file."Library/Application Support/${runePath}" or null;
   pluginEntry = lib.findFirst builtins.isAttrs (throw "missing plugin entry") integration.programs.opencode.settings.plugins;
   rejectsIntegration = overrides: let result = builtins.tryEval (valid (integrated overrides)); in !result.success || !result.value;
+  withVersion = version: {programs.opencode.package = lib.mkForce (stub // {inherit version;});};
   withAPI = apiUrl:
     integrated {
       programs.exetrouter.connections = lib.mkOverride 40 {
@@ -152,9 +156,8 @@ in
   assert valid testHome;
   assert valid named;
   assert valid integration;
-  assert rejectsIntegration {programs.opencode.package = lib.mkForce (stub // {version = "1.18.33";});};
-  assert valid (integrated {programs.opencode.package = lib.mkForce (stub // {version = "2.3.0";});});
-  assert rejectsIntegration {programs.opencode.package = lib.mkForce (stub // {version = "2.4.0";});};
+  assert lib.all (v: valid (integrated (withVersion v))) ["2.3.0" "2.4.0" "2.4.2" "2.5.1"];
+  assert lib.all (v: rejectsIntegration (withVersion v)) ["1.18.33" "2.5.0" "2.5.1-rc.1" "2.5.2" "2.5.10" "2.6.0"];
   assert valid (integrated {programs.opencode.web.enable = true;});
   assert valid (withAPI "https://api.example.com/v1");
   assert rejectsAPI "http://localhost.example.com/v1";
