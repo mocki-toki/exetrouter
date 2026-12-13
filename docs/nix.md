@@ -85,6 +85,23 @@ constructed. Both modules accept `programs.exetrouter.package` overrides.
 
 ## OpenCode plugin integration
 
+### Rune Desktop dashboard
+
+The flake and overlay expose `exetrouter-opencode-rune-plugin` as a directory
+containing only `plugin.toml` and the dashboard JavaScript. From an ExetRouter
+checkout, launch Rune with the matching native client:
+
+```sh
+dashboard=$(nix build --no-link --print-out-paths .#exetrouter-opencode-rune-plugin)
+client=$(nix build --no-link --print-out-paths .#exetrouter)
+EXR_RUNE_BINARY="$client/bin/exr" opencode-desktop --plugin-dir "$dashboard"
+```
+
+Enable [ExetRouter Dashboard](opencode-desktop.md#rune-desktop) in Rune.
+The OpenCode server provider is packaged separately below.
+
+### Server provider and Electron dashboard
+
 The flake also exports `packages.SYSTEM.exetrouter-opencode-plugin`, and the
 overlay exposes `pkgs.exetrouter-opencode-plugin`. This is a local plugin
 directory, not a CLI executable: it includes the existing V2 server plugin,

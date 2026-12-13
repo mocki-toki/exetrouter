@@ -214,6 +214,9 @@ with v0.13.0. Earlier releases, including the stock 0.12.3 client, reject guarde
 profile frames and the `token_list` action. The dashboard does not fall back to
 unguarded requests.
 
+With Nix, [launch Rune with the packaged dashboard](nix.md#rune-desktop-dashboard)
+and matching `exr` instead of installing the ZIP.
+
 For a source installation, run `cargo build --release --locked --bin exr` at the
 checkout root. To use the result only in Rune, install `target/release/exr` as
 `plugin-data/exetrouter-dashboard/bin/exr` under Rune's data folder. Keep the

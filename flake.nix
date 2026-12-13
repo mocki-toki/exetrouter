@@ -23,6 +23,7 @@
     packages = forAllSystems (system: {
       exetrouter = packageFor system;
       exetrouter-opencode-plugin = nixpkgs.legacyPackages.${system}.callPackage ./nix/opencode-plugin.nix {};
+      exetrouter-opencode-rune-plugin = nixpkgs.legacyPackages.${system}.callPackage ./nix/opencode-rune-plugin.nix {};
       default = self.packages.${system}.exetrouter;
     });
     apps = forAllSystems (system: {
@@ -41,6 +42,7 @@
     checks = forAllSystems (system: {
       package = self.packages.${system}.exetrouter;
       opencode-plugin = self.packages.${system}.exetrouter-opencode-plugin;
+      opencode-rune-plugin = self.packages.${system}.exetrouter-opencode-rune-plugin;
       modules = import ./nix/tests.nix {
         inherit nixpkgs home-manager;
         pkgs = nixpkgs.legacyPackages.${system};
