@@ -138,9 +138,7 @@ The example model must appear in `exr models`; replace it if needed. Both config
 
 V2 defaults to WebSocket and native compaction; `--standalone` starts a private OpenCode server with the fresh configuration. OpenCode keeps its standard retry policy. See [OpenCode setup](docs/compatibility.md#opencode-setup) for transport options, configuration merging and verification scope. No plugin is required.
 
-An optional [experimental OpenCode Desktop plugin](docs/opencode-desktop.md) adds dynamic model discovery and a native web dashboard with Overview, Usage, Tokens, Models and Settings tabs. It is built from source separately and supports OpenCode 2.2.x and 2.3.x.
-
-For [Rune Desktop](docs/opencode-desktop.md#rune-desktop), the same server plugin supplies the provider. Install the separate `exetrouter-rune.zip` dashboard and the matching `exr` client from the [release](https://github.com/mocki-toki/exetrouter/releases).
+The optional [OpenCode server plugin](clients/opencode-desktop/README.md) keeps the model picker in sync with ExetRouter and supplies per-chat account observations. For [OpenCode Desktop 2.6.0](docs/opencode-desktop.md), install the native Rune dashboard (`exetrouter-rune.zip`) and matching `exr` from the [release](https://github.com/mocki-toki/exetrouter/releases).
 
 ### VS Code
 

@@ -120,7 +120,7 @@ function createChart(ctx, redraw) {
         const point = ({ nx }) => {
             if (Number.isFinite(nx)) move(Math.round(Math.min(1, Math.max(0, (nx * 606 - 3) / 600)) * end));
         };
-        // Electron's 668 × 240 viewBox has a 600 × 184 plot at (44, 20).
+        // Scale the 600 × 184 plot against the 668-unit reference width.
         // Leave the SVG's three-point inset on each side for isolated points.
         // The labels stay native and legible even in a narrow side panel.
         const innerWidth = env.width - 2 * chartPanel.pad;

@@ -7,29 +7,19 @@
   cfg = config.programs.opencode.exr;
   exr = config.programs.exetrouter;
   connection = exr.connections.${cfg.connection} or null;
-  relativePath = name:
-    if name == "default"
-    then "exr/config.json"
-    else "exr/connections/${name}.json";
-  profiles = import ./profiles.nix {
-    inherit lib pkgs;
-    cfg = exr;
-    stateHome = config.xdg.dataHome;
-    configPath = name: "${config.xdg.configHome}/${relativePath name}";
-  };
 in {
   options.programs.opencode.exr = {
-    enable = lib.mkEnableOption "the packaged ExetRouter OpenCode V2 plugin";
+    enable = lib.mkEnableOption "the packaged ExetRouter OpenCode V2 server plugin";
     package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.exetrouter-opencode-plugin or (pkgs.callPackage ./opencode-plugin.nix {});
       defaultText = lib.literalExpression "pkgs.exetrouter-opencode-plugin";
-      description = "Plugin package directory, containing package.json, server sources and the built GUI bundle.";
+      description = "Server plugin package directory, containing package.json and server sources.";
     };
     connection = lib.mkOption {
       type = lib.types.str;
       default = "default";
-      description = "Managed programs.exetrouter connection used by the native plugin bridge.";
+      description = "Managed programs.exetrouter connection supplying the API endpoint and transport.";
     };
     refreshSeconds = lib.mkOption {
       type = lib.types.ints.between 30 3600;
@@ -40,8 +30,8 @@ in {
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = let version = config.programs.opencode.package.version or "0"; in lib.versionAtLeast version "2.2.0" && lib.versionOlder version "2.4.0";
-        message = "programs.opencode.exr requires programs.opencode.package to provide OpenCode V2 2.2.x or 2.3.x (the packaged plugin's API contract); the nixpkgs default may still be V1.";
+        assertion = let version = config.programs.opencode.package.version or "0"; in lib.versionAtLeast version "2.2.0" && lib.versionOlder version "2.7.0";
+        message = "programs.opencode.exr requires programs.opencode.package to provide OpenCode V2 2.2 through 2.6; the nixpkgs default may still be V1.";
       }
       {
         assertion = exr.enable && connection != null;
@@ -80,8 +70,6 @@ in {
               if connection == null
               then "websocket"
               else connection.transport;
-            exrBinary = toString (profiles.clients.${cfg.connection} or "");
-            exrConfig = "${config.xdg.configHome}/${relativePath cfg.connection}";
           };
         }
       ];

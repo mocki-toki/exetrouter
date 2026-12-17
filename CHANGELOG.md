@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.1
+
+- Use the native Rune dashboard on OpenCode 2.6.0 and declare the permission it needs to run `exr`. Remove the Electron GUI bundle and keep the OpenCode server plugin for model discovery, account observations and history recovery.
+- Support GPT-6.3 Astra Persistent mode in native Codex and expose the distinct 24-hour Persistent reasoning variant in OpenCode 2.6 when Astra is directly routed to Platform. Existing resource-selection policy remains in effect.
+- The database remains on schema 21.
+
 ## 0.13.0
 
 - Discover compatible Codex and Platform models without rebuilding the router. Validate newer stable Codex catalog revisions in the background and keep a working fallback. Platform routing requires both a supported public contract and access through the project's working key.

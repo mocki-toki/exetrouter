@@ -589,6 +589,9 @@ services.Process = {
 let ctx = {
     FocusChanged: signal(),
     GetService: (n) => {
+        if (n === "Process") {
+            assert(capabilities.includes("process"), 'Process requires "process" in plugin.toml');
+        }
         return assert(services[n], n);
     },
     CreateSignal: signal,

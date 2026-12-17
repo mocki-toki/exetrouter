@@ -148,7 +148,8 @@ in
   assert valid integration;
   assert rejectsIntegration {programs.opencode.package = lib.mkForce (stub // {version = "1.18.33";});};
   assert valid (integrated {programs.opencode.package = lib.mkForce (stub // {version = "2.3.0";});});
-  assert rejectsIntegration {programs.opencode.package = lib.mkForce (stub // {version = "2.4.0";});};
+  assert valid (integrated {programs.opencode.package = lib.mkForce (stub // {version = "2.6.0";});});
+  assert rejectsIntegration {programs.opencode.package = lib.mkForce (stub // {version = "2.7.0";});};
   assert valid (integrated {programs.opencode.web.enable = true;});
   assert valid (withAPI "https://api.example.com/v1");
   assert rejectsAPI "http://localhost.example.com/v1";
@@ -163,7 +164,7 @@ in
   assert builtins.elem "unrelated-plugin" integration.programs.opencode.settings.plugins;
   assert pluginEntry.package == toString pluginStub;
   assert pluginEntry.options.baseURL == "http://[::1]:8790/v1";
-  assert pluginEntry.options.exrConfig == "/home/exetrouter/.config/exr/connections/selected.json";
+  assert builtins.attrNames pluginEntry.options == ["baseURL" "refreshSeconds" "transport"];
   assert rejectsIntegration {programs.opencode.exr.connection = lib.mkForce "missing";};
   assert rejectsAPI "http://router.example.com/v1";
   assert rejectsAPI "https://user:password@api.example.com/v1";
@@ -211,18 +212,11 @@ in
       test -x ${package}/bin/exrd
       test "$(readlink ${namedPackage}/bin/exr)" = ${stub}/bin/exr
       test -x ${namedPackage}/bin/exr-work
-      test -x ${pluginEntry.options.exrBinary}
       # Execute a wrapper with private state in the sandbox, never a real home.
       substitute ${runtime.wrappers.default}/bin/exr wrapper \
         --replace-fail /tmp/exr-nix-test-placeholder "$TMPDIR/state"
       ${pkgs.runtimeShell} wrapper models --json > actual
       printf '%s\n' "$TMPDIR/state/default/privacy.key" --config /synthetic/config.json models --json > expected
-      diff -u expected actual
-      # Plugin passes exrConfig itself: its binary must not inject --config twice.
-      substitute ${runtime.clients.remote} plugin-client \
-        --replace-fail /tmp/exr-nix-test-placeholder "$TMPDIR/state"
-      ${pkgs.runtimeShell} plugin-client --config /synthetic/remote.json doctor --json > actual
-      printf '%s\n' "$TMPDIR/state/remote/privacy.key" --config /synthetic/remote.json doctor --json > expected
       diff -u expected actual
       test "$(${pkgs.coreutils}/bin/stat -c %a "$TMPDIR/state/default")" = 700
       substitute ${runtime.wrappers.remote}/bin/exr-remote remote-wrapper \

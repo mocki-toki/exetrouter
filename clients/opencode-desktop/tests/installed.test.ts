@@ -14,10 +14,11 @@ import { catalog, deferred } from "./fixtures"
 
 const binary = process.env.EXETROUTER_OPENCODE_PLUGIN_BIN
 
-test("packed plugin loads and recovers legacy history on stock OpenCode against a loopback router", { skip: !binary, timeout: 120_000 }, async (t) => {
+test("packed server plugin loads on stock OpenCode against a loopback router", { skip: !binary, timeout: 120_000 }, async (t) => {
   const version = execFileSync(binary!, ["--version"], { encoding: "utf8" })
-  assert.match(version, /\bv?2\.[234]\.\d+\b/)
-  const testReplay = version.includes("v2.4.2")
+  assert.match(version, /\bv?2\.[2-6]\.\d+\b/)
+  const testReplay = /\bv?2\.(?:4\.2|[56]\.\d+)\b/.test(version)
+  const testPersistent = /\bv?2\.6\.\d+\b/.test(version)
   const root = await mkdtemp(join(tmpdir(), "exetrouter-opencode-plugin-"))
   let stop: (() => Promise<void>) | undefined
   let closeRouter: (() => void) | undefined
@@ -36,12 +37,16 @@ test("packed plugin loads and recovers legacy history on stock OpenCode against 
   execFileSync("npm", ["ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: install, encoding: "utf8", timeout: 60_000 })
   execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", join(root, packed[0].filename)], { cwd: install, encoding: "utf8", timeout: 60_000 })
   const installed = join(install, "node_modules", "opencode-exetrouter")
-  assert.ok((await readFile(join(installed, "dist/gui-experimental.cjs"))).length > 0)
+  const installedManifest = JSON.parse(await readFile(join(installed, "package.json"), "utf8"))
+  assert.deepEqual(Object.keys(installedManifest.exports).sort(), [".", "./rpc"])
 
   let generationRequests = 0
   let enableReplay = false
   let alternateAvailable = true
-  const requests: Array<{ input: unknown, model: string, prompt_cache_key: string, ticket: string | undefined }> = []
+  const requests: Array<{
+    input: unknown, model: string, prompt_cache_key: string, ticket: string | undefined,
+    reasoning: unknown, tools: unknown, store: boolean,
+  }> = []
   const exchanges: Array<{ chat: string, model: string, checkpoint: string, rebuild: boolean }> = []
   const syntheticProof = `exrctx1.${"x".repeat(86)}.synthetic-checkpoint`
   const syntheticTicket = `exrctx1.${"y".repeat(86)}.synthetic-ticket`
@@ -59,7 +64,10 @@ test("packed plugin loads and recovers legacy history on stock OpenCode against 
         res.writeHead(204, alternateAvailable || rebuild ? { "x-exetrouter-replay-ticket": syntheticTicket } : {}).end()
         return
       }
-      requests.push({ input: body.input, model: body.model, prompt_cache_key: body.prompt_cache_key, ticket: req.headers["x-exetrouter-replay-ticket"]?.toString() })
+      requests.push({
+        input: body.input, model: body.model, prompt_cache_key: body.prompt_cache_key, ticket: req.headers["x-exetrouter-replay-ticket"]?.toString(),
+        reasoning: body.reasoning, tools: body.tools, store: body.store,
+      })
       const id = `resp_${requests.length}`
       const text = "## Objective\n- Preserve saved context"
       const item = { id: `msg_${requests.length}`, type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] }
@@ -83,6 +91,11 @@ test("packed plugin loads and recovers legacy history on stock OpenCode against 
     value.providers.exetrouter.models["test-reasoner"].limit.input = req.headers.authorization === "Bearer synthetic-second" ? 70000 : firstLimit
     if (enableReplay) Object.assign(value.providers.exetrouter.models, {
       "test-platform": { ...value.providers.exetrouter.models["test-reasoner"], name: "Test Platform" },
+      "gpt-6.3-astra": {
+        ...value.providers.exetrouter.models["test-reasoner"],
+        name: "GPT-6.3 Astra",
+        variants: [{ id: "persistent", settings: { experimental: { persistentReasoning: { deadline: "24h" } } } }],
+      },
     })
     const reply = () => {
       res.setHeader("content-type", "application/json")
@@ -160,10 +173,7 @@ test("packed plugin loads and recovers legacy history on stock OpenCode against 
     assert.fail(`Packaged plugin is missing: ${server.logs().split("\n").filter((line) => /plugin|config/i.test(line)).slice(-20).join("\n")}`)
   }
   assert.equal(plugin.state.status, "active")
-  assert.equal(plugin.features.gui, true)
-  const gui = (await client.plugin.gui({ id: "exetrouter", location }, request)).data
-  assert.match(gui.code, /ExetRouter/)
-  assert.equal(gui.options.baseURL, `http://127.0.0.1:${address.port}/v1`)
+  assert.ok(!plugin.features.gui)
   assert.equal((await client.rpc(ExetRouter).refresh({}, { ...request, location })).state, "ready")
   let models = (await client.model.list({ location }, request)).data.filter((model) => model.providerID === "exetrouter")
   assert.equal(models.length, 1)
@@ -309,5 +319,21 @@ test("packed plugin loads and recovers legacy history on stock OpenCode against 
       const messages = await client.session.context({ sessionID: forkID })
       assert.ok(messages.some((message) => message.type === "compaction" && message.status === "completed" && message.summary.includes("Preserve saved context")))
     }
+  }
+
+  const astra = (await client.model.list({ location }, request)).data.find((model) => model.providerID === "exetrouter" && model.id === "gpt-6.3-astra")
+  assert.equal(astra?.variants.some(({ id }) => id === "persistent"), testPersistent)
+  if (testPersistent) {
+    const requestCount = requests.length
+    await client.session.switchModel({ sessionID: template.id, model: { ...selected, id: "gpt-6.3-astra", variant: "persistent" } })
+    await client.session.prompt({ sessionID: template.id, text: "Synthetic Persistent request" })
+    await client.experimental.session.wait({ sessionID: template.id }, { signal: AbortSignal.timeout(15_000) })
+    assert.equal(requests.length, requestCount + 1)
+    const persistent = requests.at(-1)!
+    assert.equal(persistent.model, "gpt-6.3-astra")
+    assert.equal(persistent.store, false)
+    assert.equal(Object.hasOwn(persistent.reasoning as object, "effort"), false)
+    assert.deepEqual((persistent.reasoning as { experimental: unknown }).experimental, { persistent: { deadline: "24h" } })
+    assert.ok(Array.isArray(persistent.tools) && persistent.tools.some((tool) => tool.type === "clock"))
   }
 })

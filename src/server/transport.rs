@@ -1623,13 +1623,30 @@ fn has_compaction_trigger(payload: &Value) -> bool {
     })
 }
 
-fn ws_platform_trigger_error(
+fn persistent_route_error(account: i64, payload: &Value) -> Option<&'static str> {
+    if crate::platform::persistent_reasoning(payload) {
+        if payload["background"] == true {
+            return Some("Persistent reasoning requires a connected Responses client; background jobs are not supported");
+        }
+        if account > 0 {
+            return Some("Public Persistent reasoning requires a Platform route");
+        }
+    } else if account < 0 && crate::platform::codex_persistent_reasoning(payload) {
+        return Some("Codex Persistent mode requires a Codex subscription route");
+    }
+    None
+}
+
+fn ws_unsupported_route_option(
     account: &crate::upstream::Selection,
     payload: &Value,
 ) -> Option<String> {
     // Keep the existing non-generating warmup refusal paths.
-    (account.info.id < 0 && payload["generate"] != false && has_compaction_trigger(payload))
-        .then(|| ws_error("unsupported_parameter", PLATFORM_TRIGGER_UNSUPPORTED))
+    let unsupported = persistent_route_error(account.info.id, payload).or_else(|| {
+        (account.info.id < 0 && payload["generate"] != false && has_compaction_trigger(payload))
+            .then_some(PLATFORM_TRIGGER_UNSUPPORTED)
+    })?;
+    Some(ws_error("unsupported_parameter", unsupported))
 }
 
 fn routing_outputs<'a>(payload: &Value, pending: &'a [Value]) -> &'a [Value] {
@@ -1907,6 +1924,9 @@ pub(super) async fn http(
         }
     };
     let trigger_requires_codex = !compact && has_compaction_trigger(&payload);
+    if let Some(message) = persistent_route_error(account.info.id, &payload) {
+        return error(StatusCode::BAD_REQUEST, "unsupported_parameter", message);
+    }
     if trigger_requires_codex && account.info.id < 0 {
         return error(
             StatusCode::BAD_REQUEST,
@@ -2155,6 +2175,9 @@ pub(super) async fn http(
                                 )
                                 .await
                             {
+                                if persistent_route_error(alternate.info.id, &payload).is_some() {
+                                    break 'platform_refusal;
+                                }
                                 if (account.info.id < 0 || alternate.info.id < 0)
                                     && !crate::platform::transfer_safe(&payload)
                                     && !crate::platform::replay_safe(&payload)
@@ -3852,7 +3875,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                             continue 'frames;
                         }
                     };
-                    let prefer_codex = if id < 0 && payload["conversation"].is_null() {
+                    let prefer_codex = if id < 0
+                        && payload["conversation"].is_null()
+                        && !crate::platform::persistent_reasoning(&payload)
+                    {
                         upstream.recovered_codex(&model, id).await
                     } else {
                         None
@@ -3903,7 +3929,8 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                     .await;
                                     continue 'frames;
                                 }
-                                if let Some(error) = ws_platform_trigger_error(&account, &payload) {
+                                if let Some(error) = ws_unsupported_route_option(&account, &payload)
+                                {
                                     let _ = send_client(&mut client, error).await;
                                     continue 'frames;
                                 }
@@ -3944,7 +3971,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                 // Recovering an incremental request can restore a trigger.
                                 if previous.is_some() {
                                     if let Some(error) =
-                                        ws_platform_trigger_error(&account, &payload)
+                                        ws_unsupported_route_option(&account, &payload)
                                     {
                                         let _ = send_client(&mut client, error).await;
                                         continue 'frames;
@@ -4012,7 +4039,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                     Ok((account, socket, metadata)) => {
                                         // A native handshake can select Platform after a quota refusal.
                                         if let Some(error) =
-                                            ws_platform_trigger_error(&account, &payload)
+                                            ws_unsupported_route_option(&account, &payload)
                                         {
                                             let _ = send_client(&mut client, error).await;
                                             continue 'frames;
@@ -4163,7 +4190,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     .await;
                     continue 'frames;
                 }
-                if let Some(error) = ws_platform_trigger_error(&account, &payload) {
+                if let Some(error) = ws_unsupported_route_option(&account, &payload) {
                     let _ = send_client(&mut client, error).await;
                     continue 'frames;
                 }
@@ -4232,7 +4259,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         break 'frames;
                     }
                 };
-                if let Some(error) = ws_platform_trigger_error(&account, &payload) {
+                if let Some(error) = ws_unsupported_route_option(&account, &payload) {
                     let _ = send_client(&mut client, error).await;
                     continue 'frames;
                 }
@@ -4410,7 +4437,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 .await;
                 continue 'frames;
             }
-            if let Some(error) = ws_platform_trigger_error(account, &payload) {
+            if let Some(error) = ws_unsupported_route_option(account, &payload) {
                 let _ = send_client(&mut client, error).await;
                 continue 'frames;
             }
@@ -4843,7 +4870,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     if !recoverable || !super::continuation::Window::fits(&payload) {
                         break 'replacement;
                     }
-                    if let Some(error) = ws_platform_trigger_error(&alternate, &payload) {
+                    if persistent_route_error(alternate.info.id, &payload).is_some() {
+                        break 'replacement;
+                    }
+                    if let Some(error) = ws_unsupported_route_option(&alternate, &payload) {
                         refusal = error;
                         break 'replacement;
                     }
@@ -4872,7 +4902,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     if rejected_accounts.contains(&replacement_id) {
                         break 'replacement;
                     }
-                    if let Some(error) = ws_platform_trigger_error(&alternate, &payload) {
+                    if persistent_route_error(replacement_id, &payload).is_some() {
+                        break 'replacement;
+                    }
+                    if let Some(error) = ws_unsupported_route_option(&alternate, &payload) {
                         refusal = error;
                         break 'replacement;
                     }

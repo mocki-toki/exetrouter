@@ -22,7 +22,7 @@ const scales = [
     { scale: 1000, suffix: "k" },
 ];
 // Rune 1.19 rounds compact numbers to integers even with maxFraction: 1.
-// Keep distinct tick labels on small scales and round half-up as Electron does.
+// Keep distinct tick labels on small scales and round half-up.
 function compact(amount) {
     if (!Number.isFinite(amount)) return "Unknown";
     for (const { scale, suffix } of scales) {

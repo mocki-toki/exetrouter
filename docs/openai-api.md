@@ -92,6 +92,16 @@ Supply full input as a string or array. Strings become user messages, `system` b
 
 HTTP JSON is assembled from upstream SSE/completed items; SSE preserves event fields while encoding authenticated opaque values. WS omits the HTTP `stream` field and preserves native event forwarding. Routing ownership, resource bounds and adapter checks still apply.
 
+**GPT-6.3 Astra Persistent:** Codex clients preserve their native subscription
+mode. For a Platform-routed Astra, a Responses client can request public
+Persistent reasoning with `reasoning.experimental.persistent.deadline: "24h"`
+and the hosted `clock` tool. Omit a fixed reasoning effort. ExetRouter forwards
+the timing items and clock events so a stateless client can replay them with
+its input on subsequent requests. The two forms of Persistent do not fall back
+to each other's backends. This uses a connected HTTP or WebSocket Responses
+session with the usual transport timeouts. Detached background polling and
+mid-turn `response.steer` are outside this contract.
+
 Fast mode is an operator-controlled exception to option forwarding: client `service_tier: "priority"` (also `"fast"`) is removed before upstream submission unless permitted by the global server setting or an explicit override on the authenticated token. The default is off; other service tiers are unaffected. This applies to Responses JSON/SSE/WS, Chat and compaction, including standalone. A policy-storage failure refuses the generation instead of allowing Fast. Model-catalog Fast support may still be advertised to clients; it does not override this server policy.
 
 Native WS services upstream ping/pong and control events between requests. If the upstream closes while no response is in flight, the downstream WS stays open. A separate next request may open a replacement WS on the same eligible account with the same scoped session/thread identity. Incremental input is expanded from the bounded latest completed context; an older or unavailable window returns `context_recovery_unavailable` before inference. Old upstream response IDs are not forwarded to a replacement socket.

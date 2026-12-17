@@ -1,6 +1,6 @@
 {
   "name": "opencode-exetrouter",
-  "version": "0.7.3",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -9,19 +9,15 @@
   },
   "exports": {
     ".": "./src/index.ts",
-    "./rpc": "./src/rpc.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./rpc": "./src/rpc.ts"
   },
   "files": [
     "src",
-    "dist",
     "README.md"
   ],
   "scripts": {
-    "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "pretest": "vite build",
-    "test": "node --import tsx --test tests/*.test.ts tests/*.test.mjs"
+    "test": "node --import tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "@opencode/plugin": "2.4.2",
@@ -30,11 +26,7 @@
   "devDependencies": {
     "@opencode/client": "2.4.2",
     "@types/node": "22.19.7",
-    "happy-dom": "21.0.4",
-    "solid-js": "1.9.17",
     "tsx": "4.23.15",
-    "typescript": "5.9.3",
-    "vite": "7.3.1",
-    "vite-plugin-solid": "2.11.14"
+    "typescript": "5.9.3"
   }
 }

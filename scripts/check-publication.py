@@ -16,8 +16,8 @@ RUNE_FILES = {
     "dialogs.js", "forecast.js", "format.js", "init.js", "native.js", "overview.js",
     "resources.js", "usage.js",
 }
-DESKTOP_PLUGIN = "clients/opencode-desktop"
-DESKTOP_ROOT_FILES = {".gitignore", "README.md", "package.json", "package-lock.json", "tsconfig.json", "vite.config.ts"}
+OPENCODE_PLUGIN = "clients/opencode-desktop"
+OPENCODE_ROOT_FILES = {".gitignore", "README.md", "package.json", "package-lock.json", "tsconfig.json"}
 VSCODE_EXTENSION = "clients/vscode"
 VSCODE_ROOT_FILES = {".gitignore", ".vscodeignore", "LICENSE", "README.md", "package.json", "package-lock.json", "tsconfig.json"}
 VSCODE_ICON = f"{VSCODE_EXTENSION}/assets/router.svg"
@@ -48,8 +48,8 @@ def allowed_path(name):
         if parts[1] == "opencode-rune":
             return len(parts) == 3 and parts[2] in RUNE_FILES
         if parts[1] == "opencode-desktop":
-            if not (len(parts) == 3 and parts[2] in DESKTOP_ROOT_FILES) and not (
-                parts[2] in {"src", "tests"} and Path(name).suffix in {".ts", ".tsx", ".css", ".mjs", ".mts"}
+            if not (len(parts) == 3 and parts[2] in OPENCODE_ROOT_FILES) and not (
+                parts[2] in {"src", "tests"} and Path(name).suffix == ".ts"
             ):
                 return False
         elif parts[1] == "vscode":
@@ -101,7 +101,7 @@ def main():
             paths = [root / name for name in names if name]
         else:
             paths = []
-            for entry in ROOT_FILES | SOURCE_DIRS | {RUNE_PLUGIN, DESKTOP_PLUGIN, VSCODE_EXTENSION, "clients/opencode-v1"}:
+            for entry in ROOT_FILES | SOURCE_DIRS | {RUNE_PLUGIN, OPENCODE_PLUGIN, VSCODE_EXTENSION, "clients/opencode-v1"}:
                 candidate = root / entry
                 if candidate.is_file():
                     paths.append(candidate)
@@ -134,7 +134,7 @@ def main():
                     host = parsed.hostname
                 except ValueError:
                     continue  # Deliberately malformed URL fixtures.
-                reviewed_funding = name == f"{DESKTOP_PLUGIN}/package-lock.json" and host in LOCKFILE_FUNDING_HOSTS
+                reviewed_funding = name == f"{OPENCODE_PLUGIN}/package-lock.json" and host in LOCKFILE_FUNDING_HOSTS
                 svg_namespace = name in {VSCODE_ICON, VSCODE_CHART_SCRIPT, f"{RUNE_PLUGIN}/chart.js"} and parsed == ("http", "www.w3.org", "/2000/svg", "", "")
                 if not allowed_host(host) and not (reviewed_funding or svg_namespace):
                     errors.append((name, "unreviewed concrete endpoint"))

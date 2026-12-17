@@ -466,7 +466,7 @@ module.exports = function resourceViews(ctx, redraw) {
                     hover: "surface-2",
                 },
                 [
-                    // Electron mixes just the search surface at 60%, not its contents.
+                    // Mix just the search surface at 60%, preserving text contrast.
                     ui.box({
                         pin: { top: 0, right: 0, bottom: 0, left: 0 },
                         fill: "surface-2",

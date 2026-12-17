@@ -7,6 +7,8 @@ import type { Options } from "./options"
 
 export const providerID = Provider.ID.make("exetrouter")
 export const providerPackage = "@opencode/ai/providers/openai/responses"
+export const persistentVariant = "persistent"
+const persistentModel = "gpt-6.3-astra"
 const MAX_CATALOG_BYTES = 2 * 1024 * 1024
 
 export function object(value: unknown): Record<string, unknown> {
@@ -52,7 +54,21 @@ export function parseModels(value: unknown): Model.Info[] {
     const variants = model.variants.map((value) => {
       const variant = object(value)
       if (typeof variant.id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(variant.id)) throw new Error("Invalid ExetRouter metadata.")
-      return { id: Model.VariantID.make(variant.id), settings: settings(variant.settings ?? {}) }
+      const variantID = Model.VariantID.make(variant.id)
+      const source = object(variant.settings ?? {})
+      if (variant.id === persistentVariant) {
+        // Accept this one native option on the reviewed model, not remote
+        // experimental settings, reasoning efforts, or arbitrary payloads.
+        const experimental = object(source.experimental ?? {})
+        const persistent = object(experimental.persistentReasoning ?? {})
+        return {
+          id: variantID,
+          settings: id === persistentModel && persistent.deadline === "24h"
+            ? { experimental: { persistentReasoning: { deadline: "24h" } } }
+            : undefined,
+        }
+      }
+      return { id: variantID, settings: settings(source) }
     })
     if (new Set(variants.map((v) => v.id)).size !== variants.length) throw new Error("Invalid ExetRouter metadata.")
     // Never accept a package, endpoint, credential, headers or body from the remote catalog.
@@ -62,7 +78,7 @@ export function parseModels(value: unknown): Model.Info[] {
       limit: { context: count("context"), input: count("input"), output: count("output") },
       capabilities: { tools: capabilities.tools, input: media("input"), output: media("output") },
       settings: settings(model.settings ?? {}),
-      variants,
+      variants: variants.flatMap(({ id, settings }) => settings ? [{ id, settings }] : []),
     }
   })
 }
@@ -116,7 +132,7 @@ function sameAuth(a: Auth | undefined, b: Auth | undefined): boolean {
 }
 
 type Snapshot = { models: Model.Info[]; fetchedAt: number }
-const cacheKey = Symbol.for("exetrouter.opencode.catalog.v1")
+const cacheKey = Symbol.for("exetrouter.opencode.catalog.v2")
 const host = globalThis as typeof globalThis & { [cacheKey]?: Map<string, Snapshot> }
 // OpenCode can reload the plugin module as well as its location. Retain only
 // bounded, validated metadata in the server process, never the bearer or a disk cache.

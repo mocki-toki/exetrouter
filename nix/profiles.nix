@@ -12,19 +12,18 @@
     else "exr-${name}";
   stateDirectory = name: "${stateHome}/exr${lib.optionalString (name != "default") "-${name}"}";
   standalone = lib.filterAttrs (_: c: c.mode == "standalone") cfg.connections;
-  script = name: arguments: let
+  script = name: let
     c = cfg.connections.${name};
   in ''
     set -eu
     umask 077
     ${pkgs.coreutils}/bin/mkdir -p -m 700 ${lib.escapeShellArg c.stateDirectory}
     export EXR_PRIVACY_KEY=${lib.escapeShellArg "${c.stateDirectory}/privacy.key"}
-    exec ${cfg.package}/bin/exr ${arguments} "$@"
+    exec ${cfg.package}/bin/exr --config ${lib.escapeShellArg (configPath name)} "$@"
   '';
-  wrappers = lib.mapAttrs (name: _: pkgs.writeShellScriptBin (command name) (script name "--config ${lib.escapeShellArg (configPath name)}")) cfg.connections;
-  clients = lib.mapAttrs (name: _: pkgs.writeShellScript "exr-${name}-client" (script name "")) cfg.connections;
+  wrappers = lib.mapAttrs (name: _: pkgs.writeShellScriptBin (command name) (script name)) cfg.connections;
 in {
-  inherit command wrappers clients;
+  inherit command wrappers;
   options = {
     enable = lib.mkEnableOption "declarative ExetRouter connections";
     package = mkOption {

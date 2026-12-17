@@ -87,27 +87,14 @@ constructed. Both modules accept `programs.exetrouter.package` overrides.
 
 The flake also exports `packages.SYSTEM.exetrouter-opencode-plugin`, and the
 overlay exposes `pkgs.exetrouter-opencode-plugin`. This is a local plugin
-directory, not a CLI executable: it includes the existing V2 server plugin,
-production npm dependencies and the prebuilt experimental GUI bundle. Its
+directory, not a CLI executable: it includes the V2 server plugin and its
+production npm dependencies. Its
 dependencies are pinned by the committed npm lockfile and a Nix dependency
 hash. Nix runs its typecheck and synthetic test suite during the build.
 
-For the Overview ten-minute history fix, update the ExetRouter input to the
-`v0.9.2` release (plugin 0.4.1, native client 0.9.2) and rebuild the managed
-configuration. For the `inputs.exetrouter` example above, use
-`nix flake update exetrouter` in your configuration checkout, or pin
-`inputs.exetrouter.url = "github:mocki-toki/exetrouter/v0.9.2"` before updating
-the lockfile. Rebuilding only an unrelated `exr` executable does not replace
-the immutable plugin directory already registered with OpenCode. This client
-fix does not require changing an existing shared server or migrating its state.
-
-For Platform account balances and API metadata, the matching versions are
-plugin 0.5.0 and native client 0.10.0, with a schema-20 server. Pin the ExetRouter
-input to `v0.10.0` when that release is published and rebuild both packages.
-Check any explicit `exrBinary` override: a 0.9.2 executable drops newer Platform
-fields even when the plugin itself is current. Older-server/standalone upgrades
-need the reviewed [schema-15 migration](platform-api.md#release-upgrade-from-schema-15);
-updating a remote client never migrates its shared server.
+Update the ExetRouter flake input and rebuild the managed configuration to
+replace the registered server package. Rebuilding just the `exr` executable
+does not replace it.
 
 The Home Manager module extends `programs.opencode.exr`:
 
@@ -118,28 +105,24 @@ The Home Manager module extends `programs.opencode.exr`:
     connections.default.mode = "standalone";
   };
   programs.opencode.exr.enable = true;
-  programs.opencode.package = opencodeV2Package; # Supply your OpenCode 2.2.x or 2.3.x derivation.
+  programs.opencode.package = opencodeV2Package; # Supply your OpenCode 2.6.x derivation.
 }
 ```
 
 This enables OpenCode by default and appends
 the packaged plugin to `programs.opencode.settings.plugins`, preserving other
 plugins and settings. It does not enable the web service or install Desktop.
-The same plugin package supplies the server provider and native desktop GUI.
-The integration does not expose a listener to the
-network, change a model, issue tokens, or restart the shared OpenCode service.
 Supply `programs.opencode.package` from your OpenCode V2 package source. The
-module requires version 2.2.x or 2.3.x to match this plugin's experimental API contract;
+module accepts versions 2.2 through 2.6 for the server plugin;
 the nixpkgs revision pinned here currently defaults to V1 and is rejected.
 The example's `opencodeV2Package` is a placeholder for that derivation, not an
 export of this flake. Later API versions need compatibility validation before
 the guard is widened.
 
-For Desktop, separately add `home.packages = [ pkgs.opencode-desktop ];` using
-a package set that provides a compatible OpenCode 2.2.x or 2.3.x Desktop. Desktop loads
-the GUI part from the same global plugin registration. To also run the Home
-Manager web service, independently set `programs.opencode.web.enable = true`;
-the browser uses the server provider, not the native desktop dashboard.
+For Desktop 2.6, install the `desktop` package from the OpenCode flake and
+install the separate [Rune dashboard](opencode-desktop.md#rune-desktop).
+To run the Home Manager web service, independently set
+`programs.opencode.web.enable = true`. The browser uses the server provider.
 
 Select a different managed profile and endpoint as follows:
 
@@ -173,18 +156,14 @@ URL is a convention, not proof that HTTPS and SSH serve the same deployment.
 The plugin rejects null URLs and remote HTTP: use HTTPS, or HTTP on loopback.
 `package` overrides the plugin directory derivation when needed.
 
-The generated plugin options include an absolute native client wrapper and
-the selected configuration path. The wrapper preserves that connection's
-mutable privacy-key location without injecting a second `--config` flag.
-The read-only profile cannot be edited through the plugin Settings screen;
-change it in Nix instead.
+To use the same managed connection in Rune, set `EXR_RUNE_BINARY` in the
+desktop app's environment to the absolute path of the installed `exr` or
+`exr-NAME` wrapper. The wrapper selects the profile and preserves its private
+state directory. Edit the read-only profile in Nix.
 
 Connect the ExetRouter provider through OpenCode's account UI to save a router
 bearer in its native credential store. Alternatively supply `EXETROUTER_TOKEN`
-to the OpenCode server at runtime. Never put a bearer in Nix options. The
-integration configures the existing plugin; it does not port the desktop
-dashboard's native IPC bridge to browsers. See the
-[plugin guide](opencode-desktop.md) for its GUI capabilities and limitations.
+to the OpenCode server at runtime. Never put a bearer in Nix options.
 
 For manual loading without Home Manager, add an entry whose `package` is the
 Nix plugin output directory to OpenCode V2's `plugins` array. A derivation is

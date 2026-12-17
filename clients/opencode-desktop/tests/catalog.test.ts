@@ -18,6 +18,7 @@ test("validates endpoints and refuses secrets and ambiguous plugin options", () 
   assert.throws(() => options({ token: "synthetic-secret" }), /credential|connection/)
   assert.throws(() => options({ refreshSeconds: 1 }))
   assert.throws(() => options({ exrBinary: "exr\ncommand" }))
+  assert.deepEqual(options({ exrBinary: "exr", exrConfig: "~/profile.json" }), options({}))
 })
 
 test("projects only router model metadata, without catalog inheritance or executable overlays", () => {
@@ -37,6 +38,25 @@ test("projects only router model metadata, without catalog inheritance or execut
   assert.equal(model.settings?.reasoningEffort, "low")
   assert.doesNotMatch(JSON.stringify(model), /untrusted|synthetic-secret|baseURL/)
   assert.deepEqual(parseModels({ providers: { exetrouter: { models: {} } } }), [])
+})
+
+test("projects only the reviewed Persistent settings and never sends it as an effort", () => {
+  const value = catalog()
+  const models = value.providers.exetrouter.models
+  const model = structuredClone(models["test-reasoner"])
+  const wireSettings = { experimental: { persistentReasoning: { deadline: "24h", ignored: true }, ignored: true } }
+  Object.assign(model.variants[0].settings, wireSettings)
+  model.variants.push({ id: "persistent", settings: { reasoningEffort: "persistent", ...wireSettings } })
+  Object.assign(models, { "gpt-6.3-astra": model, "gpt-6.2-astra": model })
+  const projected = parseModels(value)
+  const astra = projected.find((entry) => entry.id === "gpt-6.3-astra")
+  assert.deepEqual(astra?.variants.at(-1), {
+    id: "persistent", settings: { experimental: { persistentReasoning: { deadline: "24h" } } },
+  })
+  assert.deepEqual(astra?.variants[0].settings, { reasoningEffort: "low" })
+  assert.ok(!projected.find((entry) => entry.id === "gpt-6.2-astra")?.variants.some((variant) => variant.id === "persistent"))
+  wireSettings.experimental.persistentReasoning.deadline = "12h"
+  assert.ok(!parseModels(value).find((entry) => entry.id === "gpt-6.3-astra")?.variants.some((variant) => variant.id === "persistent"))
 })
 
 test("rejects incomplete, invalid and conflicting model inventories atomically", () => {

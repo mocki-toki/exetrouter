@@ -165,6 +165,7 @@ async fn reply(
         assert!(body.get("client_metadata").is_none());
         assert!(body.get("generate").is_none());
         let model = body["model"].clone();
+        let persistent = crate::platform::persistent_reasoning(&body);
         state.inferences.push(body);
         if let Some(status) = state.inference_status {
             return (status,Json(json!({"error":{"code":"invalid_api_key","message":"platform-private-payload"}}))).into_response();
@@ -176,10 +177,19 @@ async fn reply(
             return Json(json!({"object":"list","model":model,"data":[{"object":"embedding","index":0,"embedding":"AACAPw=="}],"usage":{"prompt_tokens":7,"total_tokens":7}})).into_response();
         }
         let id = format!("resp_platform_{}", state.inferences.len());
-        let events = [
+        let mut events = [
             json!({"type":"response.created","response":{"id":id,"model":model,"created_at":now,"status":"in_progress"}}),
             json!({"type":"response.completed","response":{"id":id,"model":model,"created_at":now,"status":"completed","output":[{"id":"rs_fixture","type":"reasoning","summary":[],"encrypted_content":"platform-opaque-fixture"},{"id":"msg_fixture","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"synthetic Platform output","annotations":[]}]}],"usage":{"input_tokens":11,"output_tokens":5,"input_tokens_details":{"cached_tokens":2},"output_tokens_details":{"reasoning_tokens":1},"total_tokens":16}}}),
         ];
+        if persistent {
+            let output = events[1]["response"]["output"].as_array_mut().unwrap();
+            output.splice(0..0, [
+                json!({"type":"reasoning_deadline","id":"rd_fixture","deadline":"2026-12-18T14:00:00Z","reason":"activated"}),
+                json!({"type":"current_time_reminder","id":"time_fixture","current_time":"2026-12-17T14:00:00Z"}),
+                json!({"type":"clock_call","id":"clock_fixture","call_id":"call_fixture"}),
+                json!({"type":"clock_call_output","id":"clock_output_fixture","call_id":"call_fixture","current_time":"2026-12-17T14:20:00Z"}),
+            ]);
+        }
         let events = if state.interrupt_inference {
             &events[..1]
         } else {

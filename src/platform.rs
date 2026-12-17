@@ -74,7 +74,8 @@ pub(crate) fn transfer_safe(payload: &serde_json::Value) -> bool {
 }
 
 fn replayable_request(payload: &serde_json::Value) -> bool {
-    payload["conversation"].is_null()
+    !persistent_reasoning(payload)
+        && payload["conversation"].is_null()
         && match &payload["tools"] {
             serde_json::Value::Null => true,
             serde_json::Value::Array(tools) => {
@@ -90,6 +91,37 @@ fn replayable_request(payload: &serde_json::Value) -> bool {
             }
             _ => false,
         }
+}
+
+/// Public Responses timing state belongs to a Platform project. Codex uses a
+/// separate client-owned Persistent harness and cannot resume these items.
+pub(crate) fn persistent_reasoning(payload: &serde_json::Value) -> bool {
+    let has_setting =
+        |item: &serde_json::Value| !item["reasoning"]["experimental"]["persistent"].is_null();
+    has_setting(payload)
+        || payload["input"].as_array().is_some_and(|items| {
+            items.iter().any(|item| match item["type"].as_str() {
+                Some("configuration_update") => has_setting(item),
+                Some(
+                    "reasoning_deadline"
+                    | "current_time_reminder"
+                    | "clock_call"
+                    | "clock_call_output",
+                ) => true,
+                _ => false,
+            })
+        })
+}
+
+pub(crate) fn codex_persistent_reasoning(payload: &serde_json::Value) -> bool {
+    payload["model"] == crate::catalog::PERSISTENT_MODEL
+        && (payload["reasoning"]["effort"] == "disabled"
+            || payload["input"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["type"] == "configuration_update"
+                        && item["reasoning"]["effort"] == "disabled"
+                })
+            }))
 }
 
 fn transfer_input_safe(value: &serde_json::Value) -> bool {

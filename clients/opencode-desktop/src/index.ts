@@ -1,5 +1,5 @@
 import { Integration, Plugin, Provider } from "@opencode/plugin"
-import { Catalog, providerID, providerPackage } from "./catalog"
+import { Catalog, persistentVariant, providerID, providerPackage } from "./catalog"
 import { options } from "./options"
 import { Accounts, ExetRouter } from "./rpc"
 import { SessionAccounts, observeHeader } from "./session-account"
@@ -9,6 +9,8 @@ export default Plugin.define({
   id: "exetrouter",
   async setup(ctx) {
     const config = options(ctx.options)
+    const version = /^v?2\.(\d+)\.\d+(?:[-+]|$)/.exec(ctx.app?.version ?? "")
+    const supportsPersistent = version !== null && Number(version[1]) >= 6
     await ctx.integration.transform((editor) => {
       editor.method.update({ integrationID: providerID, method: { type: "key", label: "ExetRouter token" } })
       editor.method.update({ integrationID: providerID, method: { type: "env", names: ["EXETROUTER_TOKEN"] } })
@@ -38,7 +40,10 @@ export default Plugin.define({
             compaction: { type: "summary" },
           },
         },
-        models: catalog.inventory?.models ?? [],
+        models: (catalog.inventory?.models ?? []).map((model) => supportsPersistent ? model : {
+          ...model,
+          variants: model.variants.filter(({ id }) => id !== persistentVariant),
+        }),
         sourceConnection: catalog.inventory?.connection,
       })
     })
@@ -67,7 +72,7 @@ export default Plugin.define({
       } catch { /* Closed with the plugin or an unavailable service. No payload/error logging. */ }
     })()
     const timer = setInterval(() => { void catalog.refresh().catch(() => {}) }, config.refreshSeconds * 1000)
-    // Do not delay loading the GUI on a slow or unavailable model endpoint.
+    // Load the plugin before waiting for a slow or unavailable model endpoint.
     void catalog.refresh().catch(() => {})
     return async () => {
       clearInterval(timer)

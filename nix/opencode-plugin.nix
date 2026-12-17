@@ -11,8 +11,9 @@ in
       src = lib.cleanSource ../clients/opencode-desktop;
       filter = path: type: !(type == "directory" && builtins.elem (builtins.baseNameOf path) ["node_modules" "dist"]);
     };
-    npmDepsHash = "sha256-jyyUefzYlve7qxlrNI3YSp2i4RDatsgkx0QpDEcW5AM=";
+    npmDepsHash = "sha256-H7psp1Fe4SykVhGvuIbcgqMoGxP5QcKb/ew9RsPqQd8=";
     npmFlags = ["--ignore-scripts"];
+    dontNpmBuild = true;
     doCheck = true;
     checkPhase = ''
       runHook preCheck
@@ -24,7 +25,7 @@ in
       runHook preInstall
       npm prune --omit=dev --ignore-scripts --offline
       mkdir -p "$out"
-      cp -r package.json src dist node_modules README.md "$out/"
+      cp -r package.json src node_modules README.md "$out/"
       runHook postInstall
     '';
     doInstallCheck = true;
@@ -37,6 +38,7 @@ in
       const root = process.env.out
       const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
       assert.equal(manifest.name, "opencode-exetrouter")
+      assert.deepEqual(Object.keys(manifest.exports).sort(), [".", "./rpc"])
       for (const entry of Object.values(manifest.exports)) assert.ok(existsSync(join(root, entry)))
       for (const name of Object.keys(manifest.dependencies)) assert.ok(existsSync(join(root, "node_modules", name)))
       assert.ok(!existsSync(join(root, "node_modules", "typescript")))
@@ -44,7 +46,7 @@ in
       runHook postInstallCheck
     '';
     meta = {
-      description = "ExetRouter provider and experimental GUI plugin for OpenCode V2";
+      description = "ExetRouter server plugin for OpenCode V2";
       homepage = "https://github.com/mocki-toki/exetrouter";
       license = lib.licenses.mit;
       platforms = ["x86_64-linux" "aarch64-linux" "aarch64-darwin"];

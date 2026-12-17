@@ -4,12 +4,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "clients/opencode-rune"
 
 
 def script(startup_failure):
+    manifest = tomllib.loads((PLUGIN / "plugin.toml").read_text())
     parts = ["const factories = {"]
     for file in sorted(PLUGIN.glob("*.js")):
         parts.append(f"{json.dumps(file.stem)}: (require, module, task) => {{\n{file.read_text()}\n}},")
@@ -36,6 +38,7 @@ function load(name, libraries, task) {
 async function runTests() {"""
     )
     parts.append("const startupFailure = " + json.dumps(startup_failure) + ";")
+    parts.append("const capabilities = " + json.dumps(manifest.get("capabilities", [])) + ";")
     for test in ("rune_host", "rune_dashboard"):
         parts.append((ROOT / "tests" / f"{test}.js").read_text())
     parts.append("}")

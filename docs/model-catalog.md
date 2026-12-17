@@ -99,6 +99,14 @@ Optional `additional_speed_tiers` and `service_tiers` advertise only entries sha
 
 OpenCode receives reported context/input headroom, reasoning variants and modalities. Unreported output limits export as `output: 0`, its unknown-limit convention. Its output reserve is a heuristic; backend support for requested output caps is validated upstream. Client exports do not infer prices from model names.
 
+For GPT-6.3 Astra, the Codex export preserves the subscription's reported
+Persistent mode and model instructions. OpenCode 2.6 uses the separate public
+Platform Persistent reasoning setting. The V2 export offers its `persistent`
+variant when the model is directly routed to Platform, and the server plugin
+hides the variant on older OpenCode hosts. Shared Codex-first models retain
+their ordinary OpenCode efforts; selecting an effort never changes the
+operator's resource policy.
+
 ```sh
 exr models
 exr models --json --format codex-json > /absolute/path/models.json

@@ -2,8 +2,6 @@ export interface Options {
   baseURL: string
   transport: "websocket" | "http"
   refreshSeconds: number
-  exrBinary: string
-  exrConfig?: string
 }
 
 export function apiURL(value: string): string {
@@ -20,7 +18,8 @@ export function apiURL(value: string): string {
 }
 
 export function options(input: Readonly<Record<string, unknown>>): Options {
-  // Secrets belong to OpenCode connections, never plugin options or GUI stores.
+  // Accept former desktop options so upgrading an existing config keeps the provider working.
+  // Secrets belong to OpenCode connections, never plugin options.
   if (Object.keys(input).some((key) => !["baseURL", "transport", "refreshSeconds", "exrBinary", "exrConfig"].includes(key))) {
     throw new Error("Unsupported ExetRouter option. Store the router token in an OpenCode connection.")
   }
@@ -36,11 +35,11 @@ export function options(input: Readonly<Record<string, unknown>>): Options {
   if (typeof refreshSeconds !== "number" || !Number.isInteger(refreshSeconds) || refreshSeconds < 30 || refreshSeconds > 3600) {
     throw new Error("refreshSeconds must be between 30 and 3600.")
   }
+  text("exrBinary")
+  text("exrConfig")
   return {
     baseURL: apiURL(text("baseURL", "http://127.0.0.1:8787/v1")!),
     transport,
     refreshSeconds,
-    exrBinary: text("exrBinary", "exr")!,
-    exrConfig: text("exrConfig"),
   }
 }

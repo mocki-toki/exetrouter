@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 pub(crate) const CACHE_TTL_SECONDS: i64 = 15 * 60;
+pub(crate) const PERSISTENT_MODEL: &str = "gpt-6.3-astra";
+const PERSISTENT_VARIANT: &str = "persistent";
 
 pub(crate) fn fresh(updated_at: Option<i64>, now: i64) -> bool {
     updated_at.is_some_and(|at| at <= now && now.saturating_sub(at) < CACHE_TTL_SECONDS)
@@ -382,13 +384,27 @@ fn opencode_model(model: &Model, v1: bool) -> Result<Value> {
     let levels = meta["supported_reasoning_levels"]
         .as_array()
         .ok_or("model reasoning levels unavailable")?;
-    let variants = levels
-        .iter()
-        .filter_map(|level| level["effort"].as_str())
+    // Codex owns its Persistent harness; its catalog label is not an API effort.
+    let standard_levels = || {
+        levels
+            .iter()
+            .filter_map(|level| level["effort"].as_str())
+            .filter(|&effort| effort != PERSISTENT_VARIANT)
+    };
+    let mut variants = standard_levels()
         .map(|effort| json!({"id":effort,"settings":{"reasoningEffort":effort}}))
         .collect::<Vec<_>>();
+    if !v1 && model.source == "platform" && model.id == PERSISTENT_MODEL {
+        variants.push(json!({
+            "id":PERSISTENT_VARIANT,
+            "settings":{"experimental":{"persistentReasoning":{"deadline":"24h"}}}
+        }));
+    }
     let mut settings = json!({});
-    if let Some(effort) = meta["default_reasoning_level"].as_str() {
+    if let Some(effort) = meta["default_reasoning_level"]
+        .as_str()
+        .filter(|&effort| effort != PERSISTENT_VARIANT)
+    {
         settings["reasoningEffort"] = json!(effort);
     }
     if let Some(summary) = meta["default_reasoning_summary"].as_str() {
@@ -400,9 +416,7 @@ fn opencode_model(model: &Model, v1: bool) -> Result<Value> {
         }
     }
     if v1 {
-        let mut variants = levels
-            .iter()
-            .filter_map(|level| level["effort"].as_str())
+        let mut variants = standard_levels()
             .map(|effort| (effort.to_owned(), json!({"reasoningEffort":effort})))
             .collect::<Map<String, Value>>();
         // V1 merges its generated OpenAI effort presets into explicit variants.
@@ -412,10 +426,7 @@ fn opencode_model(model: &Model, v1: bool) -> Result<Value> {
                 .entry(effort.to_owned())
                 .or_insert_with(|| json!({"disabled":true}));
         }
-        let reasoning = levels
-            .iter()
-            .filter_map(|level| level["effort"].as_str())
-            .any(|effort| effort != "none");
+        let reasoning = standard_levels().any(|effort| effort != "none");
         settings["store"] = json!(false);
         return Ok(json!({
             "name":model.display_name,
@@ -529,7 +540,7 @@ mod tests {
         assert!(two.get("options").is_none());
     }
     #[test]
-    fn opencode_exports_preserve_all_reported_reasoning_levels() {
+    fn opencode_exports_preserve_reported_efforts() {
         let levels = ["low", "medium", "high", "xhigh", "max", "ultra"];
         let model = Model::parse(&json!({
             "slug":"gpt-test", "context_window":100000, "input_modalities":["text"],
@@ -550,6 +561,45 @@ mod tests {
                 .map(|variant| variant["id"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             levels
+        );
+    }
+
+    #[test]
+    fn persistent_mode_has_distinct_codex_and_platform_projections() {
+        let native = Model::parse(&json!({
+            "slug": PERSISTENT_MODEL, "context_window": 1050000,
+            "input_modalities": ["text"], "supported_reasoning_levels": [{"effort":"max"},{"effort":PERSISTENT_VARIANT}],
+            "shell_type":"shell_command", "visibility":"list", "supported_in_api":true,
+            "priority":1, "support_verbosity":true, "truncation_policy":{"mode":"tokens","limit":1000},
+            "experimental_supported_tools":["clock"],
+            "model_messages":{"persistent_turn_budget":{"duration_seconds":86400}}
+        })).unwrap();
+        let codex = codex(std::slice::from_ref(&native)).unwrap();
+        assert_eq!(
+            codex["models"][0]["supported_reasoning_levels"][1]["effort"],
+            PERSISTENT_VARIANT
+        );
+        assert_eq!(
+            codex["models"][0]["model_messages"]["persistent_turn_budget"]["duration_seconds"],
+            86400
+        );
+        assert_eq!(
+            opencode_model(&native, false).unwrap()["variants"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let platform = Model {
+            source: "platform".into(),
+            ..native
+        };
+        assert!(opencode_model(&platform, true).unwrap()["variants"]
+            .get(PERSISTENT_VARIANT)
+            .is_none());
+        assert_eq!(
+            opencode_model(&platform, false).unwrap()["variants"][1],
+            json!({"id":"persistent","settings":{"experimental":{"persistentReasoning":{"deadline":"24h"}}}})
         );
     }
     #[test]

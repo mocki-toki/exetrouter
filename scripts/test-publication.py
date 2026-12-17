@@ -39,10 +39,10 @@ class PublicationTests(unittest.TestCase):
             subprocess.run(["git", "add", "docs/broken.md"], cwd=root, check=True)
             result = subprocess.run([sys.executable, str(SCRIPT), "--root", temp], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
-    def test_desktop_package_is_narrowly_allowlisted(self):
-        for name in ["package.json", "package-lock.json", "README.md", "src/gui.tsx", "src/window.css", "tests/catalog.test.ts"]:
+    def test_opencode_server_package_is_narrowly_allowlisted(self):
+        for name in ["package.json", "package-lock.json", "README.md", "src/index.ts", "tests/catalog.test.ts"]:
             self.assertTrue(audit.allowed_path(f"clients/opencode-desktop/{name}"))
-        for name in ["clients/other/index.ts", "clients/opencode-desktop/dist/gui-experimental.cjs", "clients/opencode-desktop/node_modules/package/index.ts", "clients/opencode-desktop/src/private.key", "clients/opencode-desktop/.env", "clients/opencode-desktop/state.sqlite"]:
+        for name in ["clients/other/index.ts", "clients/opencode-desktop/src/gui.tsx", "clients/opencode-desktop/dist/gui-experimental.cjs", "clients/opencode-desktop/node_modules/package/index.ts", "clients/opencode-desktop/src/private.key", "clients/opencode-desktop/.env", "clients/opencode-desktop/state.sqlite"]:
             self.assertFalse(audit.allowed_path(name))
 
     def test_vscode_extension_only_allows_source_and_package_metadata(self):

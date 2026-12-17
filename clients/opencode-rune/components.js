@@ -1,5 +1,4 @@
-// The dimensions here follow opencode-desktop/src/window.css. Rune supplies
-// the palette, controls, text shaping, focus handling and floating surfaces.
+// Rune supplies the palette, controls, text shaping, focus handling and floating surfaces.
 const ui = require("@opencode/ui");
 
 const grow = { grow: 1, shrink: true, minW: 0 };
@@ -185,7 +184,7 @@ function iconButton(view, icon, label, run, props) {
 }
 
 // One roving stop per strip. The host owns focus traversal; arrow selection
-// and Home/End also change the view, as in the Electron tab group.
+// and Home/End also change the view.
 function segments(env, key, label, options, selected, pick, tabs = false) {
     const { view, layout } = env;
     // Let all five tabs and the update dot fit before falling back to scroll.

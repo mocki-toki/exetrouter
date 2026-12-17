@@ -920,6 +920,46 @@ async fn backend_options_are_forwarded_over_http_and_websocket() {
 }
 
 #[tokio::test]
+async fn codex_persistent_settings_are_forwarded_without_accepting_public_persistent_mode() {
+    let fixture = Fixture::start(false).await;
+    fixture.first_profile(&["gpt-6.3-astra"], "");
+    let mut body = request();
+    body["model"] = json!("gpt-6.3-astra");
+    body["reasoning"] = json!({"experimental":{"persistent":{"deadline":"24h"}}});
+    let response = fixture.post(body.clone()).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["type"],
+        "unsupported_parameter"
+    );
+    body["reasoning"] = json!({"effort":"disabled"});
+    body["input"][0] = json!({"role":"developer","content":"Synthetic Persistent instructions"});
+    assert_eq!(fixture.post(body.clone()).await.status(), 200);
+    let mut socket = fixture.ws().await;
+    body["type"] = json!("response.create");
+    socket
+        .send(Message::Text(body.to_string().into()))
+        .await
+        .unwrap();
+    loop {
+        let event: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_ne!(event["type"], "error");
+        if event["type"] == "response.completed" {
+            break;
+        }
+    }
+    let sent = fixture.mock.requests.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    for request in sent {
+        assert_eq!(request["reasoning"], body["reasoning"]);
+        assert_eq!(request["input"], body["input"]);
+    }
+    socket.close(None).await.unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn codex_responses_ignores_output_limit_through_a_stateless_tool_cycle() {
     let fixture = Fixture::start(false).await;
     fixture.mock.tools.store(true, Ordering::SeqCst);

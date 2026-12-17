@@ -296,6 +296,88 @@ async fn newly_supported_platform_models_are_callable_only_when_observed() {
 }
 
 #[tokio::test]
+async fn platform_persistent_preserves_deadlines_and_clock_items_across_responses() {
+    let (dir, db, mock, upstream) = fixture().await;
+    mock.state
+        .lock()
+        .unwrap()
+        .response_models
+        .push(catalog::PERSISTENT_MODEL.into());
+    inventory::read(
+        &db,
+        Vault::new([7; 32]),
+        &client::Client::new(&mock.base, true).unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    db.call(|conn| Resources::Platform.set(conn)).await.unwrap();
+    let api = Api::open(&dir, &db, upstream).await;
+    let model = catalog::PERSISTENT_MODEL;
+    let catalog = api.get("models/opencode-v2").await;
+    let variants = catalog["providers"]["exetrouter"]["models"][model]["variants"]
+        .as_array()
+        .unwrap();
+    assert!(variants.iter().any(|variant| variant["id"] == "persistent"));
+
+    let mut body = json!({
+        "model": model, "input": "Synthetic long-running task", "store": false,
+        "tools": [{"type":"clock"}],
+        "reasoning": {"experimental":{"persistent":{"deadline":"24h"}}}
+    });
+    for rejected in [
+        json!({"model":model,"input":"Synthetic subscription turn","reasoning":{"effort":"disabled"}}),
+        json!({"model":model,"input":"Synthetic detached job","background":true,"reasoning":body["reasoning"]}),
+    ] {
+        let response = api.post("responses", &rejected).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["type"],
+            "unsupported_parameter"
+        );
+    }
+
+    let mut socket = response_socket(&api, &[]).await;
+    body["type"] = json!("response.create");
+    body["input"] = json!([{"role":"user","content":"Synthetic long-running task"}]);
+    send_response_frame(&mut socket, &body).await;
+    let completed = response_terminal(&mut socket).await;
+    assert_eq!(completed["type"], "response.completed");
+    let timing = completed["response"]["output"].as_array().unwrap()[..4].to_vec();
+    assert_eq!(
+        timing
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "reasoning_deadline",
+            "current_time_reminder",
+            "clock_call",
+            "clock_call_output"
+        ]
+    );
+    body["input"] = json!([{"role":"user","content":"Synthetic continuation"}]);
+    body["previous_response_id"] = completed["response"]["id"].clone();
+    send_response_frame(&mut socket, &body).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["type"],
+        "response.completed"
+    );
+    socket.close(None).await.unwrap();
+    let seen = mock.state.lock().unwrap();
+    assert_eq!(seen.native_inferences, 0);
+    assert_eq!(seen.inferences.len(), 2);
+    assert_eq!(
+        seen.inferences[1]["input"].as_array().unwrap()[1..5],
+        timing
+    );
+    assert_eq!(seen.inferences[1]["reasoning"], body["reasoning"]);
+    assert_eq!(seen.inferences[1]["tools"], body["tools"]);
+    assert_eq!(seen.inferences[1]["store"], false);
+    assert!(seen.inferences[1].get("previous_response_id").is_none());
+}
+
+#[tokio::test]
 async fn runtime_contracts_require_key_visibility_and_bind_the_endpoint_even_after_withdrawal() {
     use crate::discovery::{Contract, Registry};
     let (dir, db, mock, upstream) = fixture().await;
