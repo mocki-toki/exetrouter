@@ -1245,7 +1245,56 @@ async fn image_cooldown_is_durable_feature_scoped_and_survives_credential_refres
 }
 
 #[tokio::test]
-async fn images_ignore_text_quota_and_retired_preferences_but_respect_operator_deactivation() {
+async fn images_prefer_shared_headroom_then_unknown_then_depleted_without_replay() {
+    let fixture = Fixture::start().await;
+    fixture.db.call(|conn| {
+        let now = chrono::Utc::now().timestamp();
+        oauth::save(conn, &Vault::new([2; 32]), "upstream-account-2", &Credentials {
+            access_token: "upstream-access-2".into(), refresh_token: "upstream-refresh-2".into(),
+        }, now + 3600)?;
+        conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(2,'primary',30,10080,?1,?2,1)", [now+600,now])?;
+        Ok(())
+    }).await.unwrap();
+    let mut edit = image();
+    edit["images"] = json!([{"image_url":"data:image/jpeg;base64,YQ=="}]);
+    assert_eq!(
+        fixture.post("images/edits", edit).await.status(),
+        StatusCode::OK
+    );
+    fixture
+        .db
+        .call(|conn| {
+            conn.execute(
+                "UPDATE oauth_quota_windows SET used_percent=100, observed_at=observed_at-120",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    fixture.reply(StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), json!({}));
+    assert_eq!(
+        fixture.post("images/generations", image()).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(fixture.native.calls.lock().unwrap().len(), 2);
+    fixture.reply(
+        StatusCode::OK,
+        HeaderMap::new(),
+        json!({"created":123,"data":[{"b64_json":"YQ=="}]}),
+    );
+    assert_eq!(
+        fixture.post("images/generations", image()).await.status(),
+        StatusCode::OK
+    );
+    let calls = fixture.native.calls.lock().unwrap();
+    assert_eq!(calls[0].1["chatgpt-account-id"], "upstream-account-2");
+    assert_eq!(calls[1].1["chatgpt-account-id"], "upstream-account");
+    assert_eq!(calls[2].1["chatgpt-account-id"], "upstream-account-2");
+}
+
+#[tokio::test]
+async fn images_allow_text_cooldown_fallback_but_respect_operator_deactivation() {
     let fixture = Fixture::start().await;
     fixture
         .db

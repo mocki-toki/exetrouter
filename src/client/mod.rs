@@ -792,6 +792,11 @@ async fn doctor(args: &Session) -> Result<()> {
                     );
                 }
             }
+            for account in snapshot["quota_accounts"].as_array().into_iter().flatten() {
+                if let Some(line) = render::image_pause(account) {
+                    println!("Account #{}         {line}", account["id"]);
+                }
+            }
             if report.catalog.status != "current" {
                 println!("Next: run models to refresh the catalog; configure or reauthorize OAuth locally if required.");
             }

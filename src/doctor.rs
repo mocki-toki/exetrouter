@@ -26,7 +26,15 @@ pub struct ServerReport {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct ImagePause {
+    pub retry_at: i64,
+    pub kind: String,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct AccountQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pause: Option<ImagePause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<crate::platform::Status>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,6 +275,8 @@ pub(crate) fn snapshot(
             pool.stale_quota_accounts += 1;
         }
         quota_accounts.push(AccountQuota {
+            image_pause: crate::upstream::native::paused(conn, id, crate::upstream::native::Feature::Images, now)?
+                .map(|(retry_at, quota)| ImagePause {retry_at, kind: if quota {"quota"} else {"backoff"}.into()}),
             subscription: crate::subscription::snapshot(conn, id)?,
             platform: crate::platform::snapshot(conn, id)?,
             observation_key: None,
@@ -451,7 +461,13 @@ mod tests {
             [],
         )
         .unwrap();
+        conn.execute("INSERT INTO native_feature_pauses(account_id,feature,generation,retry_at,last_order,kind) VALUES(1,'images',0,1060,1,'quota')", []).unwrap();
         let current = report(&conn, 1059);
+        let pause = current.quota_accounts[0].image_pause.as_ref().unwrap();
+        assert_eq!(pause.kind, "quota");
+        assert_eq!(pause.retry_at, 1060);
+        assert!(current.quota_accounts[0].quota.cooldown_until.is_none());
+        assert!(report(&conn, 1060).quota_accounts[0].image_pause.is_none());
         assert_eq!(current.configuration_status, "configured");
         assert_eq!(current.upstream_connectivity, "not_checked");
         assert_eq!(current.inference, "not_checked");
