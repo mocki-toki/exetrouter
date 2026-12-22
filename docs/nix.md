@@ -85,6 +85,23 @@ constructed. Both modules accept `programs.exetrouter.package` overrides.
 
 ## OpenCode plugin integration
 
+### Rune Desktop dashboard
+
+The flake and overlay expose `exetrouter-opencode-rune-plugin` as a directory
+containing only `plugin.toml` and the dashboard JavaScript. From an ExetRouter
+checkout, launch Rune with the matching native client:
+
+```sh
+dashboard=$(nix build --no-link --print-out-paths .#exetrouter-opencode-rune-plugin)
+client=$(nix build --no-link --print-out-paths .#exetrouter)
+EXR_RUNE_BINARY="$client/bin/exr" opencode-desktop --plugin-dir "$dashboard"
+```
+
+Enable [ExetRouter Dashboard](opencode-desktop.md#rune-desktop) in Rune.
+The OpenCode server provider is packaged separately below.
+
+### Server provider
+
 The flake also exports `packages.SYSTEM.exetrouter-opencode-plugin`, and the
 overlay exposes `pkgs.exetrouter-opencode-plugin`. This is a local plugin
 directory, not a CLI executable: it includes the V2 server plugin and its
@@ -119,8 +136,14 @@ The example's `opencodeV2Package` is a placeholder for that derivation, not an
 export of this flake. Later API versions need compatibility validation before
 the guard is widened.
 
-For Desktop 2.6, install the `desktop` package from the OpenCode flake and
-install the separate [Rune dashboard](opencode-desktop.md#rune-desktop).
+For Desktop 2.6, install the `desktop` package from the OpenCode flake and set
+`programs.opencode.exr.desktop = "rune";`. Home Manager keeps one server plugin
+registration and links the dashboard into the stable channel's data directory:
+`${XDG_DATA_HOME:-$HOME/.local/share}/rune-opencode.stable/plugins/` on Linux
+or `~/Library/Application Support/rune-opencode.stable/plugins/` on macOS. For
+a beta or dev build, set `programs.opencode.exr.runeChannel` to `"beta"` or
+`"dev"`. Enable the dashboard in Settings → Extensions → Plugins.
+
 To run the Home Manager web service, independently set
 `programs.opencode.web.enable = true`. The browser uses the server provider.
 

@@ -29,6 +29,9 @@ data directory:
 | Linux, stable | `${XDG_DATA_HOME:-$HOME/.local/share}/rune-opencode.stable` |
 | Linux, dev | `${XDG_DATA_HOME:-$HOME/.local/share}/rune-opencode` |
 
+With Nix, [install the packaged dashboard](nix.md#rune-desktop-dashboard)
+and matching `exr` instead of extracting the ZIP.
+
 For a source installation, copy `plugin.toml` and the JavaScript files from
 `clients/opencode-rune/` into `plugins/exetrouter-dashboard/`.
 
