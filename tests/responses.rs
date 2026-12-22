@@ -1590,8 +1590,68 @@ async fn large_websocket_turns_use_http_and_recover_full_tool_history_without_cl
 }
 
 #[tokio::test]
+async fn http_backed_socket_resumes_native_deltas_after_full_context_shrinks() {
+    let fixture = Fixture::start(false).await;
+    let mut socket = fixture.ws().await;
+    let mut first = request();
+    first["type"] = json!("response.create");
+    // Per-turn instructions are not part of the retained input/output window.
+    first["instructions"] = json!("x".repeat(16 * 1024 * 1024));
+    socket
+        .send(Message::Text(first.to_string().into()))
+        .await
+        .unwrap();
+    let http = terminal_with_timeout(&mut socket, Duration::from_secs(30)).await;
+    assert_eq!(http["type"], "response.completed");
+    assert_eq!(fixture.mock.zstd_requests.load(Ordering::SeqCst), 1);
+    assert!(fixture.mock.handshakes.lock().unwrap().is_empty());
+
+    let mut next = request();
+    next["type"] = json!("response.create");
+    next["input"][0]["content"] = json!("second");
+    next["previous_response_id"] = http["response"]["id"].clone();
+    socket
+        .send(Message::Text(next.to_string().into()))
+        .await
+        .unwrap();
+    let resumed = terminal(&mut socket).await;
+    assert_eq!(resumed["type"], "response.completed");
+    next["previous_response_id"] = resumed["response"]["id"].clone();
+    next["input"][0]["content"] = json!("third");
+    socket
+        .send(Message::Text(next.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(terminal(&mut socket).await["type"], "response.completed");
+    assert_eq!(fixture.mock.handshakes.lock().unwrap().len(), 1);
+    {
+        let calls = fixture.mock.requests.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1].get("previous_response_id").is_none());
+        assert_eq!(calls[1]["input"][0], first["input"][0]);
+        assert_eq!(
+            calls[1]["input"].as_array().unwrap().last().unwrap()["content"],
+            "second"
+        );
+        assert_eq!(
+            calls[2]["previous_response_id"],
+            next["previous_response_id"]
+        );
+        assert_eq!(calls[2]["input"], next["input"]);
+    }
+    let rows = fixture.rows().await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["transport"], "http_sse");
+    assert_eq!(rows[1]["transport"], "websocket");
+    assert_eq!(rows[2]["transport"], "websocket");
+    socket.close(None).await.unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn large_websocket_http_errors_preserve_status_health_and_unknown_usage_without_replay() {
     for (mode, status, health, quota) in [
+        ("reject_zstd", 415, false, false),
         ("backend_parameter_error", 422, false, false),
         ("unauthorized", 401, false, false),
         ("upstream_503", 503, true, false),

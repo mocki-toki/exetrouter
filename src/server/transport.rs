@@ -4411,41 +4411,45 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             // HTTP cannot use a WS response ID, even on the same account. Ask
             // the client for full input before submission if bounded recovery
             // cannot expand it. Native clients implement this explicit refusal.
-            let http = connection
+            let was_http = connection
                 .as_ref()
-                .is_some_and(ResponsesConnection::is_http)
-                || crate::upstream::prefer_http(&payload);
+                .is_some_and(ResponsesConnection::is_http);
+            let mut http = account.info.id < 0 || crate::upstream::prefer_http(&payload);
             if payload
                 .get("previous_response_id")
                 .and_then(Value::as_str)
-                .is_some_and(|id| http || connection.is_none() || !upstream_responses.contains(id))
-                && !window
+                .is_some_and(|id| {
+                    was_http || http || connection.is_none() || !upstream_responses.contains(id)
+                })
+            {
+                if !window
                     .as_ref()
                     .is_some_and(|history| history.expand(&mut payload))
-            {
-                let _ = send_client(
-                    &mut client,
-                    ws_error(
-                        if http {
-                            "previous_response_not_found"
-                        } else {
-                            "context_recovery_unavailable"
-                        },
-                        "full current context required before upstream submission",
-                    ),
-                )
-                .await;
-                continue 'frames;
+                {
+                    let _ = send_client(
+                        &mut client,
+                        ws_error(
+                            if http || was_http {
+                                "previous_response_not_found"
+                            } else {
+                                "context_recovery_unavailable"
+                            },
+                            "full current context required before upstream submission",
+                        ),
+                    )
+                    .await;
+                    continue 'frames;
+                }
+                // A tiny tool delta may still require a large complete request.
+                // Only return to WS if the reconstructed input also fits.
+                http = account.info.id < 0 || crate::upstream::prefer_http(&payload);
             }
             if let Some(error) = ws_unsupported_route_option(account, &payload) {
                 let _ = send_client(&mut client, error).await;
                 continue 'frames;
             }
             if http && payload["generate"] != false {
-                if !connection
-                    .as_ref()
-                    .is_some_and(ResponsesConnection::is_http)
-                {
+                if !was_http {
                     if let Some(ResponsesConnection::WebSocket(mut socket)) = connection.take() {
                         let _ =
                             tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
@@ -4461,11 +4465,9 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     upstream_responses.clear();
                     *connection = Some(ResponsesConnection::Http);
                 }
-            } else if connection
-                .as_ref()
-                .is_some_and(ResponsesConnection::is_http)
-            {
-                // Do not turn generate=false warmup into a billed HTTP request.
+            } else if was_http {
+                // Resume native deltas on a fresh socket after a smaller full
+                // turn. Non-generating warmup also requires a real socket.
                 *connection = None;
             }
             if connection.is_none() {

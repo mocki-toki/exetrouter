@@ -24,10 +24,11 @@ use std::{
     collections::BTreeMap,
     net::IpAddr,
     ops::{Deref, DerefMut},
+    sync::Arc,
     time::Duration,
 };
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 // Catalog discovery revision; this does not claim full native-client compatibility.
 pub const CODEX_CLIENT_VERSION: &str = "0.177.3";
@@ -104,6 +105,52 @@ impl std::fmt::Display for HttpPostFailure {
     }
 }
 impl std::error::Error for HttpPostFailure {}
+
+// Compression is opportunistic, not input admission. Bound extra output memory
+// and blocking work even if a caller disconnects during compression.
+async fn compress_codex_request(
+    mut request: reqwest::Request,
+    slots: &Arc<Semaphore>,
+) -> Result<reqwest::Request> {
+    use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH};
+    use std::io::Read;
+    const MIN_BYTES: usize = 16 * 1024;
+    const MAX_ENCODED: usize = 16 * 1024 * 1024;
+
+    if request.headers().contains_key(CONTENT_ENCODING)
+        || !request.url().path().ends_with("/responses")
+        || request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .is_none_or(|b| b.len() < MIN_BYTES)
+    {
+        return Ok(request);
+    }
+    let Ok(slot) = slots.clone().try_acquire_owned() else {
+        return Ok(request);
+    };
+    Ok(tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let input = request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .expect("buffered JSON");
+        let limit = input.len().min(MAX_ENCODED);
+        let mut encoded = Vec::new();
+        if let Ok(encoder) = zstd::stream::read::Encoder::new(input, 1) {
+            if encoder.take(limit as u64).read_to_end(&mut encoded).is_ok() && encoded.len() < limit
+            {
+                *request.body_mut() = Some(encoded.into());
+                request.headers_mut().remove(CONTENT_LENGTH);
+                request
+                    .headers_mut()
+                    .insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+            }
+        }
+        request
+    })
+    .await?)
+}
 
 async fn send_inference_post(
     client: &reqwest::Client,
@@ -314,6 +361,7 @@ pub struct Upstream {
     pub(crate) config: Config,
     pub(crate) client: Client,
     inference_client: Client,
+    compression_slots: Arc<Semaphore>,
     catalog_lock: Mutex<()>,
     activation_gate: Mutex<()>,
     pub(crate) resets: Mutex<crate::reset::State>,
@@ -328,6 +376,7 @@ impl Upstream {
             config,
             client: http_client()?,
             inference_client: client_with_read_timeout(INFERENCE_IDLE_TIMEOUT)?,
+            compression_slots: Arc::new(Semaphore::new(4)),
             catalog_lock: Mutex::new(()),
             activation_gate: Mutex::new(()),
             resets: Mutex::new(crate::reset::State::default()),
@@ -1159,6 +1208,13 @@ impl Upstream {
         request: reqwest::Request,
         order: i64,
     ) -> Result<reqwest::Response> {
+        // Only the Codex backend supports this contract. Never retry a POST
+        // with identity encoding after an upstream rejection or disconnect.
+        let request = if account.info.id > 0 {
+            compress_codex_request(request, &self.compression_slots).await?
+        } else {
+            request
+        };
         match send_inference_post(&self.inference_client, request).await {
             Ok(response) => {
                 let status = response.status().as_u16();
@@ -1751,6 +1807,39 @@ fn store_model_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_request_compression_preserves_headers_and_skips_other_operations() {
+        let client = Client::new();
+        for (path, size, slots, compress) in [
+            ("responses", 256, 1, false),
+            ("responses/compact", 65536, 1, false),
+            ("responses", 65536, 0, false),
+            ("responses", 65536, 1, true),
+        ] {
+            let input = "a".repeat(size);
+            let request = client
+                .post(format!("{BACKEND}/{path}"))
+                .header("content-length", size)
+                .header("x-codex-turn-state", "synthetic")
+                .body(input.clone())
+                .build()
+                .unwrap();
+            let request = compress_codex_request(request, &Arc::new(Semaphore::new(slots)))
+                .await
+                .unwrap();
+            assert_eq!(request.headers()["x-codex-turn-state"], "synthetic");
+            let bytes = request.body().unwrap().as_bytes().unwrap();
+            if compress {
+                assert_eq!(request.headers()["content-encoding"], "zstd");
+                assert!(!request.headers().contains_key("content-length"));
+                assert_eq!(zstd::stream::decode_all(bytes).unwrap(), input.as_bytes());
+            } else {
+                assert!(!request.headers().contains_key("content-encoding"));
+                assert_eq!(bytes, input.as_bytes());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn failed_dns_lookup_has_a_fixed_http_category() {
