@@ -457,6 +457,20 @@ pub(super) fn visible_windows(quota: &Value) -> Vec<Value> {
         .cloned()
         .collect()
 }
+pub(super) fn image_pause(account: &Value) -> Option<String> {
+    let pause = &account["image_pause"];
+    let until = pause["retry_at"].as_i64()?;
+    if until <= chrono::Utc::now().timestamp() {
+        return None;
+    }
+    let reason = match pause["kind"].as_str()? {
+        "quota" => "cooldown",
+        "backoff" => "backoff",
+        _ => return None,
+    };
+    Some(format!("Image {reason} until {}", date(&pause["retry_at"])))
+}
+
 pub(super) fn limits(v: &Value) -> String {
     let mut accounts = v["quota_accounts"].as_array().cloned().unwrap_or_default();
     // Older single-account servers only expose quota.
@@ -530,6 +544,9 @@ pub(super) fn limits(v: &Value) -> String {
                 date(&Value::from(until)),
                 field(q, "cooldown_source")
             ));
+        }
+        if let Some(line) = image_pause(account) {
+            text.push_str(&format!("  {line}\n"));
         }
         text.push_str(&format!("  {}\n", reset_credits(account)));
         if let Some(activation) = weekly_activation(account) {
