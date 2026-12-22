@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.13.2
+## 0.13.3
 
+- Compress eligible Codex Responses uploads with zstd. A session using upstream HTTP for a large turn can return to native WebSocket deltas once its full context fits, without closing the client connection or replaying inference.
 - Keep Codex routing available through brief catalog outages using the last successful catalog for up to five minutes after its normal expiry. Authentication, quota and inference backoff rules still apply.
 - Prefer Codex accounts with shared allowance remaining for image generation and editing. Show active image cooldowns separately in `exr limits`, `exr doctor` and the terminal dashboard.
 - Package the Rune dashboard for Nix and add optional Home Manager installation alongside the OpenCode server plugin.

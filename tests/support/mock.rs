@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 #[derive(Default)]
 pub struct Mock {
     pub requests: Mutex<Vec<Value>>,
+    pub zstd_requests: AtomicUsize,
     pub turn_states: Mutex<Vec<Option<String>>>,
     pub compactions: Mutex<Vec<(String, Value)>>,
     pub request_accounts: Mutex<Vec<String>>,
@@ -253,11 +254,17 @@ async fn device_poll(Json(body): Json<Value>) -> Json<Value> {
     Json(json!({"authorization_code":"mock-authorization","code_verifier":"mock-verifier"}))
 }
 
-async fn responses(
-    State(state): State<Arc<Mock>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
+async fn responses(State(state): State<Arc<Mock>>, headers: HeaderMap, wire: Bytes) -> Response {
+    assert_eq!(headers["content-type"], "application/json");
+    let body: Value = if let Some(encoding) = headers.get("content-encoding") {
+        assert_eq!(encoding, "zstd");
+        let json = zstd::stream::decode_all(&wire[..]).unwrap();
+        assert!(wire.len() < json.len());
+        state.zstd_requests.fetch_add(1, Ordering::SeqCst);
+        serde_json::from_slice(&json).unwrap()
+    } else {
+        serde_json::from_slice(&wire).unwrap()
+    };
     assert_eq!(headers["accept"], "text/event-stream");
     if headers
         .get("x-openai-internal-codex-responses-lite")
@@ -351,6 +358,13 @@ async fn responses(
             StatusCode::SERVICE_UNAVAILABLE,
             [("retry-after", "17")],
             Json(json!({"error":{"message":"Synthetic backend failure","type":"server_error","code":"server_error"}})),
+        )
+            .into_response();
+    }
+    if mode == "reject_zstd" && headers.contains_key("content-encoding") {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({"error":{"type":"invalid_request_error"}})),
         )
             .into_response();
     }

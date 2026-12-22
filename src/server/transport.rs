@@ -1404,7 +1404,7 @@ impl AdmissionBackoff {
         let Some(delay) = self.delay(&result) else {
             return Ok(result);
         };
-        ws_await_submission(client, seen, stopped, async {
+        ws_await_operation(client, seen, stopped, async {
             tokio::time::sleep(delay).await;
             Ok(())
         })
@@ -2085,7 +2085,7 @@ pub(super) async fn http(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| affinity::upstream_turn(v, &state.key, identity.user_id).ok())
             .and_then(|v| HeaderValue::from_str(&v).ok());
-        let mut request = match prepare_post(&account, &dispatch_payload, dispatch_turn.as_ref()) {
+        let request = match prepare_post(&account, &dispatch_payload, dispatch_turn.as_ref()) {
             Ok(request) => request,
             Err(_) => {
                 let _ = log.finish("local_rejected", Counters::default()).await;
@@ -2097,6 +2097,7 @@ pub(super) async fn http(
             }
         };
         drop(dispatch_payload);
+        let mut request = upstream.encode_post(&account, request).await;
         if let Err(failure) = log.sent().await {
             let _ = log
                 .finish(failure.usage_status(), Counters::default())
@@ -2217,6 +2218,8 @@ pub(super) async fn http(
                                     break 'platform_refusal;
                                 };
                                 drop(dispatch);
+                                let next_request =
+                                    upstream.encode_post(&alternate, next_request).await;
                                 let mut next_log = match RequestLog::begin(
                                     &state,
                                     record(
@@ -3031,10 +3034,8 @@ async fn ws_client_control(
     }
 }
 
-// HTTP headers may arrive only after generation begins. Continue servicing the
-// client and shutdown while awaiting them, and cancel the in-flight future on
-// disconnect. Durable sent/unknown accounting was established before this call.
-async fn ws_await_submission<T>(
+// Keep servicing the client during backoff, HTTP preparation and submission.
+async fn ws_await_operation<T>(
     client: &mut WebSocket,
     client_seen: &mut Instant,
     stopped: watch::Receiver<bool>,
@@ -4411,65 +4412,61 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             // HTTP cannot use a WS response ID, even on the same account. Ask
             // the client for full input before submission if bounded recovery
             // cannot expand it. Native clients implement this explicit refusal.
-            let http = connection
+            let was_http = connection
                 .as_ref()
-                .is_some_and(ResponsesConnection::is_http)
-                || crate::upstream::prefer_http(&payload);
+                .is_some_and(ResponsesConnection::is_http);
+            let mut http = account.info.id < 0 || crate::upstream::prefer_http(&payload);
             if payload
                 .get("previous_response_id")
                 .and_then(Value::as_str)
-                .is_some_and(|id| http || connection.is_none() || !upstream_responses.contains(id))
-                && !window
+                .is_some_and(|id| {
+                    was_http || http || connection.is_none() || !upstream_responses.contains(id)
+                })
+            {
+                if !window
                     .as_ref()
                     .is_some_and(|history| history.expand(&mut payload))
-            {
-                let _ = send_client(
-                    &mut client,
-                    ws_error(
-                        if http {
-                            "previous_response_not_found"
-                        } else {
-                            "context_recovery_unavailable"
-                        },
-                        "full current context required before upstream submission",
-                    ),
-                )
-                .await;
-                continue 'frames;
+                {
+                    let _ = send_client(
+                        &mut client,
+                        ws_error(
+                            if http || was_http {
+                                "previous_response_not_found"
+                            } else {
+                                "context_recovery_unavailable"
+                            },
+                            "full current context required before upstream submission",
+                        ),
+                    )
+                    .await;
+                    continue 'frames;
+                }
+                // A tiny tool delta may still require a large complete request.
+                // Only return to WS if the reconstructed input also fits.
+                http = account.info.id < 0 || crate::upstream::prefer_http(&payload);
             }
             if let Some(error) = ws_unsupported_route_option(account, &payload) {
                 let _ = send_client(&mut client, error).await;
                 continue 'frames;
             }
-            if http && payload["generate"] != false {
-                if !connection
-                    .as_ref()
-                    .is_some_and(ResponsesConnection::is_http)
-                {
-                    if let Some(ResponsesConnection::WebSocket(mut socket)) = connection.take() {
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
-                    }
-                    if let Some(meta) = payload
-                        .get_mut("client_metadata")
-                        .and_then(Value::as_object_mut)
-                    {
-                        meta.remove("x-codex-turn-state");
-                    }
-                    *metadata = None;
-                    *pending_metadata = None;
-                    upstream_responses.clear();
-                    *connection = Some(ResponsesConnection::Http);
+            if http && !was_http {
+                if let Some(ResponsesConnection::WebSocket(mut socket)) = connection.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
                 }
-            } else if connection
-                .as_ref()
-                .is_some_and(ResponsesConnection::is_http)
-            {
-                // Do not turn generate=false warmup into a billed HTTP request.
-                *connection = None;
+                if let Some(meta) = payload
+                    .get_mut("client_metadata")
+                    .and_then(Value::as_object_mut)
+                {
+                    meta.remove("x-codex-turn-state");
+                }
+                *metadata = None;
+                *pending_metadata = None;
+                upstream_responses.clear();
+                *connection = Some(ResponsesConnection::Http);
             }
-            if connection.is_none() {
+            if connection.is_none() || (was_http && !http) {
                 // This is a new, unsent operation after a completed response, not a retry.
+                // Keep the HTTP binding until a fresh socket is ready.
                 if let Some(meta) = payload
                     .get_mut("client_metadata")
                     .and_then(Value::as_object_mut)
@@ -4550,6 +4547,25 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     }
                     continue 'frames;
                 }
+            };
+            let dispatch = match dispatch {
+                WsDispatch::Http(request) => {
+                    match ws_await_operation(
+                        &mut client,
+                        &mut client_seen,
+                        stopped.clone(),
+                        async { Ok(upstream.encode_post(account, *request).await) },
+                    )
+                    .await
+                    {
+                        Ok(request) => WsDispatch::Http(Box::new(request)),
+                        Err(failure) => {
+                            client_log.reason = failure.reason;
+                            break 'frames;
+                        }
+                    }
+                }
+                native => native,
             };
             let mut log = match RequestLog::begin(
                 &state,
@@ -4648,7 +4664,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         WsSource::WebSocket(socket)
                     },
                     (ResponsesConnection::Http, WsDispatch::Http(request)) => {
-                        let (source, headers) = ws_await_submission(&mut client, &mut client_seen, stopped.clone(), async {
+                        let (source, headers) = ws_await_operation(&mut client, &mut client_seen, stopped.clone(), async {
                             let response = upstream.submit_post(account, *request, log.health_order)
                                 .await.inspect_err(|error| log.post_failed(error.as_ref())).map_err(|_| WsInterruption::new("upstream_connection_failed").at("request_write"))?;
                             WsSource::http(response, &mut log).await
