@@ -1,0 +1,108 @@
+name: Release v0.13.3 recovery
+on:
+  push:
+    branches: [release/retry-v0.13.3]
+permissions:
+  contents: read
+env:
+  RELEASE_TAG: v0.13.3
+  RELEASE_COMMIT: f0fa2158a75362c072895c7afdead8be55e9a7ea
+  ORIGINAL_BUILD: '51139231167'
+jobs:
+  apple-silicon:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/v0.13.3
+          persist-credentials: false
+      - name: Verify tagged source and target
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          python3 -c 'import os,tomllib; assert "v"+tomllib.load(open("Cargo.toml","rb"))["package"]["version"]==os.environ["RELEASE_TAG"]'
+          python3 scripts/check-publication.py
+      - run: cargo test --locked
+      - run: cargo build --locked --release --bins
+      - name: Package Apple Silicon binaries
+        run: |
+          mkdir -p dist staging
+          cp target/release/exr target/release/exrd LICENSE staging/
+          COPYFILE_DISABLE=1 tar -czf dist/exetrouter-aarch64-apple-darwin.tar.gz -C staging exr exrd LICENSE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: aarch64-apple-darwin
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: apple-silicon
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/v0.13.3
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: aarch64-apple-darwin
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.ORIGINAL_BUILD }}
+          path: dist
+          merge-multiple: true
+      - name: Verify artifacts, publish image and create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          test "$(gh run view "$ORIGINAL_BUILD" --json headSha --jq .headSha)" = "$RELEASE_COMMIT"
+          for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
+            test -s "dist/exetrouter-$target.tar.gz"
+          done
+          test -s dist/exetrouter-rune.zip
+          grep -q '^- ' dist/release-notes.md
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then exit 1; fi
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${RELEASE_TAG#v}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$image:$version" >/dev/null 2>&1; then exit 1; fi
+          docker buildx imagetools create --tag "$image:$version" \
+            "$image:sha-$RELEASE_COMMIT-amd64" "$image:sha-$RELEASE_COMMIT-arm64"
+          docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest}}' > dist/container-manifest.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          m = json.loads(Path('dist/container-manifest.json').read_text())
+          assert {(p['platform']['os'], p['platform']['architecture']) for p in m['manifests']} == {('linux', 'amd64'), ('linux', 'arm64')}
+          Path('dist/CONTAINER_IMAGE').write_text('ghcr.io/' + os.environ['GITHUB_REPOSITORY'].lower() + '@' + m['digest'] + '\n')
+          PY
+          (cd dist && sha256sum *.tar.gz exetrouter-rune.zip > SHA256SUMS)
+          gh release create "$RELEASE_TAG" dist/*.tar.gz dist/exetrouter-rune.zip dist/SHA256SUMS dist/CONTAINER_IMAGE \
+            --verify-tag --title "ExetRouter $RELEASE_TAG" --notes "$(cat dist/release-notes.md)" --generate-notes
+      - name: Update binary Homebrew formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 scripts/homebrew-formula.py "$RELEASE_TAG" dist/SHA256SUMS Formula/exr.rb
+          python3 scripts/check-publication.py
+          python3 - <<'PY'
+          import base64, json, os, subprocess
+          from pathlib import Path
+          path = 'Formula/exr.rb'
+          endpoint = f'repos/{os.environ["GH_REPO"]}/contents/{path}'
+          current = json.loads(subprocess.check_output(['gh', 'api', endpoint]))
+          body = {'message': 'Update Homebrew exr to ' + os.environ['RELEASE_TAG'],
+                  'sha': current['sha'], 'content': base64.b64encode(Path(path).read_bytes()).decode(), 'branch': 'main'}
+          subprocess.run(['gh', 'api', '--method', 'PUT', endpoint, '--input', '-'],
+                         input=json.dumps(body).encode(), stdout=subprocess.DEVNULL, check=True)
+          PY
