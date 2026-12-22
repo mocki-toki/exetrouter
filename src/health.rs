@@ -22,7 +22,18 @@ pub(crate) fn next(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("UPDATE upstream_operation_clock SET sequence=sequence+1 WHERE id=1 AND sequence<9223372036854775807 RETURNING sequence",[],|row|row.get(0))?)
 }
 pub(crate) fn paused(conn: &Connection, id: i64, now: i64) -> Result<Option<i64>> {
-    Ok(conn.query_row("SELECT MAX(h.retry_at) FROM oauth_health h JOIN oauth_accounts a ON a.id=h.account_id AND a.generation=h.generation WHERE a.id=?1 AND h.retry_at>?2",params![id,now],|row|row.get(0))?)
+    Ok(conn.query_row("SELECT MAX(h.retry_at) FROM oauth_health h JOIN oauth_accounts a ON a.id=h.account_id AND a.generation=h.generation WHERE a.id=?1 AND h.retry_at>?2 AND NOT (h.scope='catalog' AND h.reason='catalog_transient')",params![id,now],|row|row.get(0))?)
+}
+
+pub(crate) fn catalog_retry(conn: &Connection, id: i64, generation: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT retry_at FROM oauth_health WHERE account_id=?1 AND generation=?2
+         AND scope='catalog' AND reason='catalog_transient'",
+            params![id, generation],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 fn valid(conn: &Connection, id: i64, generation: i64) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_accounts WHERE id=?1 AND generation=?2 AND state='active')",params![id,generation],|row|row.get(0))?)
@@ -66,12 +77,16 @@ pub(crate) fn failure_in_transaction(
     if !valid(tx, id, generation)? {
         return Ok(());
     }
-    let old=tx.query_row("SELECT generation,failures,retry_at,last_order FROM oauth_health WHERE account_id=?1 AND scope=?2",params![id,scope.name()],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,u32>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?))).optional()?;
+    let old=tx.query_row("SELECT generation,failures,retry_at,last_order,reason FROM oauth_health WHERE account_id=?1 AND scope=?2",params![id,scope.name()],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,u32>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,String>(4)?))).optional()?;
     let old = old.filter(|old| old.0 == generation);
-    if old.is_some_and(|old| old.3 >= order) {
+    if old.as_ref().is_some_and(|old| {
+        old.3 >= order || (reason == "catalog_transient" && old.2 > now && old.4 != reason)
+    }) {
         return Ok(());
     }
-    let failures = old.map_or(1, |old| old.1.saturating_add(1).min(32));
+    let failures = old
+        .as_ref()
+        .map_or(1, |old| old.1.saturating_add(1).min(32));
     let delay = (5_i64.saturating_mul(1_i64 << failures.saturating_sub(1).min(6))).min(300);
     let until = now
         .saturating_add(delay)

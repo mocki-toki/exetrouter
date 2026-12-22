@@ -1935,6 +1935,119 @@ async fn catalog_backoff_keeps_cached_healthy_inference_independent_of_slow_acco
 }
 
 #[tokio::test]
+async fn transient_catalog_failure_preserves_routing_only_within_stale_grace() {
+    let fixture = Fixture::start(false).await;
+    fixture.first_profile(&["gpt-test"], "");
+    assert_eq!(fixture.upstream.models().await.unwrap().len(), 1);
+    fixture
+        .db
+        .call(|conn| {
+            conn.execute(
+                "UPDATE oauth_accounts SET catalog_updated_at=?1",
+                [chrono::Utc::now().timestamp() - 901],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    fixture
+        .mock
+        .accounts
+        .lock()
+        .unwrap()
+        .get_mut("upstream-account")
+        .unwrap()
+        .catalog_error = true;
+
+    assert_eq!(fixture.post(request()).await.status(), 200);
+    assert!(fixture.upstream.select_pinned("gpt-test", 1).await.is_ok());
+    assert_eq!(fixture.post(request()).await.status(), 200);
+    // Both routing paths reused the last successful model discovery. No
+    // additional discovery request was sent inside the durable retry window.
+    assert_eq!(fixture.mock.catalog_requests.lock().unwrap().len(), 2);
+
+    fixture
+        .db
+        .call(|conn| {
+            conn.execute(
+                "UPDATE oauth_health SET retry_at=?1 WHERE scope='catalog'",
+                [chrono::Utc::now().timestamp() + 300],
+            )?;
+            conn.execute(
+                "UPDATE oauth_accounts SET catalog_updated_at=?1",
+                [chrono::Utc::now().timestamp() - 1_201],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(fixture.post(request()).await.status(), 503);
+    assert_eq!(fixture.mock.catalog_requests.lock().unwrap().len(), 2);
+    assert_eq!(fixture.mock.requests.lock().unwrap().len(), 2);
+
+    fixture.expire_health().await;
+    fixture
+        .mock
+        .accounts
+        .lock()
+        .unwrap()
+        .get_mut("upstream-account")
+        .unwrap()
+        .catalog_error = false;
+    assert_eq!(fixture.post(request()).await.status(), 200);
+    assert_eq!(fixture.mock.catalog_requests.lock().unwrap().len(), 3);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn catalog_retry_after_and_auth_rejection_do_not_use_stale_models() {
+    for (status, retry_after) in [(503, Some("120")), (429, None), (401, None)] {
+        let fixture = Fixture::start(false).await;
+        fixture.first_profile(&["gpt-test"], "");
+        assert_eq!(fixture.upstream.models().await.unwrap().len(), 1);
+        fixture
+            .db
+            .call(|conn| {
+                conn.execute(
+                    "UPDATE oauth_accounts SET catalog_updated_at=?1",
+                    [chrono::Utc::now().timestamp() - 901],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        {
+            let mut accounts = fixture.mock.accounts.lock().unwrap();
+            let profile = accounts.get_mut("upstream-account").unwrap();
+            profile.catalog_status = status;
+            profile.catalog_retry_after = retry_after;
+        }
+        assert!(fixture.upstream.models().await.is_err(), "{status}");
+        assert!(fixture.mock.requests.lock().unwrap().is_empty());
+        let info = fixture
+            .db
+            .call(|conn| Ok(oauth::list(conn)?.remove(0)))
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        if status == 401 {
+            assert!(info.expires_at <= now);
+        } else {
+            assert_eq!(info.health_reason.as_deref(), Some("catalog"));
+            assert!(
+                info.health_until.unwrap() >= now + if retry_after.is_some() { 110 } else { 1 }
+            );
+        }
+        assert!(
+            !fixture.post(request()).await.status().is_success(),
+            "{status}"
+        );
+        assert!(fixture.mock.requests.lock().unwrap().is_empty());
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn transient_refresh_is_coalesced_and_backoff_survives_restart() {
     let mut fixture = Fixture::start(true).await;
     fixture.first_profile(&["gpt-test"], "");

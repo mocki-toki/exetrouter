@@ -210,6 +210,7 @@ async fn a_background_trial_cannot_refresh_credentials_or_use_a_paused_account()
         "UPDATE oauth_accounts SET expires_at=9999999999,state='disabled'",
         "UPDATE oauth_accounts SET state='active';
          INSERT INTO oauth_health SELECT id,'catalog',generation,1,9999999999,'catalog',1 FROM oauth_accounts",
+        "UPDATE oauth_health SET reason='catalog_transient'",
     ] {
         f.db.call(move |conn| {conn.execute_batch(change)?;Ok(())}).await.unwrap();
         f.upstream.check_catalog_revision().await.unwrap();

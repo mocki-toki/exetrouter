@@ -123,9 +123,7 @@ impl Upstream {
                 for info in crate::oauth::list(conn)? {
                     if info.state == "active"
                         && crate::account_preferences::effective(conn, info.id)?.enabled
-                        && info
-                            .health_until
-                            .is_none_or(|at| at <= Utc::now().timestamp())
+                        && crate::health::paused(conn, info.id, now)?.is_none()
                     {
                         if let Some((_, until, quota)) =
                             blocked.iter().find(|(id, _, _)| *id == info.id)

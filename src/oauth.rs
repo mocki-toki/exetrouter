@@ -236,7 +236,10 @@ pub async fn access(
         let claimed = db.call(move |conn| {
             let tx=rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
             let now=Utc::now().timestamp();
-            let changed=tx.execute("UPDATE oauth_accounts SET refresh_owner=?1,refresh_until=?2 WHERE id=?3 AND generation=?4 AND state='active' AND (refresh_until IS NULL OR refresh_until<?5) AND NOT EXISTS(SELECT 1 FROM oauth_health h WHERE h.account_id=?3 AND h.generation=?4 AND h.retry_at>?5)",params![lease_owner,now+60,id,generation,now])?;
+            if crate::health::paused(&tx,id,now)?.is_some() {
+                return Err("OAuth account temporarily unavailable".into());
+            }
+            let changed=tx.execute("UPDATE oauth_accounts SET refresh_owner=?1,refresh_until=?2 WHERE id=?3 AND generation=?4 AND state='active' AND (refresh_until IS NULL OR refresh_until<?5)",params![lease_owner,now+60,id,generation,now])?;
             let order=if changed==1 {Some(crate::health::next(&tx)?)} else {None};
             tx.commit()?; Ok(order)
         }).await?;
@@ -260,7 +263,7 @@ pub async fn access(
             match refreshed {
                 Ok((credentials, expires_at)) => {
                     let encrypted = vault_write.encrypt(&account_id, &credentials)?;
-                    let changed=conn.execute("UPDATE oauth_accounts SET encrypted_credentials=?1,expires_at=?2,generation=generation+1,refresh_owner=NULL,refresh_until=NULL WHERE id=?3 AND generation=?4 AND refresh_owner=?5 AND state='active'", params![encrypted,expires_at,id,generation,owner])?;
+                    let changed=conn.execute("UPDATE oauth_accounts SET encrypted_credentials=?1,expires_at=?2,generation=generation+1,refresh_owner=NULL,refresh_until=NULL,catalog_updated_at=NULL WHERE id=?3 AND generation=?4 AND refresh_owner=?5 AND state='active'", params![encrypted,expires_at,id,generation,owner])?;
                     Ok(changed==1)
                 }
                 Err((permanent, retry)) => {

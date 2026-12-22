@@ -62,6 +62,7 @@ pub struct Account {
     pub invalid_grant: bool,
     pub catalog_error: bool,
     pub catalog_status: u16,
+    pub catalog_retry_after: Option<&'static str>,
     pub catalog_wait: bool,
     pub refresh_unavailable: bool,
 }
@@ -76,6 +77,7 @@ impl Account {
             invalid_grant: false,
             catalog_error: false,
             catalog_status: 0,
+            catalog_retry_after: None,
             catalog_wait: false,
             refresh_unavailable: false,
         }
@@ -125,9 +127,16 @@ async fn models(
             state.release.notified().await;
         }
         if account.catalog_status != 0 {
-            return StatusCode::from_u16(account.catalog_status)
+            let mut response = StatusCode::from_u16(account.catalog_status)
                 .unwrap()
                 .into_response();
+            if let Some(retry) = account.catalog_retry_after {
+                response.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static(retry),
+                );
+            }
+            return response;
         }
         if account.catalog_error {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
