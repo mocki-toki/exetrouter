@@ -1218,6 +1218,7 @@ fn account_ranges(value: &Value, width: u16) -> Vec<(u16, u16)> {
                     } else {
                         windows.len().div_ceil(quota_columns(width)) as u16 * 3
                     }
+                    + u16::from(render::image_pause(account).is_some())
                     + u16::from(!account["quota"]["cooldown_until"].is_null());
             let range = (start, start.saturating_add(height));
             start = range.1;
@@ -2167,6 +2168,15 @@ fn overview(frame: &mut Frame<'_>, area: Rect, state: &State, value: &Value) {
                 );
             }
             y += 3;
+        }
+        if let Some(line) = render::image_pause(&account) {
+            if y >= inner.y as i32 && y < end {
+                frame.render_widget(
+                    Paragraph::new(line).style(Style::default().fg(Color::Red)),
+                    Rect::new(inner.x, y as u16, inner.width, 1),
+                );
+            }
+            y += 1;
         }
         if !account["quota"]["cooldown_until"].is_null() {
             if y >= inner.y as i32 && y < end {

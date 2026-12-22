@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.2
+
+- Keep Codex routing available through brief catalog outages using the last successful catalog for up to five minutes after its normal expiry. Authentication, quota and inference backoff rules still apply.
+- Prefer Codex accounts with shared allowance remaining for image generation and editing. Show active image cooldowns separately in `exr limits`, `exr doctor` and the terminal dashboard.
+- Package the Rune dashboard for Nix and add optional Home Manager installation alongside the OpenCode server plugin.
+- The database remains on schema 21. No migration is required from 0.13.1.
+
 ## 0.13.1
 
 - Use the native Rune dashboard on OpenCode 2.6.0 and declare the permission it needs to run `exr`. Remove the Electron GUI bundle and keep the OpenCode server plugin for model discovery, account observations and history recovery.

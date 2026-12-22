@@ -24,10 +24,11 @@ pub(crate) fn paused(
     conn: &Connection,
     account: i64,
     feature: Feature,
+    now: i64,
 ) -> Result<Option<(i64, bool)>> {
     Ok(conn.query_row(
         "SELECT retry_at,kind='quota' FROM native_feature_pauses WHERE account_id=?1 AND feature=?2 AND retry_at>?3",
-        params![account, feature.name(), Utc::now().timestamp()], |row| Ok((row.get(0)?, row.get(1)?)),
+        params![account, feature.name(), now], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?)
 }
 
@@ -48,6 +49,31 @@ pub(crate) fn pause(
         params![account, feature.name(), generation, until, order, if quota { "quota" } else { "backoff" }],
     )?;
     Ok(())
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ImageTier {
+    Remaining,
+    Unknown,
+    Depleted,
+}
+
+fn image_tier(quota: &crate::quota::Summary, now: i64) -> ImageTier {
+    // A full window remains a useful negative hint between metadata polls,
+    // but never past its reset. Credits can still permit an image request.
+    if quota.cooldown_until.is_some()
+        || quota.windows.iter().any(|w| {
+            w.observed_at <= now
+                && w.remaining_percent <= 0.0
+                && (w.status == "current" || w.reset_at.is_some_and(|at| at > now))
+        })
+    {
+        ImageTier::Depleted
+    } else if quota.status == "observed" {
+        ImageTier::Remaining
+    } else {
+        ImageTier::Unknown
+    }
 }
 
 impl Upstream {
@@ -86,18 +112,18 @@ impl Upstream {
             };
         }
         // Image models are not conversational catalog entries. Do not invent
-        // aliases there or require a host LLM; ordinary text quota is unrelated.
-        let (mut candidates, cooldown) = self
+        // aliases there or require a host LLM. Shared allowance affects only
+        // pre-submission selection, never replay or reset-credit spending.
+        let (tiers, cooldown) = self
             .db
             .call(move |conn| {
-                let mut candidates = Vec::new();
+                let now = Utc::now().timestamp();
+                let mut tiers = std::collections::BTreeMap::new();
                 let mut cooldown: Option<(i64, bool)> = None;
                 for info in crate::oauth::list(conn)? {
                     if info.state == "active"
                         && crate::account_preferences::effective(conn, info.id)?.enabled
-                        && info
-                            .health_until
-                            .is_none_or(|at| at <= Utc::now().timestamp())
+                        && crate::health::paused(conn, info.id, now)?.is_none()
                     {
                         if let Some((_, until, quota)) =
                             blocked.iter().find(|(id, _, _)| *id == info.id)
@@ -107,30 +133,36 @@ impl Upstream {
                             }
                             continue;
                         }
-                        candidates.push(Candidate {
-                            id: info.id,
-                            quota: None,
-                            routing: Default::default(),
-                        });
+                        let quota = crate::quota::summary(conn, info.id, now)?;
+                        tiers
+                            .entry(image_tier(&quota, now))
+                            .or_insert_with(Vec::new)
+                            .push(Candidate {
+                                id: info.id,
+                                quota: None,
+                                routing: Default::default(),
+                            });
                     }
                 }
-                Ok((candidates, cooldown))
+                Ok((tiers, cooldown))
             })
             .await
             .map_err(|_| SelectError::UpstreamUnavailable)?;
-        while let Some(reservation) = self.pool.reserve_affinity(&candidates, hint) {
-            candidates.retain(|candidate| candidate.id != reservation.id);
-            let Ok(account) = self.account(reservation.id).await else {
-                continue;
-            };
-            if free_plan(&account.credentials.access_token) {
-                continue;
-            }
-            if self.native_eligible(&account, feature).await.is_ok() {
-                return Ok(Selection {
-                    account,
-                    _reservation: reservation,
-                });
+        for mut candidates in tiers.into_values() {
+            while let Some(reservation) = self.pool.reserve_affinity(&candidates, hint) {
+                candidates.retain(|candidate| candidate.id != reservation.id);
+                let Ok(account) = self.account(reservation.id).await else {
+                    continue;
+                };
+                if free_plan(&account.credentials.access_token) {
+                    continue;
+                }
+                if self.native_eligible(&account, feature).await.is_ok() {
+                    return Ok(Selection {
+                        account,
+                        _reservation: reservation,
+                    });
+                }
             }
         }
         Err(
@@ -146,7 +178,7 @@ impl Upstream {
             let valid = conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_accounts WHERE id=?1 AND generation=?2 AND state='active')", params![id,generation], |row| row.get::<_,bool>(0))?;
             if !valid || !crate::platform::Policy::read(conn)?.codex() || !crate::account_preferences::effective(conn, id)?.enabled
                 || crate::health::paused(conn, id, Utc::now().timestamp())?.is_some()
-                || paused(conn, id, feature)?.is_some()
+                || paused(conn, id, feature, Utc::now().timestamp())?.is_some()
                 || (feature == Feature::Search && crate::quota::blocked_until(conn, id, Utc::now().timestamp())?.is_some())
             { return Err("native account unavailable".into()); }
             Ok(())
