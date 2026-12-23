@@ -3,6 +3,12 @@
 use super::*;
 use crate::platform::routes;
 
+#[derive(PartialEq)]
+enum Recovery {
+    Ready(i64),
+    NeedsQuota(i64),
+}
+
 impl Upstream {
     /// An owned Platform route does not authorize spending on a new model.
     /// Use a fresh, complete native inventory just as for linked transfers.
@@ -241,13 +247,27 @@ impl Upstream {
     }
 
     pub(crate) async fn recovered_codex(&self, model: &str, project: i64) -> Option<Selection> {
-        let parent = self.recovered_codex_parent(project).await?;
+        let recovery = self.codex_recovery(project).await?;
+        let parent = match recovery {
+            Recovery::Ready(id) | Recovery::NeedsQuota(id) => id,
+        };
+        // Check the model before probing usage: a Platform-only request cannot return.
         let selection = self.select_pinned(model, parent).await.ok()?;
+        if matches!(recovery, Recovery::NeedsQuota(_)) {
+            // Coalesce concurrent returns without growing a per-session lock map.
+            let lock = &self.recovery_locks[parent as usize % self.recovery_locks.len()];
+            let _guard = tokio::time::timeout(Duration::from_secs(3), lock.lock())
+                .await
+                .ok()?;
+            if self.codex_recovery(project).await? == recovery {
+                self.refresh_recovery_quota(&selection).await.ok()?;
+            }
+        }
         self.check_cooldown(&selection).await.ok()?;
-        (self.recovered_codex_parent(project).await == Some(parent)).then_some(selection)
+        (self.codex_recovery(project).await == Some(Recovery::Ready(parent))).then_some(selection)
     }
 
-    async fn recovered_codex_parent(&self, project: i64) -> Option<i64> {
+    async fn codex_recovery(&self, project: i64) -> Option<Recovery> {
         let vault = self.vault.clone();
         self.db
             .call(move |conn| {
@@ -267,7 +287,15 @@ impl Upstream {
                 let ready = !policy.platform()
                     || (quota.status == "observed"
                         && quota.windows.iter().all(|w| w.remaining_percent > 0.));
-                Ok(ready.then_some(parent))
+                if ready {
+                    return Ok(Some(Recovery::Ready(parent)));
+                }
+                if matches!(quota.status.as_str(), "unknown" | "stale")
+                    && migration_source(&tx, &vault, parent, now)?.is_ok()
+                {
+                    return Ok(Some(Recovery::NeedsQuota(parent)));
+                }
+                Ok(None)
             })
             .await
             .ok()

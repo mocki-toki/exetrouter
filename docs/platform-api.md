@@ -276,7 +276,11 @@ For an existing chat, a Codex account and its configured Platform project are
 paired. When Platform serves the chat, the next portable request returns to the
 same Codex account as soon as a fresh observation confirms usable quota (or the
 operator selects Codex-only). Ordinary model, availability and backoff checks
-continue to apply. In mixed mode, switching to a Platform-only model offered by
+continue to apply. If the linked subscription's quota is stale or unknown, the
+router can refresh it with a bounded read of Codex usage before routing the next
+turn. This sends no inference and consumes no reset credits. A failed read does
+not establish usable quota or authorize additional Platform spending.
+In mixed mode, switching to a Platform-only model offered by
 the linked project does not require exhausting quota on other models. For a
 shared model, Platform spending still requires all eligible Codex routes for
 that model to be exhausted. Incomplete Codex catalogs do not establish that a
