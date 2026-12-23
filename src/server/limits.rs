@@ -9,6 +9,7 @@ pub(super) const GLOBAL_LIMIT: usize = 64;
 
 pub(super) struct Slots {
     global: Arc<Semaphore>,
+    global_limit: usize,
     users: Mutex<HashMap<i64, Weak<Semaphore>>>,
     per_user: usize,
 }
@@ -48,8 +49,13 @@ pub struct Snapshot {
 
 impl Slots {
     pub fn new(per_user: usize) -> Self {
+        Self::with_global_limit(per_user, GLOBAL_LIMIT)
+    }
+
+    pub fn with_global_limit(per_user: usize, global_limit: usize) -> Self {
         Self {
-            global: Arc::new(Semaphore::new(GLOBAL_LIMIT)),
+            global: Arc::new(Semaphore::new(global_limit)),
+            global_limit,
             users: Mutex::new(HashMap::new()),
             per_user,
         }
@@ -89,7 +95,7 @@ impl Slots {
             .and_then(Weak::upgrade)
             .map_or(0, |slots| self.per_user - slots.available_permits());
         Snapshot {
-            global_limit: GLOBAL_LIMIT,
+            global_limit: self.global_limit,
             per_user_limit: self.per_user,
             active_for_user: active,
         }
@@ -113,6 +119,22 @@ mod tests {
         assert_eq!(slots.acquire(1).err(), Some(Full::User));
         assert!(slots.acquire(2).is_ok());
         permits.pop();
+        assert!(slots.acquire(1).is_ok());
+    }
+
+    #[test]
+    fn configured_generation_slots_allow_one_hundred_and_reject_more() {
+        let slots = Slots::with_global_limit(100, 100);
+        let permits = (0..100)
+            .map(|_| slots.acquire(1).unwrap())
+            .collect::<Vec<_>>();
+        let snapshot = slots.snapshot(1);
+        assert_eq!(snapshot.active_for_user, 100);
+        assert_eq!(snapshot.per_user_limit, 100);
+        assert_eq!(snapshot.global_limit, 100);
+        assert_eq!(slots.acquire(1).err(), Some(Full::User));
+        assert_eq!(slots.acquire(2).err(), Some(Full::Global));
+        drop(permits);
         assert!(slots.acquire(1).is_ok());
     }
 
