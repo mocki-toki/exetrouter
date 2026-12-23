@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.5
+
+- Refresh stale or missing quota for the linked Codex account when a chat returns from Platform to a shared model. The bounded check reads quota without submitting inference or spending a reset credit. Existing context and fallback rules still apply.
+- The database remains on schema 21. No migration is required from 0.13.4.
+
 ## 0.13.4
 
 - Allow shared-server operators to set `exrd serve --generations-per-user` as high as 100. The per-user default stays at 12 and the shared generation limit stays at 64 unless an operator configures a higher value. WebSocket connections and MCP streams keep their own limits.
