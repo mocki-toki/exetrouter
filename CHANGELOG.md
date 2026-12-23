@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.4
+
+- Allow shared-server operators to set `exrd serve --generations-per-user` as high as 100. The per-user default stays at 12 and the shared generation limit stays at 64 unless an operator configures a higher value. WebSocket connections and MCP streams keep their own limits.
+- The database remains on schema 21. No migration is required from 0.13.3.
+
 ## 0.13.3
 
 - Compress eligible Codex Responses uploads with zstd. A session using upstream HTTP for a large turn can return to native WebSocket deltas once its full context fits, without closing the client connection or replaying inference.

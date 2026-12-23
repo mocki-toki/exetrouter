@@ -58,6 +58,8 @@ const CONTROL_LIMIT: u64 = 32_768;
 /// Requests, queues and concurrent management operations retain their own bounds.
 pub const CONTROL_REPLY_LIMIT: usize = 8_388_608;
 pub const DEFAULT_PER_USER_LIMIT: usize = 12;
+pub const MAX_GENERATIONS_PER_USER: u16 = 100;
+pub const MAX_WEBSOCKETS_PER_USER: u16 = limits::GLOBAL_LIMIT as u16;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -169,10 +171,11 @@ pub async fn serve(
     config: ServeConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
-    if !(1..=limits::GLOBAL_LIMIT).contains(&config.generations_per_user)
-        || !(1..=limits::GLOBAL_LIMIT).contains(&config.websockets_per_user)
-    {
-        return Err("per-user concurrency limits must be between 1 and 64".into());
+    if !(1..=usize::from(MAX_GENERATIONS_PER_USER)).contains(&config.generations_per_user) {
+        return Err("per-user generation limit must be between 1 and 100".into());
+    }
+    if !(1..=usize::from(MAX_WEBSOCKETS_PER_USER)).contains(&config.websockets_per_user) {
+        return Err("per-user WebSocket limit must be between 1 and 64".into());
     }
     let (stop, stopped) = watch::channel(false);
     let jobs = TaskTracker::new();
@@ -184,8 +187,11 @@ pub async fn serve(
         decode_slots: Arc::new(Semaphore::new(4)),
         continuation_bytes: Arc::new(Semaphore::new(continuation::TOTAL_BYTES)),
         native_slots: Arc::new(Semaphore::new(4)),
-        mcp: mcp::McpState::new(config.generations_per_user),
-        generation_slots: limits::Slots::new(config.generations_per_user),
+        mcp: mcp::McpState::new(config.generations_per_user.min(limits::GLOBAL_LIMIT)),
+        generation_slots: limits::Slots::with_global_limit(
+            config.generations_per_user,
+            config.generations_per_user.max(limits::GLOBAL_LIMIT),
+        ),
         websocket_slots: limits::Slots::new(config.websockets_per_user),
         fast_mode: config.fast_mode,
         upstream: config.upstream,
