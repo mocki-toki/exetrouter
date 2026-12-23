@@ -1292,6 +1292,91 @@ async fn owned_resource_switches_cannot_bypass_backoff_or_missing_credentials() 
 }
 
 #[tokio::test]
+async fn http_platform_return_needs_positive_usage_and_reuses_fresh_evidence() {
+    let (dir, db, mock, upstream) = fixture().await;
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
+    mock.state.lock().unwrap().native_success = true;
+    let api = Api::open(&dir, &db, upstream).await;
+    let proof = affinity::issue(
+        "project-reasoning",
+        affinity::Kind::Content,
+        &[7; 32],
+        1,
+        -1,
+    )
+    .unwrap();
+    let body = json!({"model":"gpt-6.1-sol","input":[
+        {"type":"reasoning","encrypted_content":proof,"summary":[]},
+        {"role":"user","content":"portable transcript"}
+    ]});
+    for (allowed, expected) in [
+        (false, StatusCode::NOT_FOUND),
+        (true, StatusCode::OK),
+        (true, StatusCode::OK),
+    ] {
+        mock.state.lock().unwrap().codex_usage = Some(json!({"rate_limit":{
+            "allowed":allowed,"primary_window":null,
+            "secondary_window":{"used_percent":30,"limit_window_seconds":604800,"reset_at":chrono::Utc::now().timestamp()+86400}
+        }}));
+        let response = api.post("responses", &body).send().await.unwrap();
+        assert_eq!(response.status(), expected);
+        if allowed {
+            assert_eq!(response.headers()["x-exetrouter-resource"], "codex");
+        }
+    }
+    let state = mock.state.lock().unwrap();
+    assert_eq!(state.usage_reads, 2);
+    assert_eq!(state.native_inputs.len(), 2);
+    assert!(state.inferences.is_empty());
+}
+
+#[tokio::test]
+async fn platform_model_round_trip_refreshes_stale_codex_quota_before_admission() {
+    let (dir, db, mock, upstream) = fixture().await;
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
+    mock.state.lock().unwrap().native_success = true;
+    let api = Api::open(&dir, &db, upstream).await;
+    let mut socket = response_socket(&api, &[]).await;
+    let mut frame = json!({"type":"response.create","model":"gpt-6.1-sol","input":[{"role":"user","content":"start"}]});
+    send_response_frame(&mut socket, &frame).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["response"]["id"],
+        "resp_native_1"
+    );
+    frame["model"] = json!("gpt-6-astra");
+    frame["previous_response_id"] = json!("resp_native_1");
+    frame["input"][0]["content"] = json!("switch");
+    send_response_frame(&mut socket, &frame).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["response"]["id"],
+        "resp_platform_1"
+    );
+
+    db.call(|conn| {
+        let now = chrono::Utc::now().timestamp();
+        conn.execute("INSERT OR REPLACE INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(1,'secondary',25,10080,?1,?2,1)", params![now+86400,now-61])?;
+        Ok(())
+    }).await.unwrap();
+    mock.state.lock().unwrap().codex_usage = Some(json!({"rate_limit":{
+        "allowed":true,"primary_window":null,
+        "secondary_window":{"used_percent":30,"limit_window_seconds":604800,"reset_at":chrono::Utc::now().timestamp()+86400}
+    }}));
+    frame["model"] = json!("gpt-6.1-sol");
+    frame["previous_response_id"] = json!("resp_platform_1");
+    frame["input"][0]["content"] = json!("return");
+    send_response_frame(&mut socket, &frame).await;
+    let reply = response_terminal(&mut socket).await;
+    assert_eq!(reply["response"]["id"], "resp_native_2", "{reply}");
+    let state = mock.state.lock().unwrap();
+    assert_eq!(state.usage_reads, 1);
+    assert_eq!(state.inferences.len(), 1);
+    assert_eq!(state.native_inputs.len(), 2);
+    let returned = state.native_inputs[1]["input"].to_string();
+    assert!(returned.contains("synthetic Platform output"));
+    assert!(!returned.contains("platform-opaque-fixture"));
+}
+
+#[tokio::test]
 async fn existing_chat_uses_its_linked_project_and_returns_to_recovered_codex() {
     use codex_websocket::tungstenite::{client::IntoClientRequest, Message};
     use futures_util::{SinkExt, StreamExt};

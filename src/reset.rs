@@ -137,6 +137,22 @@ impl Upstream {
         }
         oauth::read_json(response, 262_144).await
     }
+    /// Routing only needs a usage observation, never credit inventory or redemption.
+    pub(crate) async fn refresh_recovery_quota(&self, account: &Account) -> Result<()> {
+        let id = account.info.id;
+        let generation = account.info.generation;
+        let order = self.db.call(|conn| crate::health::next(conn)).await?;
+        let usage = self.limits_get(account, "usage", 3).await?;
+        if usage["rate_limit"]["allowed"] != true {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        let observation = usage_observation(&usage, now);
+        self.db
+            .call(move |conn| crate::quota::save(conn, id, generation, order, observation, now))
+            .await
+    }
+
     async fn live_limits(&self, id: i64) -> Result<Live> {
         let account = self.account(id).await?;
         let generation = account.info.generation;

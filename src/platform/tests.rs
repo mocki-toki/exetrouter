@@ -41,6 +41,8 @@ struct Observations {
     native_inferences: usize,
     native_inference_bad_request: bool,
     native_success: bool,
+    codex_usage: Option<Value>,
+    usage_reads: usize,
     native_inputs: Vec<Value>,
     interrupt_inference: bool,
 }
@@ -99,6 +101,15 @@ async fn reply(
         state.reads += 1;
     }
     let path = uri.path();
+    if path == "/usage" {
+        assert_eq!(method, Method::GET);
+        assert_eq!(headers["authorization"], "Bearer synthetic-access");
+        state.usage_reads += 1;
+        return match state.codex_usage.clone() {
+            Some(usage) => Json(usage).into_response(),
+            None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
     if matches!(path, "/responses" | "/responses/compact" | "/embeddings") {
         if headers.get("authorization").unwrap() == "Bearer synthetic-access" {
             state.native_inferences += 1;
