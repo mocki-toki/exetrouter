@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.14.0
+## 0.14.1
+
+- Restore OpenCode subscription failover after portable summary compaction. The server plugin sends replay headers only for active checkpoint rebuilds. Update `clients/opencode-desktop` from this tag for the fix (#27).
+- Support Apple Silicon on macOS and both x86_64 and ARM64 on Linux. Retire Intel Mac builds from CI, release archives, the installer and Homebrew.
 
 - Estimate the remaining Platform budget from organization Costs every five minutes. Start a new cycle on the expected billing day in UTC. Support $100, $200 and $500 defaults and explicit allowance overrides.
 - Show delayed coverage and organization-based history in CLI, TUI, Rune and VS Code. Keep request pricing separate from the budget.

@@ -43,6 +43,15 @@ case "$url" in */SHA256SUMS) cp "$FIXTURE_ROOT/SHA256SUMS" "$dest" ;; *) cp "$FI
         (self.root/'SHA256SUMS').write_text(f'{digest}  {self.asset_name}\n')
     def run_installer(self, *args):
         return subprocess.run(['sh',str(INSTALLER),'--prefix',str(self.prefix),*args],env=self.env,capture_output=True)
+    def test_intel_mac_rejected_before_fetch_or_build(self):
+        uname = self.bin / 'uname'
+        uname.write_text('#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo x86_64 ;; esac\n')
+        uname.chmod(0o755)
+        for args in [(), ('--from-source',)]:
+            result = self.run_installer(*args)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b'Apple Silicon', result.stderr)
+            self.assertFalse(self.prefix.exists())
     def test_roles_and_permissions(self):
         self.archive()
         result = self.run_installer('--role','client')
@@ -78,11 +87,13 @@ class HomebrewFormula(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("formula_generator", Path(__file__).with_name("homebrew-formula.py"))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        sums = "a" * 64 + "  exetrouter-aarch64-apple-darwin.tar.gz\n" + "b" * 64 + "  exetrouter-x86_64-apple-darwin.tar.gz\n"
+        sums = "a" * 64 + "  exetrouter-aarch64-apple-darwin.tar.gz\n"
         formula = module.formula("0.2.0", sums)
         self.assertIn('version "0.2.0"', formula)
         self.assertIn('sha256 "' + "a" * 64 + '"', formula)
         self.assertIn('bin.install "exr"', formula)
+        self.assertIn('depends_on arch: :arm64', formula)
+        self.assertNotIn('on_intel', formula)
         self.assertNotIn('cargo', formula)
         with self.assertRaises(ValueError):
             module.formula("../../bad", sums)

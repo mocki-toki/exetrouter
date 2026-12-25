@@ -27,6 +27,10 @@ if [ "$version" != latest ]; then
 fi
 case "$(uname -s)" in Linux) platform=unknown-linux-gnu ;; Darwin) platform=apple-darwin ;; *) printf '%s\n' 'Only Linux and macOS are supported' >&2; exit 2 ;; esac
 case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; arm64|aarch64) arch=aarch64 ;; *) printf '%s\n' 'Only x86_64 and ARM64 are supported' >&2; exit 2 ;; esac
+if [ "$platform" = apple-darwin ] && [ "$arch" != aarch64 ]; then
+    printf '%s\n' 'macOS requires Apple Silicon. Run the installer from a native ARM64 terminal.' >&2
+    exit 2
+fi
 if [ "$source_build" = true ]; then
     command -v cargo >/dev/null 2>&1 || { printf '%s\n' 'Install Rust 1.88 or newer and a C compiler, then retry.' >&2; exit 1; }
     set -- cargo install --locked --force --git "https://github.com/$repo" --root "$prefix"

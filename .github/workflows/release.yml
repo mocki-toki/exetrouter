@@ -16,8 +16,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: macos-15
             target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -147,7 +145,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          test "$(find dist -name '*.tar.gz' | wc -l)" -eq 4
+          test "$(find dist -name '*.tar.gz' | wc -l)" -eq 3
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            test -s "dist/exetrouter-$target.tar.gz"
+          done
           (cd dist && sha256sum *.tar.gz exetrouter-rune.zip > SHA256SUMS)
           gh release create "$RELEASE_TAG" dist/*.tar.gz dist/exetrouter-rune.zip dist/SHA256SUMS dist/CONTAINER_IMAGE \
             --verify-tag --title "ExetRouter $RELEASE_TAG" --notes "$(cat dist/release-notes.md)" --generate-notes

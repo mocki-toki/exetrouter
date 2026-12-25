@@ -85,7 +85,7 @@ Use Nix's supported hash-prefetch tooling or temporarily set the affected hash t
 
 Keep real domains, personal paths, emails, databases, keys, secrets, private backups and runtime logs out of published files. Use example domains and synthetic identities. Review assets for visible private information and metadata. Extend the publication allowlist deliberately when adding a new public file; do not weaken its credential checks.
 
-Version changes must agree between Cargo.toml, Cargo.lock, changelog and immutable `vMAJOR.MINOR.PATCH` release tags. Native releases are built from tagged source on four CI targets and published with SHA-256 checksums. Never rewrite a published tag or claim a release is ready while its workflow is still running.
+Version changes must agree between Cargo.toml, Cargo.lock, changelog and immutable `vMAJOR.MINOR.PATCH` release tags. Native releases are built from tagged source on three CI targets (Linux x86_64/ARM64 and macOS ARM64) and published with SHA-256 checksums. Never rewrite a published tag or claim a release is ready while its workflow is still running.
 
 The updater preserves the installation method and prefix, validates versions/checksums and replaces binaries atomically. An open dashboard must be reopened afterward. Docker host updates pull a versioned official image (source builds are an explicit alternative), verify a private snapshot and matching schema, replace image/native gateway and validate health; failure restores the previous deployment. Schema changes need a reviewed migration/rollback plan and are not a routine one-click packaging update.
 

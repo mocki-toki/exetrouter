@@ -39,7 +39,7 @@ Acceptance: operators can onboard users, manage public keys/OAuth accounts, reco
 
 ## Distribution
 
-Versioned AMD64/ARM64 GHCR images and four native Linux/macOS targets are available through release automation. Verify install/update paths on clean supported systems, broaden Linux binary portability beyond the current glibc requirement, and add publisher provenance/signature verification beyond SHA-256 integrity.
+Versioned AMD64/ARM64 GHCR images and three native targets (Linux x86_64/ARM64 and macOS ARM64) are available through release automation. Verify install/update paths on clean supported systems, broaden Linux binary portability beyond the current glibc requirement, and add publisher provenance/signature verification beyond SHA-256 integrity.
 
 ## Optional extensions
 

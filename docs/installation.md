@@ -1,6 +1,6 @@
 # Installation
 
-Choose a role: **client** runs `exr` standalone or connects to an existing router; **server** hosts `exrd` and an OAuth pool. The supported systems are macOS and Linux (x86_64/ARM64). Windows/WSL gateway deployment is not verified. Never initialize or overwrite an existing state directory during an upgrade.
+Choose a role: **client** runs `exr` standalone or connects to an existing router; **server** hosts `exrd` and an OAuth pool. The supported systems are macOS (Apple Silicon) and Linux (x86_64/ARM64). Windows/WSL gateway deployment is not verified. Never initialize or overwrite an existing state directory during an upgrade.
 
 ## Install the client
 
@@ -16,7 +16,7 @@ brew install mocki-toki/exetrouter/exr
 exr
 ```
 
-The formula installs only `exr` on Apple Silicon/Intel Macs. It preserves connection settings, accounts and SSH. Upgrade through Homebrew; see [updates](#updates).
+The formula installs only `exr` on Apple Silicon Macs. It preserves connection settings, accounts and SSH. Upgrade through Homebrew; see [updates](#updates).
 
 ### Release binaries on Linux or macOS
 

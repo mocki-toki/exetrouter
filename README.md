@@ -39,7 +39,7 @@ sh /tmp/exetrouter-install.sh --role client
 
 The client is installed in `~/.local/bin`. Add that directory to your `PATH` to launch it as `exr`. See [installation details](docs/installation.md#release-binaries-on-linux-or-macos) for version selection, custom paths and older Linux systems.
 
-### macOS
+### macOS (Apple Silicon)
 
 Install with Homebrew:
 
