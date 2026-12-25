@@ -65,9 +65,11 @@ stale while the same endpoint and credential remain active.
 Inference uses `store=false` and portable summary compaction. With the native
 history hooks introduced in OpenCode 2.4.2 and a router that supports replay
 tickets, a legacy encrypted checkpoint can be recovered on an eligible linked
-resource. The session, selected model, tool settings and prompt cache key are
-preserved. The plugin does not edit prompts or retry inference. The account
-indicator uses a bounded, user-scoped observation of the primary response;
+resource. Only requests rebuilding that checkpoint send replay headers. Once
+a portable summary replaces it, ordinary subscription failover applies again,
+including after a restart. The session, selected model, tool settings and
+prompt cache key are preserved. The plugin does not edit prompts or retry
+inference. The account indicator uses a bounded, user-scoped observation of the primary response;
 no inference is submitted to discover the account.
 
 To load the packed server plugin in a stock OpenCode binary against a synthetic

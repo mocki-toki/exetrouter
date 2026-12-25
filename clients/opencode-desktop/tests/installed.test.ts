@@ -44,7 +44,7 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
   let enableReplay = false
   let alternateAvailable = true
   const requests: Array<{
-    input: unknown, model: string, prompt_cache_key: string, ticket: string | undefined,
+    input: unknown, model: string, prompt_cache_key: string, ticket: string | undefined, chat: string | undefined,
     reasoning: unknown, tools: unknown, store: boolean,
   }> = []
   const exchanges: Array<{ chat: string, model: string, checkpoint: string, rebuild: boolean }> = []
@@ -66,6 +66,7 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
       }
       requests.push({
         input: body.input, model: body.model, prompt_cache_key: body.prompt_cache_key, ticket: req.headers["x-exetrouter-replay-ticket"]?.toString(),
+        chat: req.headers["x-exetrouter-replay-chat"]?.toString(),
         reasoning: body.reasoning, tools: body.tools, store: body.store,
       })
       const id = `resp_${requests.length}`
@@ -276,8 +277,12 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
   assert.equal(exchanges.length, 1)
   assert.equal(requests.length, 3)
   assert.ok(requests[0].prompt_cache_key)
-  assert.deepEqual(requests.map(({ model, prompt_cache_key, ticket }) => ({ model, prompt_cache_key, ticket })),
-    Array(3).fill({ model: selected.id, prompt_cache_key: requests[0].prompt_cache_key, ticket: syntheticTicket }))
+  assert.deepEqual(requests.map(({ model, prompt_cache_key }) => ({ model, prompt_cache_key })),
+    Array(3).fill({ model: selected.id, prompt_cache_key: requests[0].prompt_cache_key }))
+  // Only the legacy turn and its rebuild need the original account pair. After
+  // restart the portable summary must allow ordinary subscription failover.
+  assert.deepEqual(requests.map(({ ticket }) => ticket), [syntheticTicket, syntheticTicket, undefined])
+  assert.deepEqual(requests.map(({ chat }) => chat), [exchanges[0].chat, exchanges[0].chat, undefined])
   assert.match(JSON.stringify(requests[2].input), /<summary>.*Preserve saved context/)
   assert.deepEqual((await client.session.get({ sessionID })).model, selected)
   await client.session.switchModel({ sessionID: template.id, model: selected })

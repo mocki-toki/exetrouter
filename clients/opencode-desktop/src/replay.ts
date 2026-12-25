@@ -84,15 +84,12 @@ export async function registerReplay(ctx: Context, baseURL: string, auth: () => 
 
   return async (event: { sessionID: string, kind: string, model: { providerID: string, id: string }, baseURL?: string, headers: Record<string, string> }) => {
     if (event.model.providerID !== providerID || (event.kind !== "primary" && event.kind !== "compaction")) return
-    if (event.baseURL !== baseURL) {
-      if (event.model.id.startsWith(aliasPrefix)) throw new Error("ExetRouter replay routing is unavailable.")
-      return
-    }
+    // Only the resolved replay alias needs the linked account pair. A cached
+    // ticket can outlive the encrypted checkpoint after summary compaction.
+    if (!event.model.id.startsWith(aliasPrefix)) return
+    if (event.baseURL !== baseURL) throw new Error("ExetRouter replay routing is unavailable.")
     const ticket = await ticketFor(keyFor(event.sessionID, publicModelID(event.model.id))).catch(() => undefined)
-    if (!ticket) {
-      if (event.model.id.startsWith(aliasPrefix)) throw new Error("ExetRouter replay routing is unavailable.")
-      return
-    }
+    if (!ticket) throw new Error("ExetRouter replay routing is unavailable.")
     event.headers[ticketHeader] = ticket
     event.headers[chatHeader] = digest(event.sessionID)
   }
