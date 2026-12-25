@@ -176,7 +176,6 @@ pub(crate) fn replay_safe(payload: &serde_json::Value) -> bool {
                     .all(|item| replay_reasoning(item).is_some() || transfer_input_safe(item))
         })
 }
-pub mod balance;
 pub mod costs;
 #[cfg(test)]
 #[path = "platform/tests.rs"]
@@ -257,13 +256,6 @@ pub(crate) async fn route_catalog(
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Replace the manual balance and restart both estimates from this moment.
-    SetBalance {
-        id: i64,
-        /// Current remaining USD amount, for example 75.25.
-        #[arg(long = "usd", value_name = "USD", value_parser = crate::subscription::parse_usd)]
-        cents: u64,
-    },
     /// Read model availability with the stored working key; never submits inference.
     Models { id: i64 },
     /// Show or set routing resources. With both, Codex has priority.
@@ -307,7 +299,7 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub costs: Option<costs::Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub balance: Option<balance::Snapshot>,
+    pub budget: Option<costs::Budget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<keys::Status>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,23 +338,7 @@ pub fn render(value: &serde_json::Value) -> String {
         }
         .into();
     }
-    let mut text = balance::headline(value);
-    if value["costs"].is_object() {
-        let costs = &value["costs"];
-        let spent = costs["spent_usd_nanos"]
-            .as_i64()
-            .map(|n| crate::money::usd(n as f64 / costs::NANOS as f64))
-            .unwrap_or_else(|| "Unknown".into());
-        let budget = costs["budget_cents"]
-            .as_u64()
-            .map(|n| crate::money::usd(n as f64 / 100.))
-            .unwrap_or_else(|| "Unknown".into());
-        text.push_str(&format!("\nOrganization costs: {spent} / {budget} reference · UTC reporting window (not a remaining balance)"));
-    }
-    let balance = balance::detail(value);
-    if !balance.is_empty() {
-        text.push_str(&format!("\n{balance}"));
-    }
+    let mut text = costs::render(value);
     if let Some(state) = value["key"]["state"].as_str() {
         // Only fixed local status strings, never provider text.
         match state {
@@ -481,7 +457,7 @@ pub fn snapshot(conn: &Connection, account: i64) -> Result<Option<Status>> {
                     resources: None,
                     legacy_platform_restriction: false,
                     costs: None,
-                    balance: None,
+                    budget: None,
                     key: None,
                     refresh_error: None,
                 })
@@ -494,8 +470,8 @@ pub fn snapshot(conn: &Connection, account: i64) -> Result<Option<Status>> {
         status.resources = Some(policy.resources);
         status.legacy_platform_restriction = policy.legacy_platform_restriction;
         let now = chrono::Utc::now().timestamp();
-        status.costs = Some(costs::snapshot(conn, account, now)?);
-        status.balance = balance::snapshot(conn, account, now)?;
+        let (costs, mut budget) = costs::summary(conn, account, now)?;
+        status.costs = Some(costs);
         status.key = keys::snapshot(conn, account, now)?;
         // Use the same key, policy and current contract fences as /models.
         status.inference_enabled = match routes::linked_project(conn, account)? {
@@ -503,6 +479,8 @@ pub fn snapshot(conn: &Connection, account: i64) -> Result<Option<Status>> {
             None => false,
         };
         status.refresh_error=conn.query_row("SELECT error FROM platform_refresh r JOIN account_platform_credentials c USING(account_id) WHERE r.account_id=?1 AND r.generation=c.generation",[account],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
+        budget.stale |= status.refresh_error.is_some();
+        status.budget = Some(budget);
     }
     Ok(result)
 }
@@ -535,17 +513,6 @@ pub async fn command(
     command: &Command,
 ) -> Result<serde_json::Value> {
     match command {
-        Command::SetBalance { id, cents } => {
-            let (id, cents) = (*id, *cents);
-            db.call(move |conn| {
-                balance::set(conn, id, cents, chrono::Utc::now().timestamp())?;
-                Ok(())
-            })
-            .await?;
-            Ok(serde_json::to_value(
-                db.call(move |conn| snapshot(conn, id)).await?,
-            )?)
-        }
         Command::Models { id } => {
             inventory::read(db, vault, &client::Client::new(client::BASE, false)?, *id).await
         }

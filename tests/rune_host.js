@@ -360,9 +360,10 @@ let fixtures = {
                         ],
                     },
                     platform: {
-                        balance: {
+                        budget: {
                             initial_usd_nanos: 1000000000,
-                            exetrouter: { remaining_usd_nanos: 980000000 },
+                            remaining_usd_nanos: 980000000,
+                            reset_at: NOW + 86400,
                         },
                     },
                 },

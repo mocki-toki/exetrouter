@@ -29,12 +29,12 @@ pub struct History {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<crate::platform::costs::History>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub platform_balance: Option<PlatformBalance>,
+    pub platform_budget: Option<PlatformBudget>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PlatformBalance {
-    pub entered_at: i64,
+pub struct PlatformBudget {
+    pub cycle_start: i64,
     pub initial_usd_nanos: i64,
     pub through_bucket: i64,
     pub points: Vec<PlatformPoint>,
@@ -87,7 +87,7 @@ pub fn range(
     }
     let mut history = read_range(conn, account, to - hours * 3600, to, now)?;
     // Only chart reads aggregate spend history; passive Doctor snapshots stay unchanged.
-    history.platform_balance = platform_balance(conn, account, history.from_utc, to, now)?;
+    history.platform_budget = platform_budget(conn, account, history.from_utc, to, now)?;
     Ok(history)
 }
 
@@ -111,78 +111,66 @@ fn read_range(conn: &Connection, account: i64, from: i64, to: i64, now: i64) -> 
         interval_seconds: INTERVAL,
         points,
         platform: crate::platform::costs::history(conn, account, from, to.min(now), now)?,
-        platform_balance: None,
+        platform_budget: None,
     })
 }
 
-fn platform_balance(
+fn platform_budget(
     conn: &Connection,
     account: i64,
     from: i64,
     to: i64,
     now: i64,
-) -> Result<Option<PlatformBalance>> {
-    use rusqlite::OptionalExtension;
-    let anchor = conn.query_row("SELECT b.entered_at,b.initial_usd_nanos,b.usage_after_id FROM platform_balance_anchors b JOIN account_platform_credentials c USING(account_id) WHERE b.account_id=?1 AND b.generation=c.generation AND b.initial_usd_nanos>0", [account], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).optional()?;
-    let Some((entered_at, initial_usd_nanos, after)) = anchor else {
+) -> Result<Option<PlatformBudget>> {
+    use crate::platform::costs;
+    let Some(subscription) = crate::subscription::snapshot(conn, account)? else {
         return Ok(None);
     };
-    let first = from.max(entered_at.div_euclid(INTERVAL) * INTERVAL);
-    let mut through_bucket = (to - 1).min(now).div_euclid(INTERVAL) * INTERVAL;
-    if entered_at > now || entered_at >= to || first > through_bucket {
+    let Some(cents) = subscription.effective_api_budget_cents.filter(|c| *c > 0) else {
+        return Ok(None);
+    };
+    let initial_usd_nanos = cents as i64 * 10_000_000;
+    let cycle_start = costs::reporting_window(now, subscription.billing_day)?.0;
+    if cycle_start >= to {
         return Ok(None);
     }
-    // Attribute recorded prices to the request's UTC bucket. Earlier spend is
-    // folded into the first visible bucket so paging cannot restart the balance.
-    let mut stmt = conn.prepare("SELECT MAX(?3,e.at_utc / ?6 * ?6) AS bucket,COALESCE(SUM(c.usd_nanos),0),MAX(c.usd_nanos IS NULL)
-        FROM usage_events e LEFT JOIN platform_request_costs c ON c.usage_id=e.id
-        WHERE e.account_id=?1 AND e.id>?2 AND e.at_utc<?4 AND e.at_utc<=?5
-          AND e.upstream_transport IN ('platform_http_sse','platform_http_json')
-        GROUP BY bucket ORDER BY bucket")?;
-    let rows = stmt.query_map(params![account, after, first, to, now, INTERVAL], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, bool>(2)?,
-        ))
-    })?;
-    let mut points = Vec::new();
-    let mut remaining = initial_usd_nanos;
-    for row in rows {
-        let (hour, spent, unknown) = row?;
-        if points.is_empty() && hour > first {
-            points.push(PlatformPoint {
-                hour: first,
-                remaining_percent: 100.0,
-            });
-        }
-        if unknown {
-            // A missing price invalidates the cumulative total, not just this bucket.
-            through_bucket = hour - INTERVAL;
+    let Some(history) = costs::history(conn, account, cycle_start, to.min(now), now)? else {
+        return Ok(None);
+    };
+    let first = from.max(cycle_start);
+    let mut through = cycle_start;
+    let mut left = initial_usd_nanos;
+    let mut points = vec![PlatformPoint {
+        hour: first,
+        remaining_percent: 100.0,
+    }];
+    // Apply each daily total at its end. Never spread a charge across the day.
+    for p in history.points {
+        if p.from_utc != through || p.to_utc <= through {
             break;
         }
-        let next = remaining.saturating_sub(spent).max(0);
-        if next != remaining || points.is_empty() {
-            points.push(PlatformPoint {
-                hour,
-                remaining_percent: next as f64 / initial_usd_nanos as f64 * 100.0,
-            });
+        through = p.to_utc;
+        if through >= to {
+            break;
         }
-        remaining = next;
-    }
-    if through_bucket < first {
-        return Ok(None);
-    }
-    if points.is_empty() {
+        left = (left - p.usd_nanos).max(0);
+        let hour = (through / INTERVAL * INTERVAL).max(first);
+        let remaining_percent = 100.0 * left as f64 / initial_usd_nanos as f64;
+        if points.last().is_some_and(|p| p.hour == hour) {
+            points.pop();
+        }
         points.push(PlatformPoint {
-            hour: first,
-            remaining_percent: 100.0,
+            hour,
+            remaining_percent,
         });
     }
-    Ok(Some(PlatformBalance {
-        entered_at,
+    if through == cycle_start || through < first {
+        return Ok(None);
+    }
+    Ok(Some(PlatformBudget {
+        cycle_start,
         initial_usd_nanos,
-        through_bucket,
+        through_bucket: through.min(to - 1) / INTERVAL * INTERVAL,
         points,
     }))
 }
@@ -198,80 +186,66 @@ mod tests {
         conn
     }
     #[test]
-    fn platform_history_uses_account_costs_after_the_manual_entry_and_stops_at_unknowns() {
+    fn platform_history_tracks_daily_organization_costs_and_stops_at_gaps() {
+        use crate::platform::costs::{DAY, NANOS};
         let conn = database();
-        let now = 1_800_000_000;
-        let start = now - 3 * 86_400;
-        let user = crate::create_user(&conn, "fixture").unwrap();
-        let token = crate::create_token(&conn, &[0; 32], user, "fixture", 1)
-            .unwrap()
-            .token
-            .id;
-        conn.execute("INSERT INTO account_platform_credentials(account_id,encrypted_admin_key,generation,configured_at) VALUES(1,X'00',1,?1)", [start]).unwrap();
-        let log = |at: i64, transport: &str, amount: Option<i64>| {
-            conn.execute("INSERT INTO usage_events(at_utc,user_id,token_id,account_id,api_surface,model,status,upstream_transport) VALUES(?1,?2,?3,1,'responses','synthetic','completed',?4)", params![at,user,token,transport]).unwrap();
-            if let Some(amount) = amount {
-                conn.execute(
-                    "INSERT INTO platform_request_costs(usage_id,usd_nanos) VALUES(?1,?2)",
-                    params![conn.last_insert_rowid(), amount],
-                )
-                .unwrap();
-            }
-        };
-        let platform = "platform_http_json";
-        log(start, platform, Some(91_000_000_000_i64));
-        crate::platform::balance::set(&conn, 1, 10_000, start + 30).unwrap();
-        log(start + 601, platform, Some(20_000_000_000));
-        log(now - 599, "http_sse", None);
-        log(now - 1, platform, Some(10_000_000_000));
-        log(now + 1, platform, Some(50_000_000_000));
+        let start = 1_798_761_600; // January 1, 2027 UTC
+        let now = start + 4 * DAY + 600;
+        conn.execute("INSERT INTO account_platform_credentials(account_id,encrypted_admin_key,generation,configured_at) VALUES(1,X'00',1,?1)",[start]).unwrap();
+        conn.execute(
+            "INSERT INTO account_subscriptions(account_id,billing_day,plan_usd) VALUES(1,1,200)",
+            [],
+        )
+        .unwrap();
+        for day in [0, 1, 3] {
+            conn.execute(
+                "INSERT INTO platform_cost_history VALUES(1,1,?1,?2,?3,?4)",
+                params![start + day * DAY, start + (day + 1) * DAY, now, 50 * NANOS],
+            )
+            .unwrap();
+        }
         let h = range(&conn, 1, "7d", None, now)
             .unwrap()
-            .platform_balance
+            .platform_budget
             .unwrap();
-        let values = |h: &PlatformBalance| {
+        let report = crate::platform::costs::summary(&conn, 1, now).unwrap().1;
+        assert_eq!(report.remaining_usd_nanos, Some(100 * NANOS));
+        assert_eq!(report.through_utc, Some(start + 2 * DAY));
+        assert!(report.stale);
+        assert_eq!(report.reset_at, start + 31 * DAY);
+        let reset = crate::platform::costs::summary(&conn, 1, report.reset_at)
+            .unwrap()
+            .1;
+        assert_eq!(reset.cycle_start, report.reset_at);
+        assert_eq!(reset.remaining_usd_nanos, None);
+        conn.execute(
+            "INSERT INTO platform_cost_history VALUES(1,1,?1,?2,?2,0)",
+            params![reset.cycle_start, reset.cycle_start + 600],
+        )
+        .unwrap();
+        let fresh = crate::platform::costs::summary(&conn, 1, reset.cycle_start + 600)
+            .unwrap()
+            .1;
+        assert_eq!(fresh.remaining_usd_nanos, Some(200 * NANOS));
+        assert!(!fresh.stale);
+        assert_eq!(h.cycle_start, start);
+        assert_eq!(h.through_bucket, start + 2 * DAY);
+        assert_eq!(
             h.points
                 .iter()
-                .map(|p| (p.hour, p.remaining_percent.round()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(h.entered_at, start + 30);
-        assert_eq!(h.through_bucket, now);
-        assert_eq!(
-            values(&h),
-            [(start, 100.0), (start + 600, 80.0), (now - 600, 70.0)]
+                .map(|p| p.remaining_percent)
+                .collect::<Vec<_>>(),
+            [100., 75., 50.]
         );
-        let before = now - 600;
-        let page = range(&conn, 1, "24h", Some(before), now)
-            .unwrap()
-            .platform_balance
-            .unwrap();
-        assert_eq!(values(&page), [(before - 86_400, 80.0)]);
-        assert_eq!(page.through_bucket, before - 600);
-        assert!(snapshot(&conn, 1, now).unwrap().platform_balance.is_none());
-
-        log(now - 601, platform, None);
-        let h = range(&conn, 1, "24h", None, now)
-            .unwrap()
-            .platform_balance
-            .unwrap();
-        assert_eq!(h.through_bucket, now - 1800);
-        assert_eq!(values(&h), [(now + 600 - 86_400, 80.0)]);
-        log(start + 602, platform, None);
         assert!(range(&conn, 1, "24h", None, now)
             .unwrap()
-            .platform_balance
+            .platform_budget
             .is_none());
-        conn.execute("UPDATE account_platform_credentials SET generation = 2", [])
+        conn.execute("UPDATE account_platform_credentials SET generation=2", [])
             .unwrap();
         assert!(range(&conn, 1, "7d", None, now)
             .unwrap()
-            .platform_balance
-            .is_none());
-        crate::platform::balance::set(&conn, 1, 0, start + 30).unwrap();
-        assert!(range(&conn, 1, "7d", None, now)
-            .unwrap()
-            .platform_balance
+            .platform_budget
             .is_none());
     }
     fn save(conn: &mut Connection, at: i64, order: i64, generation: i64, used: f64) {

@@ -53,7 +53,7 @@ exr quota-history 1 --period 30d --json         # Recorded metadata only
 exr account disable 1 --yes  # Standalone only; reauthorize to enable again
 exr account reset 1          # Standalone only; show and confirm one credit
 exr account subscription 1 --billing-day 8 --plan-usd 100 # Standalone owner
-exr account platform set-balance 1 --usd 75.25 # Standalone owner; replaces starting point
+exr account subscription 1 --api-budget-usd 125 # Optional cycle allowance
 exr limits                  # Per-account upstream subscription windows
 exr limits --json            # Array of live account limits and reset credits, labeled by email
 exr tokens                  # List your tokens
@@ -73,16 +73,12 @@ exr token revoke tok_... --yes
 
 The OpenCode Desktop and native TUI Usage tabs plot a [standard API USD equivalent](usage-pricing.md) beside tokens and requests. Each model is priced before aggregation, so Astra and Sol are not treated as equally expensive per token. Unknown and unpriced requests remain visible as incomplete estimates; this is not a ChatGPT subscription bill.
 
-Configured Platform accounts can have a [manual balance reconciliation point](platform-api.md#manual-remaining-funds-estimates).
-Overview defaults to the entered amount minus known ExetRouter Platform token-cost
-estimates, marked partial if any requests were excluded because their costs are unknown.
-The operator's Platform status report also shows the independent, delayed all-organization
-Costs alternative. These are estimates, not a live provider balance or a routing
-cap. Each new entry replaces both starting points, without a monthly auto-refill.
-On a shared server only its local operator may enter the amount, using
-`exrd admin oauth platform set-balance ID --usd AMOUNT`; remote users read it in
-`exr limits`, account details or diagnostic JSON. No Admin Key or browser session
-is exposed to the clients.
+Configured Platform accounts show the [estimated cycle budget](platform-api.md#costs-not-free-credit-balances)
+in Limits and Overview. Organization Costs refresh every five minutes while the
+service runs. The estimate resets on the configured billing day at midnight UTC
+(first of the month if unset). Set `--api-budget-usd` with the subscription
+command to override the default amount. `--clear-api-budget` restores the
+plan default. The budget does not restrict routing.
 
 Desktop and TUI Usage and Limit history offer **24 hours, 7 days, 30 days and 90 days**
 with previous/next interval arrows. The CLI retains calendar periods for existing

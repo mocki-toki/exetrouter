@@ -1,6 +1,6 @@
 //! Scrollable account details with a fixed-cost, clipped chart header.
 use super::{quota_forecast::Forecasts, render};
-use crate::quota_history::{History, PlatformBalance};
+use crate::quota_history::{History, PlatformBudget};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -25,11 +25,11 @@ pub(super) const COLORS: [Color; 6] = [
 
 fn history(account: &Value) -> Option<History> {
     let mut payload = account["quota_history"].clone();
-    let optional = payload.as_object_mut()?.remove("platform_balance");
+    let optional = payload.as_object_mut()?.remove("platform_budget");
     // A bad optional series must not hide the Codex history.
     payload.as_object_mut()?.remove("platform");
     let mut h: History = serde_json::from_value(payload).ok()?;
-    h.platform_balance = optional.and_then(|v| serde_json::from_value(v).ok());
+    h.platform_budget = optional.and_then(|v| serde_json::from_value(v).ok());
     let mut seen = std::collections::BTreeSet::new();
     let interval = h.interval_seconds;
     let valid = matches!(interval, 600 | 3600)
@@ -89,17 +89,17 @@ fn chart_header(account: &Value, width: u16) -> u16 {
     2 + 5 * cards.div_ceil(card_columns(width)) as u16
 }
 
-fn platform_history<'a>(account: &Value, history: &'a History) -> Option<&'a PlatformBalance> {
-    let series = history.platform_balance.as_ref()?;
-    let balance = &account["platform"]["balance"];
+fn platform_history<'a>(account: &Value, history: &'a History) -> Option<&'a PlatformBudget> {
+    let series = history.platform_budget.as_ref()?;
+    let platform = &account["platform"];
+    let balance = &platform["budget"];
     let interval = history.interval_seconds;
     let first = series.points.first()?;
-    (series.entered_at >= 0
-        && balance["entered_at"].as_i64() == Some(series.entered_at)
+    (series.cycle_start >= 0
+        && balance["cycle_start"].as_i64() == Some(series.cycle_start)
         && balance["initial_usd_nanos"].as_i64() == Some(series.initial_usd_nanos)
-        && balance["exetrouter"]["status"] != "configuration_changed"
         && series.initial_usd_nanos > 0
-        && first.hour == (series.entered_at / interval * interval).max(history.from_utc)
+        && first.hour == (series.cycle_start / interval * interval).max(history.from_utc)
         && series.through_bucket % interval == 0
         && series.through_bucket < history.to_utc
         && series.points.len() <= ((history.to_utc - history.from_utc) / interval) as usize
@@ -117,8 +117,8 @@ fn platform_history<'a>(account: &Value, history: &'a History) -> Option<&'a Pla
 }
 
 pub(super) fn platform_summary(platform: &Value) -> (String, Option<f64>) {
-    let balance = &platform["balance"];
-    let remaining = crate::platform::balance::display_remaining_nanos(balance);
+    let balance = &platform["budget"];
+    let remaining = balance["remaining_usd_nanos"].as_i64();
     let initial = balance["initial_usd_nanos"].as_i64();
     let dollars = |n: i64| crate::money::usd(n as f64 / 1e9);
     let mut amount = remaining.map_or_else(|| "Unknown".into(), dollars);
@@ -129,6 +129,18 @@ pub(super) fn platform_summary(platform: &Value) -> (String, Option<f64>) {
         .zip(initial)
         .filter(|(_, initial)| *initial > 0)
         .map(|(left, initial)| (left as f64 / initial as f64 * 100.0).clamp(0., 100.));
+    if platform["budget"].is_object() {
+        let state = if balance["stale"] == true {
+            "Delayed"
+        } else {
+            "Est."
+        };
+        amount = format!(
+            "{state} {amount} · through {} · resets {}",
+            chart_date(balance["through_utc"].as_i64()),
+            chart_date(balance["reset_at"].as_i64())
+        );
+    }
     (amount, percent)
 }
 fn put(buf: &mut Buffer, y: u16, value: impl Into<Line<'static>>, color: Color) {
@@ -579,7 +591,7 @@ mod tests {
     #[test]
     fn platform_shares_the_quota_row_and_percent_plot_without_billing_prose() {
         let base = 1_800_000_000 / 86400 * 86400;
-        let account = json!({"label":"Synthetic","subscription":{"plan_usd":20,"billing_day":14},"clients":{"count":0},"platform":{"balance":{"entered_at":base+123,"initial_usd_nanos":86_000_000_000_i64,"exetrouter":{"remaining_usd_nanos":43_000_000_000_i64,"status":"estimated"}}},"quota":{"windows":[{"window_minutes":10080,"remaining_percent":92}]},"quota_history":{"from_utc":base,"to_utc":base+86400,"interval_seconds":600,"points":[{"kind":"primary","hour":base+1200,"observed_at":base+1200,"used_percent":8,"window_minutes":10080,"reset_at":null}],"platform_balance":{"entered_at":base+123,"initial_usd_nanos":86_000_000_000_i64,"through_bucket":base+1800,"points":[{"hour":base,"remaining_percent":100},{"hour":base+600,"remaining_percent":0}]}}});
+        let account = json!({"label":"Synthetic","subscription":{"plan_usd":20,"billing_day":14},"clients":{"count":0},"platform":{"budget":{"cycle_start":base+123,"initial_usd_nanos":86_000_000_000_i64,"remaining_usd_nanos":43_000_000_000_i64}},"quota":{"windows":[{"window_minutes":10080,"remaining_percent":92}]},"quota_history":{"from_utc":base,"to_utc":base+86400,"interval_seconds":600,"points":[{"kind":"primary","hour":base+1200,"observed_at":base+1200,"used_percent":8,"window_minutes":10080,"reset_at":null}],"platform_budget":{"cycle_start":base+123,"initial_usd_nanos":86_000_000_000_i64,"through_bucket":base+1800,"points":[{"hour":base,"remaining_percent":100},{"hour":base+600,"remaining_percent":0}]}}});
         let mut terminal = Terminal::new(TestBackend::new(104, 60)).unwrap();
         for (cursor, platform) in [(base + 1200, "0% left"), (base + 2400, "Not observed")] {
             terminal
@@ -615,9 +627,9 @@ mod tests {
             assert!(text.contains("Subscription price: $20/month"));
         }
         let mut changed = account.clone();
-        changed["platform"]["balance"]["entered_at"] = json!(base + 600);
+        changed["platform"]["budget"]["cycle_start"] = json!(base + 600);
         assert!(platform_history(&changed, &history(&changed).unwrap()).is_none());
-        changed["quota_history"]["platform_balance"] = json!({"through_bucket":false});
+        changed["quota_history"]["platform_budget"] = json!({"through_bucket":false});
         assert_eq!(history(&changed).unwrap().points.len(), 1);
         assert_eq!(chart_header(&account, 48), 12);
     }

@@ -1,6 +1,6 @@
 id = "exetrouter-dashboard"
 name = "ExetRouter Dashboard"
-version = "0.1.1"
+version = "0.1.2"
 os = ["macos", "linux"]
 contract = "1.19"
 entry = "init.js"

@@ -127,6 +127,8 @@ fn standalone_owner_and_server_operator_share_billing_rules_and_json() {
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["inference_enabled"], false);
         assert_eq!(result["credit_status"], "unknown");
+        assert!(result.get("balance").is_none());
+        assert!(result["budget"].is_object());
         assert!(!String::from_utf8_lossy(&output.stdout).contains("sk-"));
     }
     let remote = run_server(&["admin", "oauth", "platform", "status", "1", "--json"]);
@@ -138,56 +140,14 @@ fn standalone_owner_and_server_operator_share_billing_rules_and_json() {
             "unknown"
         );
     }
-    for amount in ["75.25", "0"] {
-        for output in [
-            run_local(&[
-                "account",
-                "platform",
-                "set-balance",
-                "1",
-                "--usd",
-                amount,
-                "--json",
-            ]),
-            run_server(&[
-                "admin",
-                "oauth",
-                "platform",
-                "set-balance",
-                "1",
-                "--usd",
-                amount,
-                "--json",
-            ]),
-        ] {
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            let initial = exetrouter::subscription::parse_usd(amount).unwrap() * 10_000_000;
-            assert_eq!(result["balance"]["initial_usd_nanos"], initial);
-            assert_eq!(
-                result["balance"]["exetrouter"]["remaining_usd_nanos"],
-                initial
-            );
-            assert!(result["balance"]["organization"]["remaining_usd_nanos"].is_null());
-            assert_eq!(
-                result["balance"]["organization"]["status"],
-                "awaiting_report"
-            );
-            assert_eq!(result["inference_enabled"], false);
-        }
-    }
     let human = run_local(&["account", "platform", "status", "1"]);
     assert!(human.status.success());
     let human = String::from_utf8(human.stdout).unwrap();
-    assert!(human.contains("Platform API  ·  $0 / $0 left"));
+    assert!(human.contains("Platform API  ·  Unknown /"));
     assert!(!human.contains("awaiting report"));
     assert!(!human.contains("API routing"));
     for output in [
-        run_local(&["account", "platform", "set-balance", "1", "--usd", "-1"]),
+        run_local(&["account", "platform", "set-balance", "1", "--usd", "100"]),
         run_server(&[
             "admin",
             "oauth",
@@ -195,7 +155,7 @@ fn standalone_owner_and_server_operator_share_billing_rules_and_json() {
             "set-balance",
             "1",
             "--usd",
-            "NaN",
+            "100",
         ]),
     ] {
         assert!(!output.status.success());

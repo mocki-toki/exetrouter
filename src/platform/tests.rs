@@ -336,6 +336,64 @@ async fn next_refresh(db: &crate::store::Database) {
 }
 
 #[tokio::test]
+async fn five_minute_poll_only_reads_costs_and_retains_last_budget_on_error() {
+    let (_dir, db, vault) = database().await;
+    let mock = Mock::open().await;
+    let client = client::Client::new(&mock.base, true).unwrap();
+    db.call(|conn| {
+        conn.execute(
+            "INSERT INTO account_subscriptions(account_id,plan_usd) VALUES(1,500)",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    client::refresh(&db, vault.clone(), &client, 1, false)
+        .await
+        .unwrap();
+    let before = db
+        .call(|c| snapshot(c, 1))
+        .await
+        .unwrap()
+        .unwrap()
+        .budget
+        .unwrap();
+    assert_eq!(before.initial_usd_nanos, Some(500 * costs::NANOS));
+    assert!(!before.stale);
+    let reads = mock.state.lock().unwrap().reads;
+    client::refresh(&db, vault.clone(), &client, 1, false)
+        .await
+        .unwrap();
+    assert_eq!(mock.state.lock().unwrap().reads, reads);
+    db.call(|conn| {
+        conn.execute("UPDATE platform_refresh SET started_at=started_at-300", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    client::refresh(&db, vault.clone(), &client, 1, false)
+        .await
+        .unwrap();
+    assert_eq!(mock.state.lock().unwrap().reads, reads + 1);
+    mock.state.lock().unwrap().bad_costs = true;
+    next_refresh(&db).await;
+    assert!(client::refresh(&db, vault, &client, 1, false)
+        .await
+        .is_err());
+    let after = db
+        .call(|c| snapshot(c, 1))
+        .await
+        .unwrap()
+        .unwrap()
+        .budget
+        .unwrap();
+    assert!(after.stale);
+    assert_eq!(after.remaining_usd_nanos, before.remaining_usd_nanos);
+    assert_eq!(mock.state.lock().unwrap().posts, 2);
+}
+
+#[tokio::test]
 async fn roleless_accounts_and_legacy_uncertain_role_operations_are_never_automatically_replaced() {
     for uncertain in [false, true] {
         let (_dir, db, vault) = database().await;
@@ -550,29 +608,6 @@ async fn lost_one_time_secret_is_never_recreated_after_restart_admin_rotation_or
     assert_eq!(value.key.unwrap().state, "operation_uncertain");
 }
 
-#[tokio::test]
-async fn manual_balance_org_refresh_uses_an_independent_exact_range_without_inference() {
-    let (_dir, db, vault) = database().await;
-    let mock = Mock::open().await;
-    let client = client::Client::new(&mock.base, true).unwrap();
-    let from = chrono::Utc::now().timestamp() - 1234;
-    db.call(move |conn| {
-        balance::set(conn, 1, 10000, from)?;
-        Ok(())
-    })
-    .await
-    .unwrap();
-    client::refresh(&db, vault, &client, 1, true).await.unwrap();
-    let b = db
-        .call(|conn| balance::snapshot(conn, 1, chrono::Utc::now().timestamp()))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(b.exetrouter.remaining_usd_nanos, Some(100_000_000_000));
-    assert_eq!(b.organization.spent_usd_nanos, Some(250_000_000));
-    assert_eq!(b.organization.remaining_usd_nanos, Some(99_750_000_000));
-    assert!(mock.state.lock().unwrap().inferences.is_empty());
-}
 #[tokio::test]
 async fn expired_managed_keys_renew_once_and_deactivation_forbids_new_mutations() {
     let (_dir, db, vault) = database().await;

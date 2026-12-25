@@ -70,7 +70,7 @@ export function quotaChart(value: unknown): Chart {
     if (!lines.has(id) && lines.size < 16) lines.set(id, line)
   }
   const series: Chart["series"] = [...lines.values()]
-  const balance = record(r.platform_balance), until = number(balance.through_bucket)
+  const balance = record(r.platform_budget), until = number(balance.through_bucket)
   if (Array.isArray(balance.points) && balance.points.length <= 12960 && until !== null) {
     const points: Point[] = []
     for (const raw of balance.points) {

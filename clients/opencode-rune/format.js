@@ -57,22 +57,6 @@ function dollars(amount) {
     const trimmed = formatted.replace(/(\.\d\d.*?)0+$/, "$1");
     return "$" + trimmed;
 }
-function platformFunds(balance) {
-    const initial = balance && balance.initial_usd_nanos;
-    const estimate = balance && balance.exetrouter;
-    let remaining = estimate && estimate.remaining_usd_nanos;
-    if (
-        remaining == null &&
-        estimate &&
-        estimate.status === "unpriced_requests" &&
-        (estimate.unpriced_requests ?? 0) > 0 &&
-        typeof estimate.spent_usd_nanos === "number" &&
-        typeof initial === "number"
-    ) {
-        remaining = initial - estimate.spent_usd_nanos;
-    }
-    return [remaining, initial];
-}
 function platformFundsText(remaining, initial) {
     return (
         dollars(remaining == null ? null : remaining / 1e9) + (initial == null ? "" : ` / ${dollars(initial / 1e9)}`)
@@ -116,11 +100,12 @@ function lastUsed(at, env) {
     return `${Math.floor(minutes / 60)}h ago`;
 }
 function platform(account) {
-    const [remaining, initial] = platformFunds(account.balance);
+    const remaining = account.budget?.remaining_usd_nanos;
+    const initial = account.budget?.initial_usd_nanos;
     return {
         label: "Platform API",
         amount: platformPercent(remaining, initial),
-        description: platformFundsText(remaining, initial),
+        description: (account.budget ? (account.budget.stale ? "Delayed · " : "Est. ") : "") + platformFundsText(remaining, initial),
     };
 }
 

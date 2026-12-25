@@ -180,12 +180,6 @@ impl Client {
     }
     async fn costs(&self, access: &Access, now: i64) -> Result<Vec<costs::Point>> {
         let from = (now.div_euclid(costs::DAY) - 90) * costs::DAY;
-        self.costs_range(access, from, now).await
-    }
-    async fn costs_range(&self, access: &Access, from: i64, now: i64) -> Result<Vec<costs::Point>> {
-        if from >= now || now - from > 366 * costs::DAY {
-            return Err("invalid Platform costs range".into());
-        }
         let mut page: Option<String> = None;
         let mut seen = BTreeSet::new();
         let mut points = Vec::new();
@@ -222,15 +216,32 @@ impl Client {
     }
 }
 
-async fn claim(db: &Database, vault: Vault, account: i64, force: bool) -> Result<Option<Access>> {
+async fn claim(
+    db: &Database,
+    vault: Vault,
+    account: i64,
+    force: bool,
+) -> Result<Option<(Access, bool)>> {
     db.call(move|conn| {
         let now=chrono::Utc::now().timestamp();
         let Some((generation,encrypted))=conn.query_row("SELECT generation,encrypted_admin_key FROM account_platform_credentials WHERE account_id=?1",[account],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).optional()? else{return Ok(None)};
         let admin=String::from_utf8(vault.open_secret(super::aad(account).as_bytes(),&encrypted)?).map_err(|_|"invalid Platform credentials")?;
         let settings=conn.query_row("SELECT project_id,manage_keys FROM platform_settings WHERE account_id=?1",[account],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,bool>(1)?))).optional()?.unwrap_or_default();
         let owner=format!("{:032x}",rand::random::<u128>());
-        let changed=conn.execute("INSERT INTO platform_refresh(account_id,generation,owner,started_at) VALUES(?1,?2,?3,?4) ON CONFLICT(account_id) DO UPDATE SET generation=excluded.generation,owner=excluded.owner,started_at=excluded.started_at,error=NULL WHERE generation!=?2 OR started_at<=?4-?5",params![account,generation,owner,now,if force {60}else{900}])?;
-        Ok((changed==1).then_some(Access{account,generation,owner,admin,project:settings.0,manage_keys:settings.1}))
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let claimed=tx.execute("INSERT INTO platform_refresh(account_id,generation,owner,started_at)
+            VALUES(?1,?2,?3,?4) ON CONFLICT(account_id) DO UPDATE SET
+            generation=?2,owner=?3,started_at=?4,
+            observed_at=CASE WHEN generation=?2 THEN observed_at END,
+            costs_to_utc=CASE WHEN generation=?2 THEN costs_to_utc END,
+            error=CASE WHEN generation=?2 THEN error END
+            WHERE generation!=?2 OR started_at<=?4-CASE WHEN ?5 THEN 60 ELSE 300 END",params![account,generation,owner,now,force])?;
+        if claimed==0 {return Ok(None);}
+        let due=tx.execute("INSERT INTO platform_maintenance(account_id,generation,started_at) VALUES(?1,?2,?3)
+            ON CONFLICT(account_id) DO UPDATE SET generation=?2,started_at=?3
+            WHERE generation!=?2 OR ?4 OR started_at<=?3-900",params![account,generation,now,force])?==1;
+        tx.commit()?;
+        Ok(Some((Access{account,generation,owner,admin,project:settings.0,manage_keys:settings.1},due)))
     }).await
 }
 
@@ -245,7 +256,7 @@ pub(super) async fn refresh(
     account: i64,
     force: bool,
 ) -> Result<()> {
-    let Some(access) = claim(db, vault.clone(), account, force).await? else {
+    let Some((access, maintenance)) = claim(db, vault.clone(), account, force).await? else {
         return Ok(());
     };
     let now = chrono::Utc::now().timestamp();
@@ -277,28 +288,8 @@ pub(super) async fn refresh(
             Ok(())
         })
         .await?;
-        if access.manage_keys {
+        if maintenance && access.manage_keys {
             keys::reconcile(db, &vault, client, &access).await?;
-        }
-        // Separate anchored organization estimate. It must never block key
-        // management or cause a mutation retry when billing data is delayed.
-        let id = access.account;
-        if let Some((epoch, from, generation)) = db
-            .call(move |conn| super::balance::anchor(conn, id))
-            .await?
-        {
-            if generation == access.generation && from < now {
-                if let Ok(points) = client.costs_range(&access, from, now).await {
-                    if let Some((amount, through)) = super::balance::reported(&points, from) {
-                        db.call(move |conn| {
-                            super::balance::save_report(
-                                conn, id, &epoch, generation, amount, through, now,
-                            )
-                        })
-                        .await?;
-                    }
-                }
-            }
         }
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })
@@ -322,8 +313,8 @@ pub(super) async fn refresh(
     let owner = access.owner;
     db.call(move |conn| {
         conn.execute(
-            "UPDATE platform_refresh SET error=?3 WHERE account_id=?1 AND owner=?2",
-            params![a, owner, error],
+            "UPDATE platform_refresh SET error=?3 WHERE account_id=?1 AND owner=?2 AND (?4 OR error IS NULL OR error='unavailable')",
+            params![a, owner, error, maintenance],
         )?;
         Ok(())
     })

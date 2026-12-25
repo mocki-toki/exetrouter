@@ -52,13 +52,12 @@ only as new observations arrive. Rolling windows have fixed durations even
 across DST. Collection still uses the existing roughly 30-second passive worker;
 changing bucket size adds no polls.
 
-Both dashboards add a Platform API line to the same percent-remaining chart.
-It uses the current positive manual balance and ExetRouter's recorded Platform
-request costs, not organization-wide daily costs. The chart reads sparse changes
-in ten-minute UTC buckets, carries earlier spend into older pages, and stops at
-the first unpriced request. A new balance entry restarts the series. The optional
-`platform_balance` in `quota-history --json` requires updated router code (or an
-updated embedded runtime in standalone); older responses still show Codex.
+The Platform API line uses the current cycle's positive allowance and cumulative
+organization Costs. Daily totals take effect at the end of each reported interval,
+rounded down to the chart bucket. The step chart starts at the cycle boundary,
+carries earlier charges into paged views and stops at the last contiguous report.
+It cannot establish intraday spending times. The optional `platform_budget`
+series requires updated router code and does not use local token prices.
 
 ## History-based depletion forecasts
 

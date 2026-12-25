@@ -220,44 +220,79 @@ pub fn history(
 }
 use rusqlite::OptionalExtension;
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Budget {
+    pub cycle_start: i64,
+    pub reset_at: i64,
+    pub initial_usd_nanos: Option<i64>,
+    pub remaining_usd_nanos: Option<i64>,
+    pub spent_usd_nanos: Option<i64>,
+    pub through_utc: Option<i64>,
+    pub stale: bool,
+}
+
 pub fn snapshot(conn: &Connection, account: i64, now: i64) -> Result<Snapshot> {
+    Ok(summary(conn, account, now)?.0)
+}
+
+pub(crate) fn summary(conn: &Connection, account: i64, now: i64) -> Result<(Snapshot, Budget)> {
     let subscription = crate::subscription::snapshot(conn, account)?;
     let day = subscription.as_ref().and_then(|s| s.billing_day);
-    let from = reporting_start(now, day)?;
+    let (from, reset_at) = reporting_window(now, day)?;
     let to: Option<i64> = conn.query_row("SELECT costs_to_utc FROM platform_refresh r JOIN account_platform_credentials c USING(account_id) WHERE r.account_id=?1 AND r.generation=c.generation AND r.observed_at<=?2", params![account,now],|r|r.get(0)).optional()?.flatten();
     let to = to.filter(|to| *to <= now && *to > from).unwrap_or(now);
     let history =
         history(conn, account, from, to, now)?.ok_or("Platform configuration unavailable")?;
     let mut expected = from;
     let mut spent = 0_i64;
+    let mut oldest = now;
     for p in &history.points {
         if p.from_utc != expected {
             break;
         }
         expected = p.to_utc;
+        oldest = oldest.min(p.observed_at);
         spent = spent
             .checked_add(p.usd_nanos)
             .ok_or("Platform cost out of range")?;
     }
     let complete = expected == to && !history.points.is_empty();
-    Ok(Snapshot {
-        from_utc: from,
-        to_utc: to,
-        observed_at: history.points.iter().map(|p| p.observed_at).max(),
-        basis: if day.is_some() {
-            "billing_day_utc"
-        } else {
-            "calendar_month_utc"
-        }
-        .into(),
-        spent_usd_nanos: complete.then_some(spent),
-        budget_cents: subscription.and_then(|s| s.effective_api_budget_cents),
-        complete,
-    })
+    let budget_cents = subscription.and_then(|s| s.effective_api_budget_cents);
+    let initial_usd_nanos = budget_cents.map(|c| c as i64 * 10_000_000);
+    let through_utc = (expected > from).then_some(expected);
+    let spent_usd_nanos = through_utc.map(|_| spent);
+    let budget = Budget {
+        cycle_start: from,
+        reset_at,
+        initial_usd_nanos,
+        remaining_usd_nanos: initial_usd_nanos
+            .zip(spent_usd_nanos)
+            .map(|(limit, used)| (limit - used).max(0)),
+        spent_usd_nanos,
+        through_utc,
+        stale: !complete || now - expected > 600 || now - oldest > 600,
+    };
+    Ok((
+        Snapshot {
+            from_utc: from,
+            to_utc: to,
+            observed_at: history.points.iter().map(|p| p.observed_at).max(),
+            basis: if day.is_some() {
+                "billing_day_utc"
+            } else {
+                "calendar_month_utc"
+            }
+            .into(),
+            spent_usd_nanos: complete.then_some(spent),
+            budget_cents,
+            complete,
+        },
+        budget,
+    ))
 }
 
 /// A reporting convention, not an inferred credit-grant or renewal timestamp.
-fn reporting_start(now: i64, day: Option<u8>) -> Result<i64> {
+pub(crate) fn reporting_window(now: i64, day: Option<u8>) -> Result<(i64, i64)> {
     let date = Utc
         .timestamp_opt(now, 0)
         .single()
@@ -281,15 +316,45 @@ fn reporting_start(now: i64, day: Option<u8>) -> Result<i64> {
     };
     let current = start(date.year(), date.month())?;
     if current <= now {
-        Ok(current)
+        let next = date
+            .checked_add_months(chrono::Months::new(1))
+            .ok_or("invalid Platform reporting window")?;
+        Ok((current, start(next.year(), next.month())?))
     } else {
         let (year, month) = if date.month() == 1 {
             (date.year() - 1, 12)
         } else {
             (date.year(), date.month() - 1)
         };
-        start(year, month)
+        Ok((start(year, month)?, current))
     }
+}
+
+fn dollars(nanos: Option<i64>) -> String {
+    nanos
+        .map(|n| crate::money::usd(n as f64 / 1e9))
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+pub(super) fn render(platform: &serde_json::Value) -> String {
+    let budget = &platform["budget"];
+    if !budget.is_object() {
+        return "Platform API  ·  Unknown".into();
+    }
+    let date = |v: &serde_json::Value| {
+        v.as_i64()
+            .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+            .map(|at| {
+                at.with_timezone(&chrono::Local)
+                    .format("%b %-d, %Y %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "Unknown".into())
+    };
+    format!("Platform API  ·  {} / {} estimated left{}\nOrganization costs: {} · through {}\n{} · resets {}",
+        dollars(budget["remaining_usd_nanos"].as_i64()),dollars(budget["initial_usd_nanos"].as_i64()),
+        if budget["stale"]==true {" · delayed"}else{""},dollars(budget["spent_usd_nanos"].as_i64()),date(&budget["through_utc"]),
+        if platform["costs"]["basis"]=="billing_day_utc" {"Billing cycle"}else{"Calendar month (UTC)"},date(&budget["reset_at"]))
 }
 
 #[cfg(test)]
@@ -394,9 +459,9 @@ mod tests {
             .with_ymd_and_hms(2028, 2, 29, 12, 0, 0)
             .unwrap()
             .timestamp();
-        assert_eq!(reporting_start(now, Some(31)).unwrap(), now - 12 * 3600);
+        assert_eq!(reporting_window(now, Some(31)).unwrap().0, now - 12 * 3600);
         assert_eq!(
-            reporting_start(now, None).unwrap(),
+            reporting_window(now, None).unwrap().0,
             Utc.with_ymd_and_hms(2028, 2, 1, 0, 0, 0)
                 .unwrap()
                 .timestamp()

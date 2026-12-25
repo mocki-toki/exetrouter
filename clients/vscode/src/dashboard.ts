@@ -40,11 +40,8 @@ const finite = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v :
 const percent = (p: number) => `${p.toLocaleString("en", { maximumFractionDigits: 1 })}% left`
 
 function platformMeter(value: unknown): QuotaMeter {
-  const platform = record(value), balance = record(platform.balance), estimate = record(balance.exetrouter)
-  const initial = finite(balance.initial_usd_nanos), spent = finite(estimate.spent_usd_nanos)
-  const unpriced = finite(estimate.unpriced_requests)
-  const partial = estimate.status === "unpriced_requests" && unpriced !== null && unpriced > 0 && initial !== null && spent !== null
-  const left = finite(estimate.remaining_usd_nanos) ?? (partial ? initial - spent : null)
+  const platform = record(value), balance = record(platform.budget)
+  const initial = finite(balance.initial_usd_nanos), left = finite(balance.remaining_usd_nanos)
   const dollars = (nanos: number) => {
     const usd = nanos / 1e9
     return usd.toLocaleString("en", { style: "currency", currency: "USD",
@@ -54,8 +51,9 @@ function platformMeter(value: unknown): QuotaMeter {
   return {
     label: "Platform API",
     remaining: left !== null && initial !== null && initial > 0 ? Math.max(0, Math.min(100, left / initial * 100)) : null,
-    caption: `${left === null ? "Unknown" : dollars(left)}${initial === null ? "" : ` / ${dollars(initial)}`}`,
-    historical: typeof platform.refresh_error === "string",
+    caption: `${platform.budget ? (balance.stale ? "Delayed · " : "Est. ") : ""}${left === null ? "Unknown" : dollars(left)}${initial === null ? "" : ` / ${dollars(initial)}`}` +
+      (platform.budget ? ` · Through ${date(balance.through_utc)} · Resets ${date(balance.reset_at)}` : ""),
+    historical: typeof platform.refresh_error === "string" || balance.stale === true,
   }
 }
 

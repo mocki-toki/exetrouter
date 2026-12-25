@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/019_platform_routes.sql"),
     include_str!("migrations/020_platform_manual_balance.sql"),
     include_str!("migrations/021_routing_resources.sql"),
+    include_str!("migrations/022_platform_poll.sql"),
 ];
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 const QUEUE_CAPACITY: usize = 32;
@@ -157,6 +158,32 @@ impl Database {
 mod tests {
     use super::*;
     use crate::{authenticate, create_token, create_user};
+
+    #[test]
+    fn cycle_budget_migration_removes_manual_state_and_preserves_usage_prices() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        for migration in &MIGRATIONS[..21] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 21).unwrap();
+        let user = create_user(&conn, "fixture").unwrap();
+        let token = create_token(&conn, &[1; 32], user, "fixture", 1)
+            .unwrap()
+            .token
+            .id;
+        conn.execute_batch("INSERT INTO oauth_accounts(account_id,state,encrypted_credentials,expires_at,created_at) VALUES('fixture','active',X'00',9999999999,0);
+            INSERT INTO account_platform_credentials(account_id,encrypted_admin_key,generation,configured_at) VALUES(1,X'00',1,0);
+            INSERT INTO platform_refresh(account_id,generation,owner,started_at) VALUES(1,1,'fixture',100);
+            INSERT INTO account_subscriptions(account_id,billing_day,plan_usd,api_budget_cents) VALUES(1,25,200,12500);
+            INSERT INTO platform_balance_anchors(account_id,epoch,generation,entered_at,initial_usd_nanos,usage_after_id) VALUES(1,'fixture',1,0,100,0);").unwrap();
+        conn.execute("INSERT INTO usage_events(at_utc,user_id,token_id,account_id,api_surface,model,status,upstream_transport) VALUES(1,?1,?2,1,'responses','fixture','completed','platform_http_json')",rusqlite::params![user,token]).unwrap();
+        conn.execute("INSERT INTO platform_request_costs VALUES(1,750)", [])
+            .unwrap();
+        init(&conn).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('platform_balance_anchors','usage_platform_balance')", [], |r| r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT started_at,api_budget_cents,usd_nanos FROM platform_maintenance JOIN account_subscriptions USING(account_id) CROSS JOIN platform_request_costs", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap(),(100,12500,750));
+    }
 
     #[test]
     fn routing_resources_migration_preserves_legacy_policy_and_explicit_selection_on_reupgrade() {
@@ -303,7 +330,7 @@ mod tests {
                 "account_platform_credentials",
                 "platform_working_keys",
                 "platform_routes",
-                "platform_balance_anchors",
+                "platform_maintenance",
                 "platform_request_costs",
             ] {
                 assert_eq!(

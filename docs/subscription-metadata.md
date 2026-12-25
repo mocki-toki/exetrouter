@@ -20,7 +20,7 @@ exr account subscription 1 --billing-day 8 --plan-usd 100
 
 Billing days are 1–31. An omitted field preserves its previous value. An explicit
 API budget override is a nonnegative USD amount with at most two decimals; zero
-is distinct from unknown. Recognized Pro price defaults are $100 and $200. A $20
+is distinct from unknown. Recognized Pro price defaults are $100, $200 and $500. A $20
 subscription price does not imply an API allowance. An allowance is configuration,
 not observed remaining credit, and never enables Platform inference by itself.
 
@@ -47,7 +47,7 @@ Provisioning only encrypts the key locally; it does not contact OpenAI or verify
 the key, organization ownership or available balance. Doctor/Limits return an optional
 `quota_accounts[].platform` status without credentials. Disconnected accounts have
 no Platform UI. An Admin Key alone does not enable API inference or establish a
-balance. Working-key readiness and optional manual-balance estimates are reported
+balance. Working-key readiness and cycle budget estimates are reported
 separately under the [Platform contract](platform-api.md). Removing local
 credentials does not revoke upstream keys.
 Backup verification authenticates these encrypted secrets with the matching
@@ -72,7 +72,7 @@ The approved HTML mockups are design references. Their fabricated balances,
 Platform history and simulated key/action flows are not production observations.
 Schema 18 adds [real daily costs and managed thirty-day working keys](platform-api.md).
 Schema 19 adds reviewed Platform catalog exposure and inference; schema 20 adds
-manual balance reconciliation and independent remaining-funds estimates.
+frozen request prices. Schema 22 removes the former manual reconciliation points.
 Operator-only `platform models ID` inspects availability with the working key
 without inference.
 

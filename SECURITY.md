@@ -23,7 +23,7 @@ Use [GitHub private vulnerability reporting](https://github.com/mocki-toki/exetr
 | Native tools | Fixed account/feature pause metadata and bounded user-scoped search-session HMAC/account bindings; no image bytes, prompts, raw session IDs, queries, reference strings or search results |
 | MCP | No persistent protocol sessions or payloads; authenticated user-scoped session correlations and bounded in-flight cancellation digests/signals in memory only. Same router bearer, account controls and accounting as native operations |
 | Account identity | Operator-owned account metadata and display email extracted from encrypted issuer credentials |
-| Billing metadata | Operator-owned expected billing day, subscription price, API allowance override and optional manual balance reconciliation point. Separate router-token and reported organization-cost estimates are not a live provider balance; no invoices, payment details or web-session credentials |
+| Billing metadata | Operator-owned expected billing day, subscription price and API allowance override. The cycle estimate uses reported organization costs and does not establish a live provider balance; no invoices, payment details or web-session credentials |
 
 ### Logs
 

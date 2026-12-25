@@ -523,7 +523,7 @@ fn retain_detail_history(state: &State, id: i64, next: &mut Value) {
     if !history.is_object()
         || (state.history_period == 0
             && state.history_before.is_none()
-            && !history["platform_balance"].is_object())
+            && !history["platform_budget"].is_object())
     {
         return;
     }
@@ -3912,14 +3912,14 @@ mod tests {
         let mut state = State::default();
         let mut next = serde_json::json!({"quota_accounts":[{"id":1,"observation_key":"current","quota_history":{"from_utc":from,"to_utc":from+7*86400,"interval_seconds":600,"points":[]}}]});
         state.values[OVERVIEW] = Some(next.clone());
-        let history = serde_json::json!({"from_utc":from,"to_utc":from+7*86400,"interval_seconds":600,"points":[],"platform_balance":{"entered_at":from,"initial_usd_nanos":1_000_000_000,"through_bucket":from,"points":[{"hour":from,"remaining_percent":100}]}});
+        let history = serde_json::json!({"from_utc":from,"to_utc":from+7*86400,"interval_seconds":600,"points":[],"platform_budget":{"cycle_start":from,"initial_usd_nanos":1_000_000_000,"through_bucket":from,"points":[{"hour":from,"remaining_percent":100}]}});
         replace_history(&mut state, 1, history.clone()).unwrap();
         retain_detail_history(&state, 1, &mut next);
         assert_eq!(next["quota_accounts"][0]["quota_history"], history);
         next["quota_accounts"][0]["observation_key"] = "replacement".into();
-        next["quota_accounts"][0]["quota_history"]["platform_balance"] = Value::Null;
+        next["quota_accounts"][0]["quota_history"]["platform_budget"] = Value::Null;
         retain_detail_history(&state, 1, &mut next);
-        assert!(next["quota_accounts"][0]["quota_history"]["platform_balance"].is_null());
+        assert!(next["quota_accounts"][0]["quota_history"]["platform_budget"].is_null());
     }
 
     #[test]

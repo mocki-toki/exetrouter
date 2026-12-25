@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.0
+
+- Estimate the remaining Platform budget from organization Costs every five minutes. Start a new cycle on the expected billing day in UTC. Support $100, $200 and $500 defaults and explicit allowance overrides.
+- Show delayed coverage and organization-based history in CLI, TUI, Rune and VS Code. Keep request pricing separate from the budget.
+- Remove `set-balance`, manual reconciliation points, the extra anchored Costs query and the old `balance` JSON object. Update clients together for `platform.budget` and `platform_budget` history.
+- Schema 22 separates key maintenance from billing polls. Review the [upgrade and rollback plan](docs/platform-api.md#schema-22-upgrade-and-rollback) before installation.
+
 ## 0.13.5
 
 - Refresh stale or missing quota for the linked Codex account when a chat returns from Platform to a shared model. The bounded check reads quota without submitting inference or spending a reset credit. Existing context and fallback rules still apply.

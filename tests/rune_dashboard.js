@@ -91,14 +91,25 @@ assert(pill(session).label === "Platform API 98%", "A valid standalone report mu
 fixtures.doctor = doctor;
 const firstWindow = doctor.server.quota_accounts[0].quota.windows[0];
 const originalRemaining = firstWindow.remaining_percent;
-const platformRemaining = platform.balance.exetrouter.remaining_usd_nanos;
+const originalBudget = platform.budget;
+platform.budget = { initial_usd_nanos: 200e9, remaining_usd_nanos: 90e9, stale: false, through_utc: 1798761600, reset_at: 1801440000 };
+await click("Refresh router snapshot");
+assert(pill(session).label === "Platform API 45%" && find(render(), "Est. $90 / $200"));
+platform.budget.stale = true;
+await click("Refresh router snapshot");
+assert(pill(session).label === "Platform API 45% · delayed");
+platform.budget.remaining_usd_nanos = null;
+await click("Refresh router snapshot");
+assert(pill(session).label === "Platform API Unknown");
+platform.budget = originalBudget;
+const platformRemaining = platform.budget.remaining_usd_nanos;
 firstWindow.remaining_percent = 0;
-platform.balance.exetrouter.remaining_usd_nanos = 0;
+platform.budget.remaining_usd_nanos = 0;
 await click("Refresh router snapshot");
 assert(find(render(), "5-hour quota remaining: 0%") && find(render(), "Platform API quota remaining: 0%"));
 assert(pill(session).label === "Platform API 0%");
 firstWindow.remaining_percent = originalRemaining;
-platform.balance.exetrouter.remaining_usd_nanos = platformRemaining;
+platform.budget.remaining_usd_nanos = platformRemaining;
 await click("Refresh router snapshot");
 console.log("PASS Rune Overview: exhausted quota and Platform balance display 0%, not Unknown");
 console.log(
@@ -184,29 +195,25 @@ console.log("PASS Rune Overview: subscription price, billing day, unknown fields
 let originalPlatform = accountFixture.platform;
 accountFixture.platform = {
     refresh_error: "fixture refresh detail",
-    balance: {
-        initial_usd_nanos: 10000000000,
-        exetrouter: { status: "unpriced_requests", unpriced_requests: 2, spent_usd_nanos: 2500000000 },
-        organization: { remaining_usd_nanos: 1000000000 },
-    },
+    budget: { initial_usd_nanos: 10e9, remaining_usd_nanos: 7.5e9, stale: true },
     costs: { spent_usd_nanos: 9000000000 },
     key: { state: "expired" },
 };
 await reloadHistory();
-const platformHelp = "The router could not refresh Platform data. Estimates may be out of date.";
+const platformHelp = "Organization costs through Unknown · resets Unknown";
 const historicalMeter = assert(find(registrations.Dialog.render(view), platformHelp));
-assert(historicalMeter.props.help === platformHelp && find(historicalMeter, "$7.50 / $10"));
+assert(historicalMeter.props.help === platformHelp && find(historicalMeter, "Delayed · $7.50 / $10"));
 assert(find(historicalMeter, "Platform API quota remaining: 75% · historical"));
 assert(!find(render(), "Platform refresh failed"));
 assert(!find(render(), "fixture refresh detail"));
 assert(!find(render(), "Organization costs: $9 · Through Unknown"));
 assert(!find(render(), "Key: expired · Expires Unknown"));
-accountFixture.platform.balance.exetrouter.unpriced_requests = 0;
+accountFixture.platform.budget.remaining_usd_nanos = null;
 await reloadHistory();
-assert(find(render(), "Platform API quota remaining: Unknown · historical") && find(render(), "— / $10"));
+assert(find(render(), "Platform API quota remaining: Unknown · historical") && find(render(), "Delayed · — / $10"));
 accountFixture.platform = originalPlatform;
 await click("Refresh router snapshot");
-const refreshedMeter = assert(find(registrations.Dialog.render(view), "Estimated Platform funds left"));
+const refreshedMeter = registrations.Dialog.render(view);
 assert(find(refreshedMeter, "Platform API quota remaining: 98%") && !find(render(), platformHelp));
 console.log("PASS Rune Overview: Platform marks stale estimates on the meter and recovers in the open dialog");
 await click("Done");
@@ -361,11 +368,11 @@ fetchedHistory.interval_seconds = historyStep;
 fetchedHistory.points[0].hour = historyStart;
 savedHistory.points[0].hour = historyStart;
 savedHistory.points[0].observed_at = NOW + 40;
-let balanceAnchor = accountFixture.platform.balance;
-balanceAnchor.entered_at = historyStart;
-fetchedHistory.platform_balance = {
-    entered_at: historyStart,
-    initial_usd_nanos: balanceAnchor.initial_usd_nanos,
+let cycleBudget = accountFixture.platform.budget;
+cycleBudget.cycle_start = historyStart;
+fetchedHistory.platform_budget = {
+    cycle_start: historyStart,
+    initial_usd_nanos: cycleBudget.initial_usd_nanos,
     through_bucket: historyStart,
     points: [{ hour: historyStart, remaining_percent: 60 }],
 };

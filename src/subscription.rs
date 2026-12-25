@@ -38,6 +38,7 @@ pub fn snapshot(conn: &Connection, account: i64) -> Result<Option<Subscription>>
         s.effective_api_budget_cents = s.api_budget_cents.or(match s.plan_usd {
             Some(100) => Some(10_000),
             Some(200) => Some(20_000),
+            Some(500) => Some(50_000),
             _ => None,
         });
         s
@@ -118,7 +119,12 @@ mod tests {
     fn unknown_is_not_zero_and_plan_allowances_are_not_credit_observations() {
         let db = database();
         assert_eq!(snapshot(&db, 1).unwrap(), None);
-        for (price, allowance) in [(20, None), (100, Some(10_000)), (200, Some(20_000))] {
+        for (price, allowance) in [
+            (20, None),
+            (500, Some(50_000)),
+            (100, Some(10_000)),
+            (200, Some(20_000)),
+        ] {
             let value = set(
                 &db,
                 1,

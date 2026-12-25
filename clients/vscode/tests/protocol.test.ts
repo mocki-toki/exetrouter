@@ -246,21 +246,29 @@ test("all account statuses remain visible, including unknowns and disabled accou
   assert.equal(statusSummary(rows), "3 accounts · 3 states")
 })
 
-test("account quota meters show Platform percentage above the manual dollar estimate", () => {
+test("organization budget takes precedence over legacy token estimates even when delayed", () => {
+  const [row] = accountRows({ schema_version: 1, quota_accounts: [{ platform: {
+    budget: { initial_usd_nanos: 200e9, remaining_usd_nanos: 90e9, stale: true },
+    balance: { initial_usd_nanos: 10e9, exetrouter: { remaining_usd_nanos: 10e9 } },
+  } }] })
+  assert.equal(row.meters?.[0]?.remaining, 45)
+  assert.equal(row.meters?.[0]?.historical, true)
+  assert.match(row.meters?.[0]?.caption ?? "", /Delayed · \$90 \/ \$200/)
+})
+
+test("account quota meters show Platform percentage with the cycle budget", () => {
   const [row] = accountRows({ schema_version: 1, quota_accounts: [{ id: 1,
     quota: { windows: [{ window_minutes: 10080, remaining_percent: 72, status: "current" }] },
-    platform: { balance: { initial_usd_nanos: 86e9,
-      exetrouter: { remaining_usd_nanos: null, spent_usd_nanos: 43e9, unpriced_requests: 1, status: "unpriced_requests" },
-    } },
+    platform: { budget: { initial_usd_nanos: 86e9, remaining_usd_nanos: 43e9 } },
   }] })
   assert.deepEqual(row.meters?.map((m) => [m.label, m.remaining, m.caption]), [
-    ["Weekly", 72, "Resets Unknown"], ["Platform API", 50, "$43 / $86"],
+    ["Weekly", 72, "Resets Unknown"], ["Platform API", 50, "Est. $43 / $86 · Through Unknown · Resets Unknown"],
   ])
   assert.deepEqual(row.children?.at(-1)?.args, [1])
   assert.equal(row.children?.at(-1)?.description, "50% left")
-  assert.equal(row.children?.at(-1)?.detail, "$43 / $86")
+  assert.equal(row.children?.at(-1)?.detail, "Est. $43 / $86 · Through Unknown · Resets Unknown")
   const [unknown] = accountRows({ schema_version: 1, quota_accounts: [{
-    platform: { balance: null, refresh_error: "synthetic private error" },
+    platform: { balance: { initial_usd_nanos: 10e9, exetrouter: { remaining_usd_nanos: 10e9 } }, refresh_error: "synthetic private error" },
   }] })
   assert.equal(unknown.meters?.[0]?.remaining, null)
   assert.equal(unknown.meters?.[0]?.caption, "Unknown")
@@ -286,7 +294,7 @@ test("quota chart uses actual durations and leaves gaps and Platform estimate bo
     { hour: 600, kind: "primary", used_percent: 50, window_minutes: 480 },
     { hour: 600, kind: "secondary", used_percent: 80, window_minutes: 10080 },
     { hour: 1800, kind: "primary", used_percent: 100, window_minutes: 480 },
-  ], platform_balance: { through_bucket: 2400, points: [{ hour: 600, remaining_percent: 99 }, { hour: 1200, remaining_percent: 90 }] } })
+  ], platform_budget: { through_bucket: 2400, points: [{ hour: 600, remaining_percent: 99 }, { hour: 1200, remaining_percent: 90 }] } })
   assert.equal(chart.series[0]?.label, "8-hour window")
   assert.deepEqual(chart.series[0]?.points, [[0, 100, false], [600, 50, false], [1800, 0, true]])
   assert.equal(chart.series[1]?.label, "Weekly")

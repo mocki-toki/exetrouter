@@ -22,7 +22,8 @@ Choosing it explicitly avoids silently modifying an unrelated project. Set
 it never submits inference. Ordinary Doctor/history reads are passive.
 
 Both runtime modes run one bounded Platform maintenance loop. Metadata refreshes
-are coalesced durably and attempted at most once per 15-minute refresh interval;
+are coalesced durably. Organization Costs polls are due every five minutes.
+Working-key maintenance remains on a 15-minute schedule;
 an explicit refresh may run after the one-minute in-flight exclusion. HTTP
 requests have ten-second deadlines, bounded bodies/pagination, no redirects and
 a fixed official API origin. The entire refresh has a 40-second deadline.
@@ -53,10 +54,21 @@ again. Removal deletes cost/working-key state, not upstream resources.
 The current spending summary uses the configured expected billing day at UTC
 midnight, clamped to the last day of short months; without a billing day it uses
 the UTC calendar month. This is an explicit **reporting convention**, not a
-verified invoice, grant, renewal instant or grant expiry. A contiguous observation
-through the requested end is required for a total. Otherwise it stays unknown.
-Observed spending against the configured budget is shown as `$10 / $100`, not a
-claimed free-credit balance. Human dollar displays use `$5k`, `$12.5k`, `$1.2M`;
+verified invoice, grant, renewal instant or grant expiry. The CLI, TUI, Rune and VS Code use `platform.budget`. The cycle starts at
+`cycle_start` and ends at `reset_at`. The estimate is the configured allowance
+minus organization costs since the cycle start, floored at zero. The allowance
+defaults to the price for $100, $200 and $500 plans. Set `--api-budget-usd` on
+the subscription to override it (including zero); `--clear-api-budget` restores
+the default. There is no automatic rollover or detection of purchases, proration,
+payment success or grant expiry. Use the override for a different cycle amount;
+it persists until changed. Usage pricing is independent of this estimate.
+
+Only contiguous daily reports from the cycle start contribute. `through_utc`
+identifies the end of that coverage. A gap, failed refresh or observations over
+ten minutes old mark the estimate delayed. Failed reads leave the previous costs
+intact. With no coverage in the new cycle, spending and remaining funds are
+unknown until the first bucket arrives. The separate `costs` total still requires
+complete coverage through the requested cutoff. Human dollar displays use `$5k`, `$12.5k`, `$1.2M`;
 automation JSON retains numeric amounts. Tiny nonzero prices are not rendered $0.
 
 All available Platform funds may be used, whether granted or purchased. There is
@@ -68,56 +80,9 @@ The operator can inspect organization-wide costs separately. Account details in
 the TUI and Desktop instead show [estimated Platform percent remaining](quota-history.md)
 on the same chart as Codex. Disconnected accounts have no Platform meter or line.
 
-## Manual remaining-funds estimates
-
-The Admin API does not provide a documented remaining-credit balance endpoint.
-An operator can enter the amount currently visible in Platform Billing:
-
-```sh
-exrd admin oauth platform set-balance 1 --usd 75.25
-exrd admin oauth platform status 1 --json
-# Standalone owner:
-exr account platform set-balance 1 --usd 75.25
-```
-
-Each entry **replaces** the previous reconciliation point and restarts both
-estimates. It does not add credits or change the plan reference. There is no
-automatic monthly refill: enter the new actual amount after renewal, top-ups,
-expiry or other balance changes. Zero is valid. The operator/standalone-owner
-commands are local only; the restricted gateway and GUI cannot edit balances.
-
-The Overview meter defaults to **ExetRouter estimated remaining funds**: the
-entered amount minus standard token-cost estimates for Platform requests admitted
-after the entry. Native Codex requests and other accounts are excluded. The entry
-atomically captures a durable usage-event boundary; requests already admitted
-before it remain excluded even if they finish later. Token estimates are exact
-integer nanodollars at the [current Standard prices](usage-pricing.md), including
-cached input and the existing long-context tier. Each new finalized estimate is
-frozen atomically with usage, not repriced on dashboard reads. This is not an
-invoice: external activity, tool/storage fees and service-tier adjustments are
-excluded. When some requests are unpriced (for example, after an interruption),
-the dashboard and human-readable CLI still show the entered amount minus known
-costs. This can overstate remaining funds. Unpriced costs remain unknown in accounting, and the
-complete `remaining_usd_nanos` stays null in JSON; `spent_usd_nanos` contains only
-the known subtotal and `unpriced_requests` reports the number excluded. Negative
-estimates are not clamped or used to stop routing.
-
-The operator's Platform status report additionally shows **Platform organization
-estimated remaining funds**. An independent Costs API query starts at the manual-entry
-timestamp, not at midnight or the subscription billing day. Its returned partial
-boundary buckets are never prorated, and their amounts are not added to the
-ExetRouter estimate. Missing, overlapping or duplicate intervals cannot establish
-a total; a report with contiguous coverage is labeled with its actual through
-time and observation time. Reporting can lag and be revised. Before a usable
-report arrives, this alternative is unknown, not zero spend. The bounded query
-supports up to 366 days since entry; older entries require a new reconciliation
-point for organization reporting.
-
-Both variants are estimates anchored to a manual value, **not a live provider
-balance**. Credential/project configuration changes invalidate the reconciliation
-point until re-entered. Epoch and credential-generation checks prevent delayed
-reads from updating a replacement entry. Read-only status is shared identically
-by remote/standalone CLI, GUI and TUI. No web-session credentials are required.
+Update the router and clients together. The status field is `platform.budget`
+and the history series is `platform_budget`. Clients show unknown when an older
+server lacks cycle data. There is no manual remaining-balance input.
 
 ## Thirty-day working keys
 
@@ -355,6 +320,23 @@ Older native clients cannot display Platform fields, and older servers cannot
 continue Platform-owned opaque sessions. Reconcile the chosen rollback target
 with client-held state before resuming workers; never strip proofs to fake
 portability. Keep the same signing/encryption keys throughout.
+
+## Schema 22 upgrade and rollback
+
+Before upgrading from schema 21, drain writers, verify a private backup and
+restore it on an isolated host with the matching keys. Rehearse startup there.
+Migration 022 permanently removes manual reconciliation points and their usage
+index. It retains subscription overrides and frozen per-request prices. It adds `platform_maintenance`, seeded from the last refresh of
+each account to preserve the key maintenance interval. Check schema 22, foreign
+keys, subscriptions, cost history and working-key status before resuming traffic.
+The Docker updater refuses this schema change; use a reviewed maintenance window.
+Before new writes, rollback can restore the verified schema 21 snapshot and
+matching binaries. After new writes, stop writers, back up current state and
+rehearse a reverse migration on a copy: drop `platform_maintenance`, rerun
+`020_platform_manual_balance.sql` to recreate the empty table and index, then set
+`user_version` to 21 in one transaction. Verify integrity, foreign keys and
+accounting before switching back. Manual points remain empty on this path.
+Keep the latest usage and credential state.
 
 ## Schema 21 upgrade and rollback
 

@@ -88,9 +88,9 @@ module.exports = plugin.defineApp((ctx) => {
                         routing: row.routing,
                         clients: row.clients,
                         forecasts: row.quota_forecast,
-                        balance: row.platform && row.platform.balance,
+                        budget: row.platform && row.platform.budget,
                         platform: row.platform != null,
-                        platformRefreshFailed: row.platform != null && !!row.platform.refresh_error,
+                        platformRefreshFailed: row.platform != null && (!!row.platform.refresh_error || !!row.platform.budget?.stale),
                         reset: row.automatic_reset && row.automatic_reset.status,
                         activation: row.weekly_activation,
                     });

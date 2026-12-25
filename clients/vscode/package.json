@@ -2,7 +2,7 @@
   "name": "exetrouter",
   "displayName": "ExetRouter",
   "description": "ExetRouter models in VS Code Chat and a native account dashboard.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "exetrouter",
   "private": true,
   "license": "MIT",

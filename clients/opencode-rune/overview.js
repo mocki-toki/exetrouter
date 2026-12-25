@@ -36,8 +36,9 @@ function indicator(state, observation, now) {
     const cached = state.stale || !fresh(state.report.checked, now);
     const title = `ExetRouter · ${account.label} · last confirmed account used by this chat`;
     if (observation.resource === "platform") {
-        const amount = account.platformRefreshFailed || cached ? null : platform(account).amount;
-        return { label: `Platform API ${percent(amount, 0)}`, icon: "server", title: `${title} via Platform API` };
+        const amount = cached || (account.platformRefreshFailed && !account.budget?.stale) ? null : platform(account).amount;
+        const delay = amount != null && account.budget?.stale ? " · delayed" : "";
+        return { label: `Platform API ${percent(amount, 0)}${delay}`, icon: "server", title: `${title} via Platform API` };
     }
     const all = windows(account);
     const parts = [all.find((w) => w.window_minutes < 10080), all.find((w) => w.window_minutes === 10080)]
@@ -114,14 +115,15 @@ function quota(env, account, w, state, detail) {
         detail,
     );
 }
-function funds(account, state, detail) {
+function funds(env, account, state, detail) {
+    const b = account.budget;
     return meter(
         {
             ...platform(account),
             historical: state.stale || account.platformRefreshFailed,
-            help: account.platformRefreshFailed
-                ? "The router could not refresh Platform data. Estimates may be out of date."
-                : "Estimated Platform funds left",
+            help: b
+                ? `Organization costs through ${b.through_utc ? env.date(b.through_utc) : "Unknown"} · resets ${b.reset_at ? env.date(b.reset_at) : "Unknown"}`
+                : "Platform budget unavailable",
         },
         detail,
     );
@@ -231,7 +233,7 @@ function accountCard(env, account, state, open) {
                     }),
                 ]),
         ]),
-        account.platform && funds(account, state, false),
+        account.platform && funds(env, account, state, false),
         footer(env, account, state),
     ];
     if (account.refreshFailed)
@@ -357,12 +359,12 @@ function bestHistory(saved, fetched) {
     if (!fetched) return saved;
     if (saved.to_utc < fetched.to_utc || newest(saved) < newest(fetched)) return fetched;
     if (
-        fetched.platform_balance &&
+        fetched.platform_budget &&
         interval(saved) === interval(fetched) &&
         saved.from_utc === fetched.from_utc &&
         saved.to_utc === fetched.to_utc
     ) {
-        return { ...saved, platform_balance: fetched.platform_balance };
+        return { ...saved, platform_budget: fetched.platform_budget };
     }
     return saved;
 }
@@ -394,13 +396,12 @@ function timeline(account, history, period) {
             samples: line.samples,
             stepped: false,
         }));
-    const balance = account.balance,
-        h = history.platform_balance;
+    const balance = account.budget,
+        h = history.platform_budget;
     if (
         h?.points?.length &&
         balance &&
-        balance.exetrouter?.status !== "configuration_changed" &&
-        h.entered_at === balance.entered_at &&
+        h.cycle_start === balance.cycle_start &&
         h.initial_usd_nanos === balance.initial_usd_nanos
     ) {
         const changes = new Map(h.points.map((p) => [p.hour, p.remaining_percent]));
@@ -522,7 +523,7 @@ function accountDialog(ctx, client, snapshot, revision, environment, redraw) {
                 items.push(notice("This account is no longer in the current snapshot.", null, null));
             } else {
                 const meters = windows(a).map((w) => quota(env, a, w, state, true));
-                if (a.platform) meters.push(funds(a, state, true));
+                if (a.platform) meters.push(funds(env, a, state, true));
                 if (meters.length) items.push(ui.col({ w: "full", gap: 12, cols: Math.min(2, meters.length) }, meters));
                 const end = history?.to_utc ?? a.history?.to_utc ?? Math.floor(env.now / 600) * 600 + 600;
                 items.push(
