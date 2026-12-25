@@ -245,13 +245,11 @@ pub(crate) fn summary(conn: &Connection, account: i64, now: i64) -> Result<(Snap
         history(conn, account, from, to, now)?.ok_or("Platform configuration unavailable")?;
     let mut expected = from;
     let mut spent = 0_i64;
-    let mut oldest = now;
     for p in &history.points {
         if p.from_utc != expected {
             break;
         }
         expected = p.to_utc;
-        oldest = oldest.min(p.observed_at);
         spent = spent
             .checked_add(p.usd_nanos)
             .ok_or("Platform cost out of range")?;
@@ -270,7 +268,11 @@ pub(crate) fn summary(conn: &Connection, account: i64, now: i64) -> Result<(Snap
             .map(|(limit, used)| (limit - used).max(0)),
         spent_usd_nanos,
         through_utc,
-        stale: !complete || now - expected > 600 || now - oldest > 600,
+        // Costs are published in daily UTC buckets. A successful refresh whose
+        // coverage ends at the last published boundary is current router data;
+        // the provider's publication lag is represented by `through_utc`.
+        // Request failures are applied by platform::snapshot via refresh_error.
+        stale: false,
     };
     Ok((
         Snapshot {

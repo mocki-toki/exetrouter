@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.2
+
+- Do not mark Platform budgets stale solely because OpenAI has not published the current UTC daily Costs bucket. Failed refreshes remain visibly delayed.
+
 ## 0.14.1
 
 - Restore OpenCode subscription failover after portable summary compaction. The server plugin sends replay headers only for active checkpoint rebuilds. Update `clients/opencode-desktop` from this tag for the fix (#27).
