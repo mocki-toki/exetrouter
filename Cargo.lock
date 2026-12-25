@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "exetrouter"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "axum",
  "base64",

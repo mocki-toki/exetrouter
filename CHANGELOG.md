@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.3
+
+- Correct the Platform delayed-Costs regression test and keep successful daily coverage current.
+
 ## 0.14.2
 
 - Do not mark Platform budgets stale solely because OpenAI has not published the current UTC daily Costs bucket. Failed refreshes remain visibly delayed.

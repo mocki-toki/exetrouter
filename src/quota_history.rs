@@ -211,7 +211,7 @@ mod tests {
         let report = crate::platform::costs::summary(&conn, 1, now).unwrap().1;
         assert_eq!(report.remaining_usd_nanos, Some(100 * NANOS));
         assert_eq!(report.through_utc, Some(start + 2 * DAY));
-        assert!(report.stale);
+        assert!(!report.stale);
         assert_eq!(report.reset_at, start + 31 * DAY);
         let reset = crate::platform::costs::summary(&conn, 1, report.reset_at)
             .unwrap()
