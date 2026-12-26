@@ -642,20 +642,6 @@ async fn authorize(
         .await
     {
         Ok(Some((user_id, token_id))) => {
-            if matches!(
-                request.uri().path(),
-                "/mcp"
-                    | "/v1/images/generations"
-                    | "/v1/images/edits"
-                    | "/v1/alpha/search"
-                    | "/v1/embeddings"
-            ) {
-                match transport::guard::enabled(&state, user_id, &token_id).await {
-                    Ok(false) => {}
-                    Ok(true) => return transport::guard::Failure::Unsupported.response(),
-                    Err(_) => return transport::guard::Failure::Unknown.response(),
-                }
-            }
             let cache_hint = [
                 "session_id",
                 "session-id",

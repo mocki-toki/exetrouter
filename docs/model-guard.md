@@ -61,9 +61,11 @@ server after changing the map. Standalone uses the defaults.
 }
 ```
 
-Only mapped text generation routes (Responses including compaction, and Chat)
-can pass verification. Unmapped models, auxiliary calls using such models,
-embeddings, native images, search and MCP are blocked for guarded tokens.
+With a configured map, only listed text generation models (Responses including
+compaction, and Chat) require verification. Unlisted models and auxiliary calls
+pass through without probes or a required session ID. An identified terminated
+conversation remains denied across model switches. Embeddings, native images,
+search and MCP are outside the guard.
 Model discovery remains available. Test each new mapping against independent
 samples before relying on it.
 

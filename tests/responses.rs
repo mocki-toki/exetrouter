@@ -1066,8 +1066,11 @@ async fn safety_buffering_is_passive_and_scoped_to_one_usage_event() {
 #[tokio::test]
 async fn model_guard_inherits_server_policy_and_can_override_it_off() {
     let mut f = Fixture::start(false).await;
+    f.first_profile(&["gpt-6.3-astra"], "");
     f.restart_with_guard(true).await;
-    assert_eq!(f.post(request()).await.status(), 403);
+    let mut body = request();
+    body["model"] = json!("gpt-6.3-astra");
+    assert_eq!(f.post(body.clone()).await.status(), 403);
     for (enabled, status) in [(Some(false), 200), (None, 403)] {
         let id = f.token_id.clone();
         f.db.call(move |conn| {
@@ -1080,14 +1083,14 @@ async fn model_guard_inherits_server_policy_and_can_override_it_off() {
         })
         .await
         .unwrap();
-        assert_eq!(f.post(request()).await.status(), status);
+        assert_eq!(f.post(body.clone()).await.status(), status);
     }
     assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
     f.stop().await;
 }
 
 #[tokio::test]
-async fn model_guard_requires_identity_and_fails_closed_on_existing_ws() {
+async fn model_guard_only_requires_identity_for_mapped_models() {
     let f = Fixture::start(false).await;
     let mut ws = f.ws().await;
     let id = f.token_id.clone();
@@ -1104,29 +1107,25 @@ async fn model_guard_requires_identity_and_fails_closed_on_existing_ws() {
     })
     .await
     .unwrap();
-    let denied = f.post(request()).await;
-    assert_eq!(denied.status(), 403);
-    assert_eq!(denied.headers()["x-should-retry"], "false");
-    assert_eq!(
-        denied.json::<Value>().await.unwrap()["error"]["code"],
-        "model_guard_session_required"
-    );
+    assert_eq!(f.post(request()).await.status(), 200);
     let mut body = request();
     body["prompt_cache_key"] = json!("guard-test");
-    assert_eq!(f.compact(body.clone()).await.status(), 403);
+    assert_eq!(f.compact(body.clone()).await.status(), 200);
     body["type"] = json!("response.create");
     ws.send(Message::Text(body.to_string().into()))
         .await
         .unwrap();
-    let event: Value =
-        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-    assert_eq!(event["error"]["code"], "model_verification_unavailable");
-    assert_eq!(event["error"]["retryable"], false);
-    assert!(
-        matches!(ws.next().await.unwrap().unwrap(),Message::Close(Some(frame)) if u16::from(frame.code)==1008)
+    assert_eq!(terminal(&mut ws).await["type"], "response.completed");
+    let mut mapped = request();
+    mapped["model"] = json!("gpt-6.3-astra");
+    let denied = f.post(mapped).await;
+    assert_eq!(denied.status(), 403);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["error"]["code"],
+        "model_guard_session_required"
     );
-    assert!(f.rows().await.is_empty());
-    assert!(f.mock.requests.lock().unwrap().is_empty());
+    ws.close(None).await.unwrap();
+    assert!(f.rows().await.iter().all(|r| r["surface"] != "model_guard"));
     f.stop().await;
 }
 

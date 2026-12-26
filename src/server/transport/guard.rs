@@ -172,6 +172,7 @@ fn digest(key: &[u8], user: i64, hint: &str) -> SessionId {
 #[derive(Clone, Default)]
 pub(super) struct Session {
     pub(super) id: Option<SessionId>,
+    bound: Option<SessionId>,
     signal: Arc<CancellationToken>,
     membership: Option<(Flight, Arc<Member>)>,
 }
@@ -205,7 +206,14 @@ impl Session {
             })
             .or(identity.cache_hint.as_deref())
             .or_else(|| body.get("prompt_cache_key").and_then(Value::as_str));
-        let bound = previous.and_then(|s| s.id);
+        let models = &state.guard.policy.models;
+        let mapped = models.contains_key(model);
+        let bound = previous.and_then(|s| s.bound);
+        // Unmapped turns need no verification identity. Honor an existing
+        // conversation termination even when switching to another model.
+        if !mapped && !models.is_empty() && hint.is_none() && bound.is_none() {
+            return Ok(Self::default());
+        }
         let id = match hint {
             Some(h)
                 if !h.trim().is_empty() && h.len() <= 256 && !h.chars().any(char::is_control) =>
@@ -227,11 +235,12 @@ impl Session {
         if dead || signal.is_cancelled() {
             return Err(Failure::Terminated);
         }
-        if !state.guard.policy.models.contains_key(model) {
+        if models.is_empty() {
             return Err(Failure::Unsupported);
         }
         Ok(Self {
-            id: Some(id),
+            id: mapped.then_some(id),
+            bound: Some(id),
             signal,
             ..Default::default()
         })
