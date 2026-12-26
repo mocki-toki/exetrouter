@@ -503,10 +503,19 @@ async fn process_control(
             generations: state.generation_slots.snapshot(user_id),
             websockets: state.websocket_slots.snapshot(user_id),
         };
+        let app = state.clone();
         let mut report = state
             .db
             .call(move |conn| {
-                crate::doctor::snapshot(conn, configured, limits, chrono::Utc::now().timestamp())
+                let now = chrono::Utc::now().timestamp();
+                let mut report = crate::doctor::snapshot(conn, configured, limits, now)?;
+                crate::model_guard::annotate(
+                    conn,
+                    &app.guard.policy,
+                    &mut report.quota_accounts,
+                    now,
+                )?;
+                Ok(report)
             })
             .await
             .map_err(|_| invalid("storage_unavailable", "server diagnostics unavailable"))?;

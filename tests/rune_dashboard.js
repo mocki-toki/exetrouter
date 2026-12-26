@@ -177,6 +177,26 @@ async function reloadHistory() {
     await click("View Synthetic account details");
 }
 let originalSubscription = accountFixture.subscription;
+accountFixture.model_guard = {
+    spent_percent: 0.7,
+    budget_percent: 2,
+    models: [
+        { model: "target", status: "downgraded", expires_at: NOW + 720, observed_at: NOW - 180,
+          predicted_model: "fallback", confidence: 0.9999, investigated: 2, terminated: 1, verified: 1, inconclusive: 0 },
+        { model: "expired", status: "verified", expires_at: NOW - 1 },
+    ],
+};
+await click("Done");
+await click("Refresh router snapshot");
+assert(find(render(), "Downgraded · 12m"));
+await click("View Synthetic account details");
+assert(find(render(), "Model guard") && find(render(), "fallback") && find(render(), "99.99%"));
+assert(find(render(), "Terminated") && find(render(), "Estimated weekly probes: 0.70% / 2.00%"));
+assert(!find(render(), "expired · Codex"));
+accountFixture.model_guard.models[0].expires_at = NOW - 1;
+await reloadHistory();
+assert(find(render(), "Downgraded · recheck due"));
+delete accountFixture.model_guard;
 accountFixture.subscription = { plan_usd: 100, billing_day: 31 };
 await reloadHistory();
 assert(find(render(), "Subscription & billing"));

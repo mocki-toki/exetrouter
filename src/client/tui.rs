@@ -1988,6 +1988,24 @@ fn overview(frame: &mut Frame<'_>, area: Rect, state: &State, value: &Value) {
         ))];
         let mut metadata = Vec::new();
         let routing = render::account_routing(&account);
+        let now = chrono::Utc::now().timestamp();
+        if let Some((m, status)) = account["model_guard"]["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|m| render::guard_status(m, now).map(|status| (m, status)))
+        {
+            let color = match m["status"].as_str() {
+                Some("downgraded") => Color::Rgb(223, 150, 144),
+                Some("verified") => Color::Rgb(145, 188, 145),
+                Some("inconclusive") => Color::Rgb(217, 181, 114),
+                _ => palette::ACCENT,
+            };
+            label.push(Span::styled(
+                format!(" · {status}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        }
         if let Some(plan) = render::subscription_plan(&account) {
             label.push(Span::styled(
                 format!(" · {plan}"),
@@ -5218,6 +5236,32 @@ mod tests {
         state.values[MODELS] = Some(serde_json::json!({"data":[]}));
         select_item(&mut state, true, 10, 66);
         assert_eq!(selected_model_id(&state), None);
+    }
+    #[test]
+    fn model_guard_status_survives_cooldown_but_verified_expires() {
+        let now = chrono::Utc::now().timestamp();
+        let mut state = State::default();
+        state.values[OVERVIEW] = Some(
+            serde_json::json!({"quota_accounts":[{"id":1,"label":"Fixture","quota":{"windows":[]},"model_guard":{"spent_percent":0.7,"budget_percent":2,"models":[{"model":"target","status":"downgraded","predicted_model":"fallback","confidence":0.9999,"observed_at":now-901,"expires_at":now-1,"investigated":2,"terminated":1,"verified":1,"inconclusive":0},{"model":"expired","status":"verified","expires_at":now-1}]}}]}),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        terminal
+            .draw(|f| render(f, &state, &Connection::default(), false))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(text.contains("Downgraded · recheck due"));
+        let details = account_detail_text(&state, 1);
+        assert!(
+            details.contains("fallback · 99.99%")
+                && details.contains("Terminated: 1")
+                && !details.contains("expired")
+        );
     }
     #[test]
     fn best_clients_and_scrollable_account_details_are_visible() {

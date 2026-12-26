@@ -641,6 +641,21 @@ fn routing_current(account: &Value, now: i64) -> bool {
             .is_none_or(|at| now < at)
 }
 
+pub(super) fn guard_status(model: &Value, now: i64) -> Option<String> {
+    let left = model["expires_at"].as_i64()?.saturating_sub(now);
+    Some(match model["status"].as_str()? {
+        "downgraded" if left > 0 => format!("Downgraded · {}m", (left + 59) / 60),
+        "downgraded" => "Downgraded · recheck due".into(),
+        "recovering" if left > 0 => "Recovering".into(),
+        "recovering" => "Downgraded · refresh".into(),
+        _ if left <= 0 => return None,
+        "checking" => "Checking".into(),
+        "inconclusive" => "Inconclusive".into(),
+        "verified" => "Verified".into(),
+        _ => return None,
+    })
+}
+
 pub(super) fn account_details(account: &Value, now: i64) -> String {
     let mut text = String::new();
     let billing = &account["subscription"];
@@ -655,6 +670,53 @@ pub(super) fn account_details(account: &Value, now: i64) -> String {
         text.push_str(&format!(
             "Subscription & billing\nSubscription price: {price}\nBilling day: {day}\n\n"
         ));
+    }
+    let guard = &account["model_guard"];
+    let mut details = String::new();
+    for m in guard["models"].as_array().into_iter().flatten() {
+        let Some(status) = guard_status(m, now) else {
+            continue;
+        };
+        let name = safe(m["model"].as_str().unwrap_or("Unknown"));
+        let route = if m["platform"] == true {
+            "Platform"
+        } else {
+            "Codex"
+        };
+        details.push_str(&format!("{name} · {route} · {status}\n"));
+        if let (Some(predicted), Some(confidence)) =
+            (m["predicted_model"].as_str(), m["confidence"].as_f64())
+        {
+            details.push_str(&format!(
+                "Detected: {} · {:.2}%\n",
+                safe(predicted),
+                confidence * 100.0
+            ));
+        }
+        let when = if m["status"] == "checking" {
+            "Started"
+        } else {
+            "Observed"
+        };
+        details.push_str(&format!("{when}: {}\n", date(&m["observed_at"])));
+        if m["status"] == "downgraded" || m["status"] == "recovering" {
+            details.push_str(&format!(
+                "Investigated: {} · Verified: {}\nTerminated: {} · Inconclusive: {}\n",
+                m["investigated"], m["verified"], m["terminated"], m["inconclusive"]
+            ));
+        }
+    }
+    if !details.is_empty() {
+        text.push_str(&format!("Model guard\n{details}"));
+        if let (Some(spent), Some(limit)) = (
+            guard["spent_percent"].as_f64(),
+            guard["budget_percent"].as_f64(),
+        ) {
+            text.push_str(&format!(
+                "Estimated weekly probes: {spent:.2}% / {limit:.2}%\n"
+            ));
+        }
+        text.push('\n');
     }
     let Some(count) = account["clients"]["count"].as_u64() else {
         text.push_str("Client activity unavailable on this server.");

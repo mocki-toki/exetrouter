@@ -190,6 +190,24 @@ and timestamp are retained. All guarded tokens of that user share the denial,
 including rotated credentials. Turning verification off bypasses enforcement
 without deleting the record. Other conversations and users are independent.
 
+## Subscription status
+
+In the TUI and Rune dashboard, Overview shows the highest-priority current
+guard status beside each subscription: **Downgraded**, **Recovering**,
+**Inconclusive**, **Checking**, then **Verified**. The downgrade countdown
+is time until a recheck is eligible, not a promise of recovery. The warning
+stays visible when a recheck is due. Expired routine observations and accounts
+without observations have no badge. Best describes general routing, not
+eligibility for every guarded model.
+
+Open Account details → Model guard for each model and route, the detector's
+prediction and confidence when available, observation time, and estimated
+weekly probe spend versus the configured limit. An active incident shows the
+latest completed investigation outcome per conversation across the subscription.
+Retries do not double-count a conversation. During recovery the original
+downgrade evidence stays visible. Refreshing this view uses stored observations
+and does not schedule probes.
+
 ## Comparing account and session checks
 
 `model_guard_checks` retains one row per round across restarts, recovery and

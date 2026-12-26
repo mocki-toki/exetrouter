@@ -17,7 +17,7 @@ use monitor::{Flight, Member};
 
 #[derive(Default)]
 pub(in crate::server) struct Registry {
-    policy: ModelGuard,
+    pub(in crate::server) policy: ModelGuard,
     sessions: Mutex<HashMap<SessionId, Weak<CancellationToken>>>,
     routes: Mutex<HashMap<Route, Flight>>,
 }

@@ -38,7 +38,7 @@ fn current(conn: &Connection, id: i64, generation: i64) -> Result<bool> {
 
 // Price completed probes from the existing usage ledger. Reserve a triple for
 // every outstanding round, even across a restart. Missing counters never cost zero.
-fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Result<bool> {
+fn spending(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Result<(f64, f64)> {
     let (plan, start): (f64, i64) = conn.query_row(
         "SELECT
         coalesce((SELECT plan_usd FROM account_subscriptions WHERE account_id=?1),20),
@@ -48,10 +48,6 @@ fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> 
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let capacity = policy.weekly_capacity_usd.unwrap_or(plan * 5.0);
-    let budget = capacity * policy.weekly_budget_percent / 100.0;
-    let reserved:i64=conn.query_row("SELECT (SELECT count(*) FROM model_guard_observations WHERE account_id=?1 AND checking_until>?2)
-        +(SELECT count(*) FROM model_guard_sessions s JOIN model_guard_observations o USING(profile,resource_id)
-        WHERE o.account_id=?1 AND s.verdict='pending' AND s.expires_at>?2)",params![parent,now],|r|r.get(0))?;
     // Each synthetic prompt is short. Never apply the long-context rate to the
     // sum of an entire week's prompts. Prefer finalized Platform ledger prices.
     let spent: f64 = conn.query_row(
@@ -64,7 +60,101 @@ fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> 
         params![parent, start],
         |r| r.get(0),
     )?;
+    Ok((spent, capacity))
+}
+fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Result<bool> {
+    let (spent, capacity) = spending(conn, parent, policy, now)?;
+    let budget = capacity * policy.weekly_budget_percent / 100.0;
+    let reserved:i64=conn.query_row("SELECT (SELECT count(*) FROM model_guard_observations WHERE account_id=?1 AND checking_until>?2)
+        +(SELECT count(*) FROM model_guard_sessions s JOIN model_guard_observations o USING(profile,resource_id)
+        WHERE o.account_id=?1 AND s.verdict='pending' AND s.expires_at>?2)",params![parent,now],|r|r.get(0))?;
     Ok(spent + (reserved + 1) as f64 * 0.12 <= budget)
+}
+
+// Only current observations are displayed. An incident outlives its cooldown:
+// while recovering, keep the original detector evidence and investigation counts.
+pub(crate) fn annotate(
+    conn: &Connection,
+    policy: &ModelGuard,
+    accounts: &mut [crate::doctor::AccountQuota],
+    now: i64,
+) -> Result<()> {
+    use crate::doctor::{GuardModel, GuardReport};
+    if policy.models.is_empty() {
+        return Ok(());
+    }
+    let mut stmt=conn.prepare("SELECT o.account_id,o.resource_id,o.generation,o.model,o.incident,o.checking_until,o.expires_at,
+        c.predicted_model,c.confidence,c.started_at,c.finished_at,c.verdict
+        FROM model_guard_observations o JOIN model_guard_checks c ON c.id=coalesce(o.incident,o.request_order)
+        WHERE o.incident IS NOT NULL OR o.checking_until>?1 OR o.expires_at>?1 ORDER BY o.model,o.resource_id")?;
+    let mut counts=conn.prepare("WITH latest AS (
+        SELECT session_digest,max(id) id FROM model_guard_checks WHERE parent_check_id=?1 AND trigger='investigation' AND applied=1 GROUP BY session_digest)
+        SELECT count(*),count(*) FILTER(WHERE verdict='verified'),count(*) FILTER(WHERE verdict='downgrade'),count(*) FILTER(WHERE verdict='unknown')
+        FROM latest JOIN model_guard_checks USING(id)")?;
+    let mut rows = stmt.query([now])?;
+    while let Some(row) = rows.next()? {
+        let parent: i64 = row.get(0)?;
+        let resource: i64 = row.get(1)?;
+        let model: String = row.get(3)?;
+        if !policy.models.contains_key(&model) || !current(conn, resource, row.get(2)?)? {
+            continue;
+        }
+        let Some(account) = accounts.iter_mut().find(|a| a.id == parent) else {
+            continue;
+        };
+        let incident: Option<i64> = row.get(4)?;
+        let checking = row.get::<_, i64>(5)? > now
+            && (incident.is_some() || row.get::<_, Option<i64>>(10)?.is_none());
+        let status = match (incident.is_some(), checking) {
+            (true, true) => "recovering",
+            (true, false) => "downgraded",
+            (false, true) => "checking",
+            _ if row.get::<_, Option<String>>(11)?.as_deref() == Some("verified") => "verified",
+            _ => "inconclusive",
+        };
+        let (investigated, verified, terminated, inconclusive) = if let Some(id) = incident {
+            counts.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        } else {
+            (0, 0, 0, 0)
+        };
+        if account.model_guard.is_none() {
+            let (spent, capacity) = spending(conn, parent, policy, now)?;
+            account.model_guard = Some(GuardReport {
+                models: vec![],
+                spent_percent: 100.0 * spent / capacity,
+                budget_percent: policy.weekly_budget_percent,
+            });
+        }
+        let guard = account
+            .model_guard
+            .as_mut()
+            .expect("initialized guard summary");
+        guard.models.push(GuardModel {
+            model,
+            platform: resource < 0,
+            status: status.into(),
+            predicted_model: row.get(7)?,
+            confidence: row.get(8)?,
+            observed_at: row.get::<_, Option<i64>>(10)?.unwrap_or(row.get(9)?),
+            expires_at: if checking { row.get(5)? } else { row.get(6)? },
+            investigated,
+            verified,
+            terminated,
+            inconclusive,
+        });
+    }
+    for account in accounts {
+        if let Some(report) = &mut account.model_guard {
+            report.models.sort_by_key(|m| match m.status.as_str() {
+                "downgraded" => 0,
+                "recovering" => 1,
+                "inconclusive" => 2,
+                "checking" => 3,
+                _ => 4,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -314,6 +404,59 @@ mod tests {
             },
             ModelGuard::default(),
         )
+    }
+    #[test]
+    fn model_guard_report_keeps_incident_evidence_until_positive_recovery() {
+        let (mut db, r, mut p) = fixture();
+        p.models.insert(
+            r.model.clone(),
+            crate::server_config::ModelRule {
+                downgrades: vec!["other".into()],
+            },
+        );
+        let snapshot = |db: &Connection, now| {
+            let mut rows = crate::doctor::snapshot(db, true, crate::server::local_limits(1), now)
+                .unwrap()
+                .quota_accounts;
+            annotate(db, &p, &mut rows, now).unwrap();
+            serde_json::to_value(rows.remove(0).model_guard).unwrap()
+        };
+        let Monitor(order) = admit(&mut db, &r, PROFILE, Some(CHAT), &p, 100).unwrap() else {
+            panic!()
+        };
+        assert_eq!(snapshot(&db, 100)["models"][0]["status"], "checking");
+        finish(
+            &mut db,
+            &r,
+            order,
+            Score {
+                verdict: Verdict::Downgrade,
+                prediction: Some("other".into()),
+                confidence: Some(0.999),
+            },
+            &[CHAT, [4; 32]],
+            &p,
+            101,
+        )
+        .unwrap();
+        for (id, verdict) in [(CHAT, Verdict::Downgrade), ([4; 32], Verdict::Verified)] {
+            let ticket = claim(&mut db, order, id, &p, 102).unwrap().unwrap();
+            resolve(&mut db, ticket, id, verdict, &p, 103).unwrap();
+        }
+        let m = &snapshot(&db, 1001)["models"][0];
+        assert_eq!(m["status"], "downgraded");
+        assert_eq!(m["terminated"], 1);
+        assert_eq!(m["verified"], 1);
+        assert_eq!(m["investigated"], 2);
+        let Recover(retry) = admit(&mut db, &r, PROFILE, None, &p, 1001).unwrap() else {
+            panic!()
+        };
+        assert_eq!(snapshot(&db, 1001)["models"][0]["status"], "recovering");
+        finish(&mut db, &r, retry, Verdict::Unknown, &[], &p, 1002).unwrap();
+        assert_eq!(snapshot(&db, 1003)["models"][0]["predicted_model"], "other");
+        db.execute("UPDATE oauth_accounts SET generation=1", [])
+            .unwrap();
+        assert!(snapshot(&db, 1004).is_null());
     }
     #[test]
     fn only_a_current_session_result_can_terminate() {
