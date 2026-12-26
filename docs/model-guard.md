@@ -81,7 +81,17 @@ resource, without user context, tools, continuation or replay state. Concurrent
 checks share results for the same resource, credential generation, model,
 service tier, effort and Lite setting. Recheck on route changes or after five
 minutes or 25 verified admissions, whichever comes first. Negative results
-last five minutes, inconclusive results 30 seconds. Caches are process local.
+last five minutes, inconclusive results 30 seconds. SQLite preserves verdicts,
+usage counts and expiry across restarts. Only in-flight coordination and live
+stream cancellation are process local. A credential generation or model rule
+change makes the previous observation ineligible. Expiry triggers no idle work.
+
+A fresh confirmed downgrade terminates the requesting session without retry.
+New guarded requests skip known downgraded routes for that profile. An eligible
+alternative must pass its own verification. If no safe route is available or
+the conversation is pinned, refuse the request without terminating a second
+session based on the cached verdict. Account health and unguarded traffic
+are unaffected by the classification.
 If a successful Codex HTTP response loses a previously observed
 `x-codex-safety-buffering-enabled: true` header, expire that positive result
 for the next check. This hint alone never verifies or terminates a session.
@@ -126,13 +136,15 @@ without deleting the record. Other conversations and users are independent.
 Stop writers, take and verify a private snapshot with the old binary and
 retain the original binaries, keys and configuration. Upgrade all writers
 together. Migration 023 adds nullable `access_tokens.model_guard` and the
-`terminated_sessions` table. Existing tokens inherit the server setting. Verify
+`terminated_sessions` and `model_guard_observations` tables. Existing tokens
+inherit the server setting. Verify
 `PRAGMA user_version` (23), integrity and foreign keys before reopening traffic.
 For rollback before accepting writes, restore the verified pre-upgrade snapshot
 and matching binaries and configuration. After new writes, do not restore a
 stale snapshot: stop writers and review a schema downgrade offline. Back up
 schema 23 and record the token overrides before dropping the `model_guard`
-column. Retain `terminated_sessions` for re-upgrade. Verify integrity and foreign
+column. Retain `terminated_sessions` for re-upgrade and discard temporary
+`model_guard_observations` before downgrading. Verify integrity and foreign
 keys before setting `user_version=22`. Remove the `model_guard` configuration.
 Schema 22 cannot enforce guard policy; keep affected tokens out of service.
 Reapply overrides on re-upgrade before reopening traffic.

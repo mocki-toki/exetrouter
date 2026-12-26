@@ -4,14 +4,15 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock, Weak},
+    sync::{Mutex, Weak},
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::server_config::{ModelGuard, ModelRule};
+use crate::server_config::ModelGuard;
 type SessionId = [u8; 32];
-const MODEL_FALLBACK_DETECTED: &str = "model_fallback_detected";
-type Flight = Arc<tokio::sync::Mutex<Option<Sample>>>;
+
+type Flight = Arc<tokio::sync::Mutex<()>>;
+use crate::model_guard::{self as observations, Route, Verdict, MODEL_FALLBACK_DETECTED};
 
 #[derive(Default)]
 pub(in crate::server) struct Registry {
@@ -20,43 +21,47 @@ pub(in crate::server) struct Registry {
     routes: Mutex<HashMap<Route, Flight>>,
 }
 
-#[derive(Hash, PartialEq, Eq, Clone)]
-struct Route {
-    model: String,
-    resource: i64,
-    generation: i64,
-    tier: Option<String>,
-    effort: Option<String>,
-    lite: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-    Verified,
-    Downgrade,
-    Unknown,
-}
-
-struct Sample {
-    at: Instant,
-    verdict: Verdict,
-    uses: u8,
-    buffering_seen: bool,
-}
-impl Sample {
-    fn take(&mut self) -> Option<Verdict> {
-        let ttl = if self.verdict == Verdict::Unknown {
-            30
-        } else {
-            300
+impl Route {
+    fn new(
+        identity: &Identity,
+        payload: &Value,
+        resource: i64,
+        generation: i64,
+    ) -> std::result::Result<Self, Failure> {
+        let option = |value: &Value| match value {
+            Value::Null => Ok(None),
+            Value::String(s)
+                if s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+            {
+                Ok(Some(s.clone()))
+            }
+            _ => Err(Failure::Unknown),
         };
-        if self.at.elapsed() >= Duration::from_secs(ttl) || self.uses >= 25 {
-            return None;
-        }
-        if self.verdict == Verdict::Verified {
-            self.uses += 1;
-        }
-        Some(self.verdict)
+        Ok(Self {
+            model: payload["model"]
+                .as_str()
+                .ok_or(Failure::Unknown)?
+                .to_owned(),
+            resource,
+            generation,
+            tier: option(&payload["service_tier"])?,
+            effort: option(&payload["reasoning"]["effort"])?,
+            lite: lite_mode(identity).map_err(|_| Failure::Unknown)?,
+        })
+    }
+    fn profile(&self, policy: &ModelGuard) -> std::result::Result<[u8; 32], Failure> {
+        let rule = policy.models.get(&self.model).ok_or(Failure::Unsupported)?;
+        // Change the version when changing detector data or classification thresholds.
+        let bytes = serde_json::to_vec(&(
+            "dubias-v1",
+            &self.model,
+            rule,
+            &self.tier,
+            &self.effort,
+            self.lite,
+        ))
+        .map_err(|_| Failure::Unknown)?;
+        Ok(Sha256::digest(bytes).into())
     }
 }
 
@@ -70,13 +75,10 @@ impl Registry {
     fn flight(&self, key: Route) -> Option<Flight> {
         let mut routes = self.routes.lock().ok()?;
         if routes.len() >= 256 && !routes.contains_key(&key) {
-            let oldest = routes
-                .iter()
-                .filter(|(_, v)| Arc::strong_count(v) == 1)
-                .min_by_key(|(_, v)| v.try_lock().ok().and_then(|s| s.as_ref().map(|s| s.at)))?
-                .0
-                .clone();
-            routes.remove(&oldest);
+            routes.retain(|_, flight| Arc::strong_count(flight) > 1);
+            if routes.len() >= 256 {
+                return None;
+            }
         }
         Some(routes.entry(key).or_default().clone())
     }
@@ -166,14 +168,7 @@ pub(in crate::server) async fn enabled(state: &AppState, user: i64, token: &str)
     let default = state.guard.policy.default;
     state
         .db
-        .call(move |conn| {
-            Ok(conn.query_row(
-                "SELECT coalesce(model_guard,?3) FROM access_tokens WHERE user_id=?1 AND id=?2
-             AND disabled=0 AND revoked_at IS NULL AND expires_at>unixepoch()",
-                rusqlite::params![user, token, default],
-                |row| row.get(0),
-            )?)
-        })
+        .call(move |conn| observations::enabled(conn, user, &token, default))
         .await
 }
 
@@ -189,7 +184,7 @@ fn digest(key: &[u8], user: i64, hint: &str) -> SessionId {
 pub(super) struct Session {
     id: Option<SessionId>,
     signal: Arc<CancellationToken>,
-    observed: Option<(Flight, Instant)>,
+    observed: Option<i64>,
 }
 
 impl Session {
@@ -237,13 +232,7 @@ impl Session {
         let signal = state.guard.signal(id);
         let dead: bool = state
             .db
-            .call(move |conn| {
-                Ok(conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM terminated_sessions WHERE digest=?1)",
-                    [id],
-                    |r| r.get(0),
-                )?)
-            })
+            .call(move |conn| observations::terminated(conn, id))
             .await
             .map_err(|_| Failure::Unknown)?;
         if dead || signal.is_cancelled() {
@@ -265,52 +254,35 @@ impl Session {
         self.signal.is_cancelled()
     }
 
-    async fn decide(&self, db: &Database, verdict: Verdict) -> std::result::Result<(), Failure> {
-        if self.dead() {
-            return Err(Failure::Terminated);
+    pub(super) async fn exclusions(
+        &self,
+        state: &AppState,
+        identity: &Identity,
+        payload: &Value,
+    ) -> std::result::Result<Vec<i64>, Failure> {
+        if self.id.is_none() {
+            return Ok(Vec::new());
         }
-        match verdict {
-            Verdict::Verified => Ok(()),
-            Verdict::Unknown => Err(Failure::Unknown),
-            Verdict::Downgrade => {
-                let id = self.id.expect("guarded session");
-                self.signal.cancel();
-                db.call(move |conn| {
-                    conn.execute(
-                        "INSERT INTO terminated_sessions(digest,reason,terminated_at) VALUES(?1,?2,unixepoch())
-                         ON CONFLICT(digest) DO NOTHING",
-                        rusqlite::params![id, MODEL_FALLBACK_DETECTED],
-                    )?;
-                    Ok(())
-                })
-                .await
-                .map_err(|_| Failure::Unknown)?;
-                Err(Failure::Downgrade)
-            }
-        }
+        let profile = Route::new(identity, payload, 0, 0)?.profile(&state.guard.policy)?;
+        state
+            .db
+            .call(move |conn| {
+                observations::exclusions(conn, profile, chrono::Utc::now().timestamp())
+            })
+            .await
+            .map_err(|_| Failure::Unknown)
     }
-    // This undocumented HTTP hint can only expire a positive sample. Never
-    // infer identity from it or invalidate a newer check for a delayed reply.
-    pub(super) fn observe_http(&self, headers: &HeaderMap) {
-        let Some((flight, at)) = &self.observed else {
-            return;
-        };
-        let Ok(mut entry) = flight.try_lock() else {
-            return;
-        };
-        let Some(sample) = entry
-            .as_mut()
-            .filter(|s| s.at == *at && s.verdict == Verdict::Verified)
-        else {
-            return;
-        };
-        if headers
+    pub(super) async fn observe_http(&self, db: &Database, headers: &HeaderMap) {
+        let Some(order) = self.observed else { return };
+        let buffered = headers
             .get("x-codex-safety-buffering-enabled")
-            .is_some_and(|v| v == "true")
+            .is_some_and(|v| v == "true");
+        if db
+            .call(move |conn| observations::observe_http(conn, order, buffered))
+            .await
+            .is_err()
         {
-            sample.buffering_seen = true;
-        } else if sample.buffering_seen {
-            *entry = None;
+            tracing::warn!(event = "model_guard_header_observation_failed");
         }
     }
     pub(super) async fn verify(
@@ -321,105 +293,72 @@ impl Session {
         payload: &Value,
         platform: PlatformAdmission,
     ) -> std::result::Result<(), Failure> {
-        if self.id.is_none() {
+        let Some(session_id) = self.id else {
             return Ok(());
-        }
-        let option = |value: &Value| match value {
-            Value::Null => Ok(None),
-            Value::String(s)
-                if s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
-            {
-                Ok(Some(s.clone()))
-            }
-            _ => Err(Failure::Unknown),
         };
-        let model = payload["model"]
-            .as_str()
-            .ok_or(Failure::Unknown)?
-            .to_owned();
-        let route = Route {
-            model,
-            resource: account.info.id,
-            generation: account.info.generation,
-            tier: option(&payload["service_tier"])?,
-            effort: option(&payload["reasoning"]["effort"])?,
-            lite: lite_mode(identity).map_err(|_| Failure::Unknown)?,
-        };
+        let route = Route::new(identity, payload, account.info.id, account.info.generation)?;
+        let profile = route.profile(&state.guard.policy)?;
         let flight = state.guard.flight(route.clone()).ok_or(Failure::Unknown)?;
-        let mut entry = tokio::select! { _=self.cancelled()=>return Err(Failure::Terminated),entry=flight.lock()=>entry };
+        let _entry = tokio::select! { _=self.cancelled()=>return Err(Failure::Terminated),entry=flight.lock()=>entry };
         if self.dead() {
             return Err(Failure::Terminated);
         }
-        let verdict = if let Some(v) = entry.as_mut().and_then(Sample::take) {
-            v
-        } else {
-            // A disconnected leader drops the future and releases the lock. Avoid
-            // immediately repeating already submitted probes for queued callers.
-            *entry = Some(Sample {
-                at: Instant::now(),
-                verdict: Verdict::Unknown,
-                uses: 0,
-                buffering_seen: false,
-            });
-            let verdict = tokio::select! {
-                _=self.cancelled()=>return Err(Failure::Terminated),
-                _=wait_for_stop(state.stopped.clone())=>return Err(Failure::Unknown),
-                outcome=round(state, identity, account, &route, platform)=>outcome.unwrap_or(Verdict::Unknown),
-            };
-            *entry = Some(Sample {
-                at: Instant::now(),
-                verdict,
-                uses: 1,
-                buffering_seen: false,
-            });
-            verdict
+        let key = route.clone();
+        let admission = state
+            .db
+            .call(move |conn| {
+                observations::admit(conn, &key, profile, chrono::Utc::now().timestamp())
+            })
+            .await
+            .map_err(|_| Failure::Unknown)?;
+        let order = match admission {
+            observations::Admission::Blocked => return Err(Failure::Unknown),
+            observations::Admission::Verified(order) => order,
+            observations::Admission::Probe(order) => {
+                let verdict = tokio::select! {
+                    _=self.cancelled()=>return Err(Failure::Terminated),
+                    _=wait_for_stop(state.stopped.clone())=>return Err(Failure::Unknown),
+                    outcome=round(state, identity, account, &route, platform)=>outcome.unwrap_or(Verdict::Unknown),
+                };
+                let signal = self.signal.clone();
+                let accepted = state
+                    .db
+                    .call(move |conn| {
+                        let accepted = observations::finish(
+                            conn,
+                            &route,
+                            order,
+                            verdict,
+                            session_id,
+                            chrono::Utc::now().timestamp(),
+                        )?;
+                        if accepted && verdict == Verdict::Downgrade {
+                            signal.cancel();
+                        }
+                        Ok(accepted)
+                    })
+                    .await
+                    .map_err(|_| Failure::Unknown)?;
+                if !accepted {
+                    return Err(Failure::Unknown);
+                }
+                match verdict {
+                    Verdict::Verified => {}
+                    Verdict::Unknown => return Err(Failure::Unknown),
+                    Verdict::Downgrade => return Err(Failure::Downgrade),
+                }
+                order
+            }
         };
-        self.observed = entry.as_ref().map(|s| (flight.clone(), s.at));
-        drop(entry);
-        if verdict == Verdict::Verified && !token_is_active(state, identity).await {
+        self.observed = Some(order);
+        if !token_is_active(state, identity).await {
             return Err(Failure::Unknown);
         }
-        self.decide(&state.db, verdict).await
-    }
-}
-
-fn detector() -> Option<&'static lmfpd::Detector> {
-    static BANK: OnceLock<Option<lmfpd::Detector>> = OnceLock::new();
-    BANK.get_or_init(|| {
-        let dir = PathBuf::from(
-            std::env::var_os("EXR_DUBIAS_DIR")
-                .unwrap_or_else(|| "/usr/local/share/exetrouter/dubias".into()),
-        )
-        .canonicalize()
-        .ok()?;
-        for (file, expected) in [
-            (
-                "shared_detector.bin",
-                "3910a6041914fdcee18b55bbd7e210a1d59164087365d81e934023549a8b0a82",
-            ),
-            (
-                "unified_bank.json",
-                "1968cc40427d4f6b437c7630975fe60e58eb010bd53ae15e325bf34eaaae7899",
-            ),
-        ] {
-            if hex::encode(Sha256::digest(fs::read(dir.join(file)).ok()?)) != expected {
-                return None;
-            }
+        if self.dead() {
+            Err(Failure::Terminated)
+        } else {
+            Ok(())
         }
-        lmfpd::Detector::load(&lmfpd::LoadOptions {
-            sources: vec![dir.to_str()?.into()],
-            ..Default::default()
-        })
-        .ok()
-    })
-    .as_ref()
-}
-
-fn classify(model: &str, rule: &ModelRule, prediction: &str, p: f64) -> Verdict {
-    match prediction {
-        id if id == model && p >= 0.95 => Verdict::Verified,
-        id if rule.downgrades.iter().any(|d| d == id) && p >= 0.99 => Verdict::Downgrade,
-        _ => Verdict::Unknown,
     }
 }
 
@@ -431,7 +370,9 @@ async fn round(
     platform: PlatformAdmission,
 ) -> Option<Verdict> {
     let rule = state.guard.policy.models.get(&route.model)?;
-    let detector = tokio::task::spawn_blocking(detector).await.ok()??;
+    let detector = tokio::task::spawn_blocking(observations::detector)
+        .await
+        .ok()??;
     let challenges = lmfpd::generate_challenges(3).ok()?;
     // Reuse the caller's slot; parallelism must not exceed the normal admission limit.
     let permits: Vec<_> = (0..2)
@@ -443,25 +384,7 @@ async fn round(
         .collect::<Vec<_>>()
         .await;
     let outputs = replies.into_iter().collect::<Option<Vec<_>>>()?;
-    let analysis = tokio::task::spawn_blocking(move || detector.analyze(&outputs, false))
-        .await
-        .ok()?
-        .ok()?;
-    if analysis.decision != lmfpd::Decision::Scored
-        || analysis.used_outputs != 3
-        || analysis.probability_status != lmfpd::ProbabilityStatus::ReferenceCalibrated
-    {
-        return None;
-    }
-    if !analysis.results.iter().any(|r| r.model == route.model) {
-        return None;
-    }
-    Some(classify(
-        &route.model,
-        rule,
-        &analysis.prediction,
-        analysis.probability?,
-    ))
+    observations::score(detector, outputs, &route.model, rule).await
 }
 
 // RequestLog::begin can commit even when the requesting socket closes while
@@ -614,111 +537,16 @@ async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn policy_only_accepts_configured_high_confidence_matches() {
-        let config: crate::server_config::Config = serde_json::from_value(
-            json!({"model_guard":{"models":{"target":{"downgrades":["reduced"]}}}}),
-        )
-        .unwrap();
-        let (model, rule) = config.model_guard.models.first_key_value().unwrap();
-        assert_eq!(classify(model, rule, "target", 0.95), Verdict::Verified);
-        assert_eq!(classify(model, rule, "target", 0.94), Verdict::Unknown);
-        assert_eq!(classify(model, rule, "reduced", 0.989), Verdict::Unknown);
-        assert_eq!(classify(model, rule, "reduced", 0.99), Verdict::Downgrade);
-        assert_eq!(classify(model, rule, "other", 1.0), Verdict::Unknown);
-    }
-
-    #[test]
-    fn loss_of_buffering_header_expires_only_the_matching_verified_sample() {
-        let at = Instant::now();
-        let flight: Flight = Default::default();
-        *flight.try_lock().unwrap() = Some(Sample {
-            at,
-            verdict: Verdict::Verified,
-            uses: 1,
-            buffering_seen: false,
-        });
-        let session = Session {
-            observed: Some((flight.clone(), at)),
-            ..Default::default()
-        };
-        session.observe_http(&HeaderMap::new());
-        assert!(flight.try_lock().unwrap().is_some());
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-codex-safety-buffering-enabled",
-            HeaderValue::from_static("true"),
-        );
-        session.observe_http(&headers);
-        session.observe_http(&HeaderMap::new());
-        assert!(flight.try_lock().unwrap().is_none());
-        assert!(!session.dead());
-    }
-
-    #[test]
-    fn verified_results_expire_by_use_or_age_and_failures_back_off() {
-        let mut sample = Sample {
-            buffering_seen: false,
-            at: Instant::now(),
-            verdict: Verdict::Verified,
-            uses: 0,
-        };
-        for _ in 0..25 {
-            assert_eq!(sample.take(), Some(Verdict::Verified));
-        }
-        assert_eq!(sample.take(), None);
-        sample.uses = 0;
-        sample.at -= Duration::from_secs(31);
-        sample.verdict = Verdict::Unknown;
-        assert_eq!(sample.take(), None);
-        sample.verdict = Verdict::Downgrade;
-        assert_eq!(sample.take(), Some(Verdict::Downgrade));
-        sample.at -= Duration::from_secs(270);
-        assert_eq!(sample.take(), None);
-        sample.verdict = Verdict::Verified;
-        assert_eq!(sample.take(), None);
-    }
-
-    #[tokio::test]
-    async fn cancellation_is_isolated_and_persisted_only_for_downgrades() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path().join("guard.sqlite"))
-            .await
-            .unwrap();
+    fn cancellation_is_isolated_by_user_and_conversation() {
         let registry = Registry::default();
         let id = digest(&[1; 32], 1, "chat");
-        let session = Session {
-            id: Some(id),
-            signal: registry.signal(id),
-            observed: None,
-        };
         let sibling = registry.signal(id);
         let other = registry.signal(digest(&[1; 32], 2, "chat"));
-        assert_eq!(
-            session.decide(&db, Verdict::Unknown).await,
-            Err(Failure::Unknown)
-        );
-        assert!(!sibling.is_cancelled());
-        assert_eq!(
-            session.decide(&db, Verdict::Downgrade).await,
-            Err(Failure::Downgrade)
-        );
+        let fork = registry.signal(digest(&[1; 32], 1, "fork"));
+        registry.signal(id).cancel();
         assert!(sibling.is_cancelled());
         assert!(!other.is_cancelled());
-        assert_eq!(
-            session.decide(&db, Verdict::Verified).await,
-            Err(Failure::Terminated)
-        );
-        assert_eq!(
-            db.call(move |conn| Ok(conn.query_row(
-                "SELECT reason FROM terminated_sessions WHERE digest=?1",
-                [id],
-                |r| r.get::<_, String>(0)
-            )?))
-            .await
-            .unwrap(),
-            "model_fallback_detected"
-        );
+        assert!(!fork.is_cancelled());
     }
 }

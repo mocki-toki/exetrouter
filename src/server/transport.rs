@@ -1509,6 +1509,7 @@ async fn select_context_account(
     owner: Option<i64>,
     payload: &Value,
     replay: Option<i64>,
+    avoid: &[i64],
 ) -> std::result::Result<crate::upstream::Selection, crate::upstream::SelectError> {
     if !payload["conversation"].is_null() {
         let id = owner.ok_or(crate::upstream::SelectError::UpstreamUnavailable)?;
@@ -1520,7 +1521,9 @@ async fn select_context_account(
                 .select_replay(model, owner.expect("replay owner"))
                 .await?
         } else {
-            upstream.select_continuation(model, session, owner).await?
+            upstream
+                .select_continuation_excluding(model, session, owner, avoid)
+                .await?
         };
         if let Some(id) =
             owner.filter(|id| *id != selected.info.id && (*id < 0 || selected.info.id < 0))
@@ -1900,6 +1903,10 @@ pub(super) async fn http(
     if let Err(err) = verify_replay_owner(&upstream, replay, owner).await {
         return err.response();
     }
+    let avoid = match guard.exclusions(&state, &identity, &payload).await {
+        Ok(ids) => ids,
+        Err(e) => return e.response(),
+    };
     let mut backoff = AdmissionBackoff::default();
     let selected = backoff
         .check(state.stopped.clone(), || {
@@ -1910,6 +1917,7 @@ pub(super) async fn http(
                 owner,
                 &payload,
                 replay,
+                &avoid,
             )
         })
         .await;
@@ -1921,6 +1929,9 @@ pub(super) async fn http(
         );
     }
     let mut account = match selected {
+        Err(crate::upstream::SelectError::UpstreamUnavailable) if !avoid.is_empty() => {
+            return guard::Failure::Unknown.response()
+        }
         Ok(account) => account,
         Err(crate::upstream::SelectError::ModelUnavailable) => {
             return error(
@@ -2149,7 +2160,7 @@ pub(super) async fn http(
                 }
             };
             if account.info.id > 0 && response.status().is_success() {
-                guard.observe_http(response.headers());
+                guard.observe_http(&state.db, response.headers()).await;
             }
             response_headers = response_metadata(response.headers());
             log.request_id = response
@@ -2197,11 +2208,12 @@ pub(super) async fn http(
                         excluded.push(account.info.id);
                         if excluded.len() < 4 {
                             if let Ok(alternate) = upstream
-                                .select_after_quota_refusal(
+                                .select_after_quota_excluding(
                                     &model,
                                     account.info.id,
                                     &excluded,
                                     same_pair,
+                                    &avoid,
                                 )
                                 .await
                             {
@@ -3786,6 +3798,13 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             .await;
             break 'frames;
         }
+        let avoid = match guard.exclusions(&state, &identity, &payload).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                e.close(&mut client).await;
+                break 'frames;
+            }
+        };
         let mut rejected_accounts = Vec::new();
         let mut pending_routing = Vec::new();
         let mut backoff = AdmissionBackoff::default();
@@ -3946,7 +3965,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         && payload["conversation"].is_null()
                         && !crate::platform::persistent_reasoning(&payload)
                     {
-                        upstream.recovered_codex(&model, id).await
+                        upstream
+                            .recovered_codex(&model, id)
+                            .await
+                            .filter(|a| !avoid.contains(&a.info.id))
                     } else {
                         None
                     };
@@ -3979,6 +4001,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                     Some(id),
                                     &payload,
                                     replay,
+                                    &avoid,
                                 )
                                 .await
                             }
@@ -4080,6 +4103,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                             .expect("validated context"),
                                             responses_lite,
                                             same_pair,
+                                            &avoid,
                                         )
                                         .instrument(client_log.handshake_span())
                                         .await
@@ -4192,6 +4216,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                             context,
                             &payload,
                             replay,
+                            &avoid,
                         )
                     })
                     .await
@@ -4203,6 +4228,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     }
                 };
                 let account = match selected {
+                    Err(crate::upstream::SelectError::UpstreamUnavailable) if !avoid.is_empty() => {
+                        guard::Failure::Unknown.close(&mut client).await;
+                        break 'frames;
+                    }
                     Ok(account) => account,
                     Err(crate::upstream::SelectError::Cooldown(until)) => {
                         if send_client(&mut client, cooldown_frame(until).to_string())
@@ -4280,6 +4309,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                             .expect("validated context"),
                         responses_lite,
                         same_pair,
+                        &avoid,
                     )
                     .instrument(client_log.handshake_span())
                     .await
@@ -5004,11 +5034,12 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         break 'replacement;
                     }
                     let Ok(alternate) = upstream
-                        .select_after_quota_refusal(
+                        .select_after_quota_excluding(
                             &model,
                             old_id,
                             &rejected_accounts,
                             same_pair || old_id < 0,
+                            &avoid,
                         )
                         .await
                     else {
@@ -5045,6 +5076,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                                 .expect("validated context"),
                             responses_lite,
                             same_pair || old_id < 0,
+                            &avoid,
                         )
                         .instrument(client_log.handshake_span())
                         .await

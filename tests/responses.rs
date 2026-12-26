@@ -1198,7 +1198,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .extend(samples[1].clone());
     let mut changed = body.clone();
     changed["reasoning"] = json!({"effort":"low"});
-    let rejected = f.post(changed).await;
+    let rejected = f.post(changed.clone()).await;
     assert_eq!(rejected.status(), 403);
     assert_eq!(
         rejected.json::<Value>().await.unwrap()["error"]["code"],
@@ -1220,7 +1220,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .unwrap();
     assert!(event.to_text().unwrap().contains("session_terminated"));
     assert_eq!(f.rows().await.len(), 10);
-    assert_eq!(f.post(other).await.status(), 200);
+    assert_eq!(f.post(other.clone()).await.status(), 200);
     // An independent credential inheriting the guard must see the same denial.
     f.secret = f
         .db
@@ -1234,6 +1234,37 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         "session_terminated"
     );
     assert_eq!(f.rows().await.len(), 11);
+    // Both verdicts survive restart. A cached downgrade cannot terminate another
+    // session, even when there is no eligible alternative.
+    assert_eq!(f.post(other).await.status(), 200);
+    changed["prompt_cache_key"] = json!("session-b");
+    let blocked = f.post(changed.clone()).await;
+    assert_eq!(blocked.status(), 403);
+    assert_eq!(
+        blocked.json::<Value>().await.unwrap()["error"]["code"],
+        "model_verification_failed"
+    );
+    assert_eq!(f.rows().await.len(), 12);
+    let second = f.add_account(&[model], false).await;
+    f.mock
+        .fingerprint_replies
+        .lock()
+        .unwrap()
+        .extend(samples[0].clone());
+    let allowed = f.post(changed.clone()).await;
+    assert_eq!(allowed.status(), 200, "{}", allowed.text().await.unwrap());
+    assert_eq!(f.rows().await.len(), 16);
+    let mut socket = f.ws().await;
+    changed["type"] = json!("response.create");
+    changed["prompt_cache_key"] = json!("session-c");
+    socket
+        .send(Message::Text(changed.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(terminal(&mut socket).await["type"], "response.completed");
+    socket.close(None).await.unwrap();
+    let routed=f.db.call(move|conn|Ok(conn.query_row("SELECT count(*) FROM (SELECT account_id FROM usage_events ORDER BY id DESC LIMIT 5) WHERE account_id=?1",[second],|r|r.get::<_,usize>(0))?)).await.unwrap();
+    assert_eq!(routed, 5);
     f.stop().await;
 }
 

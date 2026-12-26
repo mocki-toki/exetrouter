@@ -69,12 +69,26 @@ impl Upstream {
         pinned
     }
 
+    #[cfg(test)]
     pub(crate) async fn select_after_quota_refusal(
         &self,
         model: &str,
         previous: i64,
         excluded: &[i64],
         same_pair: bool,
+    ) -> std::result::Result<Selection, SelectError> {
+        self.select_after_quota_excluding(model, previous, excluded, same_pair, &[])
+            .await
+    }
+
+    // Guard exclusions are not quota attempts and must not affect pair history.
+    pub(crate) async fn select_after_quota_excluding(
+        &self,
+        model: &str,
+        previous: i64,
+        excluded: &[i64],
+        same_pair: bool,
+        avoid: &[i64],
     ) -> std::result::Result<Selection, SelectError> {
         self.check_migration_source(previous).await?;
         let alternate = if previous < 0 {
@@ -87,7 +101,9 @@ impl Upstream {
         } else if same_pair {
             self.linked_platform(model, previous).await?
         } else {
-            let alternate = self.select_excluding(model, None, excluded).await?;
+            let alternate = self
+                .select_excluding(model, None, &[excluded, avoid].concat())
+                .await?;
             if alternate.info.id < 0 {
                 self.linked_platform(model, previous).await?
             } else {
@@ -95,7 +111,7 @@ impl Upstream {
             }
         };
         self.check_migration_source(previous).await?;
-        if excluded.contains(&alternate.info.id) {
+        if excluded.contains(&alternate.info.id) || avoid.contains(&alternate.info.id) {
             Err(SelectError::UpstreamUnavailable)
         } else {
             Ok(alternate)

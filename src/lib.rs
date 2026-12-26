@@ -13,6 +13,7 @@ mod discovery;
 pub mod doctor;
 mod health;
 mod local;
+mod model_guard;
 pub mod money;
 pub mod oauth;
 mod payload;
