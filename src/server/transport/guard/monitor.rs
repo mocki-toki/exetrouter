@@ -74,8 +74,8 @@ impl Session {
         }
         let mut route = Route::new(identity, payload, 0, 0)?;
         let profile = route.profile(&state.guard.policy)?;
-        // A pool-only rendezvous key; never replace the client's upstream cache identity.
-        self.affinity = Some(format!("model-guard:{}", hex::encode(profile)));
+        // Share scheduling by model, but keep verdicts and quarantine profile-specific.
+        self.affinity = Some(format!("model-guard:{}", route.model));
         let routes = state
             .db
             .call(move |conn| observations::exclusions(conn, profile, id, now()))

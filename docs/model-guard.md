@@ -82,8 +82,9 @@ and are attributed to the token that initiated the shared check.
 
 ## Account monitoring
 
-New guarded HTTP and WebSocket conversations with the same model, rule,
-effort, service tier and Lite setting share a pool affinity hint. This favors
+New guarded HTTP and WebSocket conversations requesting the same model share
+a pool affinity hint across reasoning efforts, service tiers and Lite settings.
+Verification and quarantine still distinguish those settings. This favors
 one account within the eligible economic tier without sharing prompt caches,
 changing pinned ownership or overriding normal capacity and failover rules.
 

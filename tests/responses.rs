@@ -1360,12 +1360,38 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .unwrap()
         .extend(samples[0].clone());
     other.as_object_mut().unwrap().remove("type");
-    assert_eq!(f.post(other).await.status(), 200);
+    assert_eq!(f.post(other.clone()).await.status(), 200);
     wait_for(
         &f,
         "SELECT count(*)=2 FROM model_guard_observations WHERE verdict='verified'",
     )
     .await;
+    // Both accounts are eligible again. Changing effort must start a separate
+    // verification on the same preferred account, even for a fresh conversation.
+    other["prompt_cache_key"] = json!("session-d");
+    other["reasoning"] = json!({"effort":"high"});
+    f.mock
+        .fingerprint_replies
+        .lock()
+        .unwrap()
+        .extend(samples[0].clone());
+    assert_eq!(f.post(other).await.status(), 200);
+    wait_for(
+        &f,
+        "SELECT count(*)=3 FROM model_guard_observations WHERE verdict='verified'",
+    )
+    .await;
+    let profiles =
+        f.db.call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT count(DISTINCT profile) FROM model_guard_observations WHERE resource_id=?1",
+                [original],
+                |r| r.get::<_, usize>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(profiles, 2);
     f.stop().await;
 }
 
