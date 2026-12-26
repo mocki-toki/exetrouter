@@ -92,6 +92,10 @@ fn legacy_context_proof(raw: &str, domain: &[u8], account: i64) -> String {
     format!("exrctx1.{}.{raw}", URL_SAFE_NO_PAD.encode(header))
 }
 
+fn guard_policy(default: bool) -> exetrouter::server_config::ModelGuard {
+    serde_json::from_value(json!({"default":default,"models":{"gpt-6.3-astra":{"downgrades":["gpt-5.6-luna","gpt-6-luna"]}}})).unwrap()
+}
+
 struct Fixture {
     dir: TempDir,
     db: Database,
@@ -233,7 +237,7 @@ impl Fixture {
             generations_per_user: limit,
             websockets_per_user: limit,
             fast_mode,
-            model_guard: Default::default(),
+            model_guard: guard_policy(false),
         };
         let server = tokio::spawn(server::serve(serve_db, vec![1; 32], config, async {
             let _ = stopped.await;
@@ -324,10 +328,7 @@ impl Fixture {
             generations_per_user: 8,
             websockets_per_user: 8,
             fast_mode: false,
-            model_guard: exetrouter::server_config::ModelGuard {
-                default: model_guard_default,
-                ..Default::default()
-            },
+            model_guard: guard_policy(model_guard_default),
         };
         self.server = tokio::spawn(server::serve(self.db.clone(), vec![1; 32], config, async {
             let _ = stopped.await;
@@ -1084,7 +1085,7 @@ async fn model_guard_requires_identity_and_fails_closed_on_existing_ws() {
 }
 
 #[tokio::test]
-async fn model_guard_unavailable_or_invalid_samples_never_forward_user_input() {
+async fn model_guard_exhausted_budget_or_missing_detector_never_forward_user_input() {
     let f = Fixture::start(false).await;
     let model = "gpt-6.3-astra";
     f.first_profile(&[model], "");
@@ -1102,6 +1103,10 @@ async fn model_guard_unavailable_or_invalid_samples_never_forward_user_input() {
     })
     .await
     .unwrap();
+    f.db.call(|conn|{
+        conn.execute("INSERT INTO usage_events(at_utc,user_id,token_id,account_id,api_surface,model,status,input_tokens,output_tokens,cached_input_tokens) SELECT unixepoch(),user_id,id,1,'model_guard','gpt-6.3-astra','completed',100,10000000,0 FROM access_tokens LIMIT 1",[])?;
+        Ok(())
+    }).await.unwrap();
     let mut body = request();
     body["model"] = json!(model);
     body["prompt_cache_key"] = json!("session-c");
@@ -1114,7 +1119,7 @@ async fn model_guard_unavailable_or_invalid_samples_never_forward_user_input() {
         );
     }
     let rows = f.rows().await;
-    assert!(matches!(rows.len(), 0 | 3));
+    assert_eq!(rows.len(), 1);
     assert!(rows.iter().all(|r| r["surface"] == "model_guard"));
     assert!(f
         .mock
@@ -1156,14 +1161,47 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
     body["stream"] = json!(false);
     let mut other = body.clone();
     other["prompt_cache_key"] = json!("session-b");
+    async fn wait_for(f: &Fixture, sql: &'static str) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if f.db
+                    .call(move |conn| Ok(conn.query_row(sql, [], |r| r.get::<_, bool>(0))?))
+                    .await
+                    .unwrap()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect(sql);
+    }
+    let second = f.add_account(&[model], false).await;
+    f.mock
+        .hold_fingerprints
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     f.mock
         .fingerprint_replies
         .lock()
         .unwrap()
         .extend(samples[0].clone());
-    let (a, b) = tokio::join!(f.post(body.clone()), f.post(other.clone()));
+    let (a, b) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(f.post(body.clone()), f.post(other.clone()))
+    })
+    .await
+    .expect("user inference must not await the held probes");
     assert_eq!(a.status(), 200, "{}", a.text().await.unwrap());
     assert_eq!(b.status(), 200);
+    f.mock
+        .hold_fingerprints
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    f.mock.fingerprint_gate.notify_waiters();
+    wait_for(
+        &f,
+        "SELECT EXISTS(SELECT 1 FROM model_guard_observations WHERE verdict='verified')",
+    )
+    .await;
     assert_eq!(
         f.rows()
             .await
@@ -1172,16 +1210,35 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
             .count(),
         3
     );
-    assert!(f.mock.requests.lock().unwrap()[..3]
-        .iter()
-        .all(|r| r["model"] == model
-            && r.get("tools").is_none()
-            && !r.to_string().contains("synthetic fixture")));
+    let original =
+        f.db.call(|conn| {
+            Ok(conn.query_row(
+                "SELECT resource_id FROM model_guard_observations",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(f
+        .mock
+        .request_accounts
+        .lock()
+        .unwrap()
+        .windows(2)
+        .all(|a| a[0] == a[1]));
+    // Collect the exact upstream identities from ordinary calls, independent of order.
     let mut streaming = body.clone();
     streaming["stream"] = json!(true);
     streaming["test_mode"] = json!("wait");
-    let mut live = f.post(streaming).await;
+    let mut live = f.post(streaming.clone()).await;
     assert!(live.chunk().await.unwrap().is_some());
+    let first_id = f.mock.sessions.lock().unwrap().last().unwrap().1.clone();
+    streaming["prompt_cache_key"] = json!("session-b");
+    let mut healthy = f.post(streaming).await;
+    assert!(healthy.chunk().await.unwrap().is_some());
+    let second_id = f.mock.sessions.lock().unwrap().last().unwrap().1.clone();
+    assert_ne!(first_id, second_id);
     let mut ws = f.ws().await;
     let mut frame = body.clone();
     frame["type"] = json!("response.create");
@@ -1189,39 +1246,69 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
     ws.send(Message::Text(frame.to_string().into()))
         .await
         .unwrap();
-    let created = ws.next().await.unwrap().unwrap();
-    assert!(created.to_text().unwrap().contains("response.created"));
+    assert!(ws
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .to_text()
+        .unwrap()
+        .contains("response.created"));
+    f.mock.session_fingerprints.lock().unwrap().extend([
+        (first_id.clone(), samples[1].clone().into()),
+        (second_id.clone(), samples[0].clone().into()),
+    ]);
     f.mock
         .fingerprint_replies
         .lock()
         .unwrap()
         .extend(samples[1].clone());
-    let mut changed = body.clone();
-    changed["reasoning"] = json!({"effort":"low"});
-    let rejected = f.post(changed.clone()).await;
-    assert_eq!(rejected.status(), 403);
-    assert_eq!(
-        rejected.json::<Value>().await.unwrap()["error"]["code"],
-        "model_fallback_detected"
-    );
-    let tail = tokio::time::timeout(Duration::from_secs(3), live.text())
+    f.db.call(|conn| {
+        conn.execute("UPDATE model_guard_observations SET expires_at=0", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.post(body.clone()).await.status(), 200);
+    wait_for(&f,"SELECT EXISTS(SELECT 1 FROM terminated_sessions) AND EXISTS(SELECT 1 FROM model_guard_sessions WHERE verdict='verified')").await;
+    let tail = tokio::time::timeout(Duration::from_secs(5), live.text())
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        tail.contains("response.failed")
-            && tail.contains("session_terminated")
-            && !tail.contains("response.completed")
-    );
-    let event = tokio::time::timeout(Duration::from_secs(3), ws.next())
+    assert!(tail.contains("response.failed") && tail.contains("session_terminated"));
+    let event = tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     assert!(event.to_text().unwrap().contains("session_terminated"));
-    assert_eq!(f.rows().await.len(), 10);
+    assert_eq!(
+        f.rows()
+            .await
+            .iter()
+            .filter(|r| r["surface"] == "model_guard")
+            .count(),
+        12
+    );
+    assert!(f
+        .mock
+        .session_fingerprints
+        .lock()
+        .unwrap()
+        .values()
+        .all(|q| q.is_empty()));
+    assert_eq!(
+        f.mock
+            .cache_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        14
+    );
     assert_eq!(f.post(other.clone()).await.status(), 200);
-    // An independent credential inheriting the guard must see the same denial.
+    drop(healthy);
     f.secret = f
         .db
         .call(|conn| Ok(exetrouter::create_token(conn, &[1; 32], 1, "second-device", 1)?.secret))
@@ -1233,38 +1320,52 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         f.post(body).await.json::<Value>().await.unwrap()["error"]["code"],
         "session_terminated"
     );
-    assert_eq!(f.rows().await.len(), 11);
-    // Both verdicts survive restart. A cached downgrade cannot terminate another
-    // session, even when there is no eligible alternative.
-    assert_eq!(f.post(other).await.status(), 200);
-    changed["prompt_cache_key"] = json!("session-b");
-    let blocked = f.post(changed.clone()).await;
-    assert_eq!(blocked.status(), 403);
-    assert_eq!(
-        blocked.json::<Value>().await.unwrap()["error"]["code"],
-        "model_verification_failed"
-    );
-    assert_eq!(f.rows().await.len(), 12);
-    let second = f.add_account(&[model], false).await;
+    assert_eq!(f.post(other.clone()).await.status(), 200);
+    other["prompt_cache_key"] = json!("session-c");
     f.mock
         .fingerprint_replies
         .lock()
         .unwrap()
         .extend(samples[0].clone());
-    let allowed = f.post(changed.clone()).await;
-    assert_eq!(allowed.status(), 200, "{}", allowed.text().await.unwrap());
-    assert_eq!(f.rows().await.len(), 16);
+    assert_eq!(f.post(other.clone()).await.status(), 200);
+    wait_for(
+        &f,
+        "SELECT count(*)=2 FROM model_guard_observations WHERE checking_until=0",
+    )
+    .await;
     let mut socket = f.ws().await;
-    changed["type"] = json!("response.create");
-    changed["prompt_cache_key"] = json!("session-c");
+    other["type"] = json!("response.create");
     socket
-        .send(Message::Text(changed.to_string().into()))
+        .send(Message::Text(other.to_string().into()))
         .await
         .unwrap();
     assert_eq!(terminal(&mut socket).await["type"], "response.completed");
     socket.close(None).await.unwrap();
-    let routed=f.db.call(move|conn|Ok(conn.query_row("SELECT count(*) FROM (SELECT account_id FROM usage_events ORDER BY id DESC LIMIT 5) WHERE account_id=?1",[second],|r|r.get::<_,usize>(0))?)).await.unwrap();
+    let alternate = if original == second { 1 } else { second };
+    let routed=f.db.call(move|conn|Ok(conn.query_row("SELECT count(*) FROM (SELECT account_id FROM usage_events ORDER BY id DESC LIMIT 5) WHERE account_id=?1",[alternate],|r|r.get::<_,usize>(0))?)).await.unwrap();
     assert_eq!(routed, 5);
+    // Quarantine expiry alone does not clear it. A guarded selection schedules recovery.
+    f.db.call(|conn| {
+        conn.execute(
+            "UPDATE model_guard_observations SET expires_at=0 WHERE incident IS NOT NULL",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    f.mock
+        .fingerprint_replies
+        .lock()
+        .unwrap()
+        .extend(samples[0].clone());
+    other.as_object_mut().unwrap().remove("type");
+    assert_eq!(f.post(other).await.status(), 200);
+    wait_for(
+        &f,
+        "SELECT count(*)=2 FROM model_guard_observations WHERE verdict='verified'",
+    )
+    .await;
     f.stop().await;
 }
 

@@ -3,144 +3,10 @@ use crate::{server_config::ModelRule, Result};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, sync::OnceLock};
 pub(crate) const MODEL_FALLBACK_DETECTED: &str = "model_fallback_detected";
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::Connection;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Admission {
-    Verified(i64),
-    Blocked,
-    Probe(i64),
-}
-
-fn current(conn: &Connection, resource: i64, generation: i64) -> Result<bool> {
-    if resource < 0 {
-        crate::platform::routes::valid(conn, resource, generation)
-    } else {
-        crate::health::valid(conn, resource, generation)
-    }
-}
-
-pub(crate) fn exclusions(conn: &Connection, profile: [u8; 32], now: i64) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT resource_id,generation FROM model_guard_observations
-        WHERE profile=?1 AND verdict='downgrade' AND observed_at<=?2 AND expires_at>?2",
-    )?;
-    let mut ids = Vec::new();
-    for pair in stmt.query_map(params![profile, now], |r| Ok((r.get(0)?, r.get(1)?)))? {
-        let (id, generation) = pair?;
-        if current(conn, id, generation)? {
-            ids.push(id);
-        }
-    }
-    Ok(ids)
-}
-
-pub(crate) fn admit(
-    conn: &mut Connection,
-    route: &Route,
-    profile: [u8; 32],
-    now: i64,
-) -> Result<Admission> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (id, generation) = (route.resource, route.generation);
-    if !current(&tx, id, generation)? {
-        return Ok(Admission::Blocked);
-    }
-    let hit = tx
-        .query_row(
-            "SELECT verdict,request_order FROM model_guard_observations
-        WHERE profile=?1 AND resource_id=?2 AND generation=?3 AND observed_at<=?4
-        AND expires_at>?4 AND uses<25",
-            params![profile, id, generation, now],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .optional()?;
-    if let Some((verdict, order)) = hit {
-        if verdict != "verified" {
-            return Ok(Admission::Blocked);
-        }
-        tx.execute(
-            "UPDATE model_guard_observations SET uses=uses+1 WHERE request_order=?1",
-            [order],
-        )?;
-        tx.commit()?;
-        return Ok(Admission::Verified(order));
-    }
-    // Reserve the round before submitting anything. A disconnected leader leaves
-    // a short backoff; its late completion cannot replace a subsequent round.
-    // Keep expired reservations long enough for a slow round on another route.
-    tx.execute(
-        "DELETE FROM model_guard_observations WHERE expires_at<=?1-600 OR observed_at>?1",
-        [now],
-    )?;
-    if tx.query_row("SELECT count(*) FROM model_guard_observations",[],|r|r.get::<_,usize>(0))? >= 4096
-        && !tx.query_row("SELECT EXISTS(SELECT 1 FROM model_guard_observations WHERE profile=?1 AND resource_id=?2)",params![profile,id],|r|r.get::<_,bool>(0))? {
-        return Ok(Admission::Blocked);
-    }
-    let parent = if id < 0 {
-        crate::platform::routes::parent(&tx, id)?
-    } else {
-        id
-    };
-    let order = crate::health::next(&tx)?;
-    tx.execute("INSERT INTO model_guard_observations
-        (account_id,resource_id,generation,model,profile,verdict,observed_at,expires_at,uses,buffering_seen,request_order)
-        VALUES(?1,?2,?3,?4,?5,'unknown',?6,?6+30,0,0,?7)
-        ON CONFLICT(profile,resource_id) DO UPDATE SET account_id=excluded.account_id,
-        generation=excluded.generation,verdict='unknown',observed_at=excluded.observed_at,
-        expires_at=excluded.expires_at,uses=0,buffering_seen=0,request_order=excluded.request_order",
-        params![parent,id,generation,route.model,profile,now,order])?;
-    tx.commit()?;
-    Ok(Admission::Probe(order))
-}
-
-pub(crate) fn finish(
-    conn: &mut Connection,
-    route: &Route,
-    order: i64,
-    verdict: Verdict,
-    session_id: [u8; 32],
-    now: i64,
-) -> Result<bool> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !current(&tx, route.resource, route.generation)? {
-        return Ok(false);
-    }
-    let (name, ttl) = match verdict {
-        Verdict::Verified => ("verified", 300),
-        Verdict::Downgrade => ("downgrade", 300),
-        Verdict::Unknown => ("unknown", 30),
-    };
-    let changed = tx.execute(
-        "UPDATE model_guard_observations SET verdict=?1,observed_at=?2,expires_at=?2+?3,uses=?4
-        WHERE request_order=?5 AND resource_id=?6 AND generation=?7 AND observed_at<=?2",
-        params![
-            name,
-            now,
-            ttl,
-            verdict == Verdict::Verified,
-            order,
-            route.resource,
-            route.generation
-        ],
-    )?;
-    if changed == 1 && verdict == Verdict::Downgrade {
-        terminate(&tx, session_id, MODEL_FALLBACK_DETECTED)?;
-    }
-    tx.commit()?;
-    Ok(changed == 1)
-}
-
-pub(crate) fn observe_http(conn: &Connection, order: i64, buffered: bool) -> Result<()> {
-    // A delayed response may only invalidate the exact sample that admitted it.
-    let sql = if buffered {
-        "UPDATE model_guard_observations SET buffering_seen=1 WHERE request_order=?1 AND verdict='verified'"
-    } else {
-        "DELETE FROM model_guard_observations WHERE request_order=?1 AND verdict='verified' AND buffering_seen=1"
-    };
-    conn.execute(sql, [order])?;
-    Ok(())
-}
+mod observations;
+pub(crate) use observations::*;
 
 #[derive(Hash, PartialEq, Eq, Clone)]
 pub(crate) struct Route {
@@ -183,8 +49,14 @@ fn terminate(conn: &Connection, id: [u8; 32], reason: &str) -> Result<()> {
     Ok(())
 }
 
+static BANK: OnceLock<Option<lmfpd::Detector>> = OnceLock::new();
+pub(crate) async fn available() -> bool {
+    if let Some(bank) = BANK.get() {
+        return bank.is_some();
+    }
+    matches!(tokio::task::spawn_blocking(detector).await, Ok(Some(_)))
+}
 pub(crate) fn detector() -> Option<&'static lmfpd::Detector> {
-    static BANK: OnceLock<Option<lmfpd::Detector>> = OnceLock::new();
     BANK.get_or_init(|| {
         let dir = PathBuf::from(
             std::env::var_os("EXR_DUBIAS_DIR")
@@ -254,84 +126,6 @@ pub(crate) async fn score(
 mod tests {
     use super::*;
     use serde_json::json;
-    fn fixture() -> (Connection, Route) {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::init(&conn).unwrap();
-        conn.execute("INSERT INTO oauth_accounts(account_id,state,encrypted_credentials,expires_at,created_at) VALUES('fixture','active',X'00',9999,0)",[]).unwrap();
-        (
-            conn,
-            Route {
-                model: "target".into(),
-                resource: 1,
-                generation: 0,
-                tier: None,
-                effort: None,
-                lite: false,
-            },
-        )
-    }
-    fn probe(db: &mut Connection, r: &Route, now: i64) -> i64 {
-        let Admission::Probe(order) = admit(db, r, [1; 32], now).unwrap() else {
-            panic!("expected a fresh check")
-        };
-        order
-    }
-    #[test]
-    fn verified_use_budget_expiry_and_delayed_http_hints() {
-        let (mut db, r) = fixture();
-        let order = probe(&mut db, &r, 100);
-        assert!(finish(&mut db, &r, order, Verdict::Verified, [2; 32], 100).unwrap());
-        for _ in 1..25 {
-            assert_eq!(
-                admit(&mut db, &r, [1; 32], 101).unwrap(),
-                Admission::Verified(order)
-            );
-        }
-        let next = probe(&mut db, &r, 102);
-        assert!(finish(&mut db, &r, next, Verdict::Verified, [2; 32], 103).unwrap());
-        observe_http(&db, next, true).unwrap();
-        observe_http(&db, order, false).unwrap();
-        assert_eq!(
-            admit(&mut db, &r, [1; 32], 104).unwrap(),
-            Admission::Verified(next)
-        );
-        observe_http(&db, next, false).unwrap();
-        let last = probe(&mut db, &r, 105);
-        assert!(finish(&mut db, &r, last, Verdict::Verified, [2; 32], 106).unwrap());
-        probe(&mut db, &r, 406);
-    }
-    #[test]
-    fn only_a_current_downgrade_can_exclude_and_terminate() {
-        let (mut db, mut r) = fixture();
-        let id = [2; 32];
-        let old = probe(&mut db, &r, 100);
-        assert_eq!(
-            admit(&mut db, &r, [1; 32], 129).unwrap(),
-            Admission::Blocked
-        );
-        let new = probe(&mut db, &r, 130);
-        assert!(!finish(&mut db, &r, old, Verdict::Downgrade, id, 131).unwrap());
-        db.execute("UPDATE oauth_accounts SET generation=1", [])
-            .unwrap();
-        assert!(!finish(&mut db, &r, new, Verdict::Downgrade, id, 132).unwrap());
-        assert!(!terminated(&db, id).unwrap());
-        r.generation = 1;
-        let order = probe(&mut db, &r, 133);
-        assert!(finish(&mut db, &r, order, Verdict::Downgrade, id, 134).unwrap());
-        assert_eq!(exclusions(&db, [1; 32], 135).unwrap(), [1]);
-        assert!(exclusions(&db, [3; 32], 135).unwrap().is_empty());
-        assert!(exclusions(&db, [1; 32], 434).unwrap().is_empty());
-        assert!(terminated(&db, id).unwrap());
-        assert_eq!(
-            db.query_row("SELECT reason FROM terminated_sessions", [], |r| r
-                .get::<_, String>(0))
-                .unwrap(),
-            "model_fallback_detected"
-        );
-        db.execute("UPDATE oauth_accounts SET generation=2", [])
-            .unwrap();
-        assert!(exclusions(&db, [1; 32], 136).unwrap().is_empty());
-    }
     #[test]
     fn policy_only_accepts_configured_high_confidence_matches() {
         let config: crate::server_config::Config = serde_json::from_value(

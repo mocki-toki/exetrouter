@@ -14,8 +14,9 @@ exr token model-guard TOKEN_ID inherit
 
 Rotation copies the override. The server checks policy
 on each request, including the next frame of an open WebSocket. Enabling this
-costs upstream quota, including billable usage on Platform. A cold request
-waits for verification; allow time for three model calls. No idle probes run.
+costs upstream quota, including billable usage on Platform. The account check runs in
+the background. **Output can arrive before detection and cannot be recalled.**
+Idle accounts and unguarded traffic do not trigger probes.
 
 ## Server configuration
 
@@ -25,8 +26,9 @@ the saved default. Standalone defaults to off. Explicit token overrides take
 precedence in both modes. `exr token show TOKEN_ID --json` reports the override
 as `model_guard` (`true`, `false` or `null` for inherit).
 
-Omit `model_guard.models` to keep the built-in mappings shown below. Providing
-the map replaces them; an empty map blocks all guarded models. Each key is
+There are no built-in model mappings. Configure `model_guard.models` before
+enabling the guard. An omitted or empty map blocks guarded requests without
+running probes. The configuration below is an example. Each key is
 both the requested model ID and its expected
 [Dubias](https://github.com/Ikaleio/dubias) fingerprint ID. List other exact
 reference IDs under `downgrades`. Restart the
@@ -36,6 +38,10 @@ server after changing the map. Standalone uses the defaults.
 {
   "model_guard": {
     "default": false,
+    "verification_interval_seconds": 3600,
+    "quarantine_seconds": 900,
+    "weekly_budget_percent": 2,
+    "weekly_capacity_usd": null,
     "models": {
       "gpt-6.3-astra": {
         "downgrades": ["gpt-5.6-luna", "gpt-6-luna"]
@@ -74,40 +80,82 @@ or inference outputs are sent to Dubias. Only synthetic challenges are sent
 to the selected upstream resource. Usage events have `api_surface=model_guard`
 and are attributed to the token that initiated the shared check.
 
-## Enforcement
+## Account monitoring
 
-The router uses three independent challenges on the selected account and
-resource, without user context, tools, continuation or replay state. Concurrent
-checks share results for the same resource, credential generation, model,
-service tier, effort and Lite setting. Recheck on route changes or after five
-minutes or 25 verified admissions, whichever comes first. Negative results
-last five minutes, inconclusive results 30 seconds. SQLite preserves verdicts,
-usage counts and expiry across restarts. Only in-flight coordination and live
-stream cancellation are process local. A credential generation or model rule
-change makes the previous observation ineligible. Expiry triggers no idle work.
+New guarded HTTP and WebSocket conversations with the same model, rule,
+effort, service tier and Lite setting share a pool affinity hint. This favors
+one account within the eligible economic tier without sharing prompt caches,
+changing pinned ownership or overriding normal capacity and failover rules.
 
-A fresh confirmed downgrade terminates the requesting session without retry.
-New guarded requests skip known downgraded routes for that profile. An eligible
-alternative must pass its own verification. If no safe route is available or
-the conversation is pinned, refuse the request without terminating a second
-session based on the cached verdict. Account health and unguarded traffic
-are unaffected by the classification.
-If a successful Codex HTTP response loses a previously observed
-`x-codex-safety-buffering-enabled: true` header, expire that positive result
-for the next check. This hint alone never verifies or terminates a session.
+On first use or the next guarded request after expiry, the router starts one
+background round for the chosen resource, credential generation and profile.
+It sends three independent synthetic challenges with fresh session, thread and
+cache identities. They use their own generation slots, no conversation history,
+no tools or continuation state and `store: false`. Other guarded requests can
+proceed while a routine check runs. Expiry is time-based, not request-count
+based. Losing a previously observed Codex HTTP
+`x-codex-safety-buffering-enabled: true` or seeing a different response model
+can trigger a fresh check of a verified route. Neither hint proves a downgrade.
 
-Dubias confidence is relative to the reference bank. It does not prove which
-model served an individual request. Upstream changes between checks can go
-undetected and already delivered output cannot be recalled.
+A calibrated triple needs at least 95% confidence for the expected fingerprint
+or 99% for a configured downgrade. Missing detector files block admission.
+Inconclusive routine checks block further use of that profile for 30 seconds;
+the next request can trigger another round. Stale results after credential
+changes, replacement probes or expired worker leases cannot authorize traffic
+or terminate a conversation.
 
-- Require three valid replies, reference calibration and at least 95% for the
-  expected model. Errors, partial rankings and ambiguous results refuse the
-  request without terminating the session (`model_verification_failed`).
-- A configured downgrade at 99% or higher terminates the requesting session
-  (`model_fallback_detected`). No automatic account retry. Future guarded turns
-  return `session_terminated` even after restart, rotation or model changes.
+## Quarantine and session investigation
+
+A confirmed **account** downgrade quarantines just that resource and profile.
+New guarded sessions avoid it. Pinned requests cannot bypass context ownership.
+The router records pending investigations for active guarded conversations and
+those admitted during the check, including the triggering conversation if its
+request has already finished. Additional turns on the affected route are blocked
+while a session is under investigation. Already running streams can continue
+until a session downgrade is confirmed.
+
+Each investigation repeats the triple with the conversation's scoped upstream
+session headers, fresh thread and prompt cache keys and no customer context.
+The upstream session header is distinct from the router's termination digest.
+
+- Verified sessions can continue on that route until their verification expires.
+- An inconclusive session remains suspended. A subsequent turn after 30 seconds
+  can schedule another investigation. A reconnect supplies the upstream identity
+  after restart; it is not stored in the database.
+- Only a confirmed **session** downgrade records `model_fallback_detected`,
+  cancels sibling streams and permanently denies that conversation. No automatic
+  account retry. Future guarded turns return `session_terminated` even after
+  restart, rotation or model changes.
 - Refusals use HTTP 403, `retryable:false`, or an error frame and WS close
   1008. Interrupted Responses SSE streams receive `response.failed`.
+
+After the cooldown, demand that would select the quarantined account can start
+one recovery round. The route stays quarantined until positive verification;
+a failed or inconclusive recovery extends the cooldown. Account health and
+unguarded traffic are independent of these classifications.
+
+Dubias confidence is relative to the reference bank, not proof about a specific
+response. Isolated probes may miss session- or content-dependent routing.
+Reusing session headers does not guarantee identical routing or cache isolation.
+
+## Weekly probe budget
+
+`weekly_budget_percent` limits estimated API-equivalent spend per parent
+account, including investigations, recovery and linked Platform probes. Zero
+disables new rounds. The router uses the recorded weekly reset boundary, or a
+rolling seven days if unavailable. `weekly_capacity_usd` sets the assumed value
+of a full weekly window. If omitted, the fallback estimate is five times the
+account's configured monthly plan price (assume a $20 plan if unknown). This
+is a calibration heuristic, **not** an upstream quota conversion or guarantee.
+
+Before starting a round the router reserves an estimated $0.12 for three
+challenges and counts other outstanding rounds. It prices recorded probe usage
+with the model rates; missing counts use estimates of 200 input and 1,000 output
+tokens per probe, or $0.04 per unpriced probe. Reasoning and tier pricing can
+make actual consumption different. With insufficient budget, unverified or
+expired routes refuse guarded admission and pending investigations stay blocked.
+
+## Session identity
 
 Send a unique, stable `x-exetrouter-session` per conversation. The OpenCode
 plugin sends the SHA-256 digest of the actual session ID, matching the `chat`
@@ -136,7 +184,7 @@ without deleting the record. Other conversations and users are independent.
 Stop writers, take and verify a private snapshot with the old binary and
 retain the original binaries, keys and configuration. Upgrade all writers
 together. Migration 023 adds nullable `access_tokens.model_guard` and the
-`terminated_sessions` and `model_guard_observations` tables. Existing tokens
+`terminated_sessions`, `model_guard_observations` and `model_guard_sessions` tables. Existing tokens
 inherit the server setting. Verify
 `PRAGMA user_version` (23), integrity and foreign keys before reopening traffic.
 For rollback before accepting writes, restore the verified pre-upgrade snapshot
@@ -144,7 +192,7 @@ and matching binaries and configuration. After new writes, do not restore a
 stale snapshot: stop writers and review a schema downgrade offline. Back up
 schema 23 and record the token overrides before dropping the `model_guard`
 column. Retain `terminated_sessions` for re-upgrade and discard temporary
-`model_guard_observations` before downgrading. Verify integrity and foreign
+`model_guard_sessions`, then `model_guard_observations` and the `model_guard_usage` index before downgrading. Verify integrity and foreign
 keys before setting `user_version=22`. Remove the `model_guard` configuration.
 Schema 22 cannot enforce guard policy; keep affected tokens out of service.
 Reapply overrides on re-upgrade before reopening traffic.

@@ -1913,7 +1913,10 @@ pub(super) async fn http(
             select_context_account(
                 &upstream,
                 &model,
-                cache.preferred.then_some(cache.session.as_str()),
+                guard
+                    .affinity
+                    .as_deref()
+                    .or(cache.preferred.then_some(cache.session.as_str())),
                 owner,
                 &payload,
                 replay,
@@ -1968,7 +1971,14 @@ pub(super) async fn http(
         PlatformAdmission::Ordinary
     };
     if let Err(e) = guard
-        .verify(&state, &identity, &account, &payload, platform)
+        .verify(
+            &state,
+            &identity,
+            &account,
+            &payload,
+            platform,
+            &cache.identity_session,
+        )
         .await
     {
         return e.response();
@@ -2160,7 +2170,14 @@ pub(super) async fn http(
                 }
             };
             if account.info.id > 0 && response.status().is_success() {
-                guard.observe_http(&state.db, response.headers()).await;
+                guard
+                    .observe_hint(Some(
+                        response
+                            .headers()
+                            .get("x-codex-safety-buffering-enabled")
+                            .is_some_and(|v| v == "true"),
+                    ))
+                    .await;
             }
             response_headers = response_metadata(response.headers());
             log.request_id = response
@@ -2240,6 +2257,7 @@ pub(super) async fn http(
                                         &alternate,
                                         &payload,
                                         PlatformAdmission::Linked,
+                                        &session,
                                     )
                                     .await
                                 {
@@ -2425,6 +2443,7 @@ pub(super) async fn http(
                     let mut routing = Vec::new();
                     let ended = match &mut frame.event {
                         Some(event) => {
+                            guard.observe_model(event).await;
                             let ended=log.observe(event).await.inspect_err(|_| end_reason="event_observation_failed")?;
                             routing=log.project_routing(event).inspect_err(|_| end_reason="routing_projection_failed")?;
                             frame.wire = format!("event: {}\ndata: {}\n\n", event["type"].as_str().unwrap_or("error"), event).into_bytes();
@@ -4212,7 +4231,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         select_context_account(
                             &upstream,
                             &model,
-                            cache.preferred.then_some(cache.session.as_str()),
+                            guard
+                                .affinity
+                                .as_deref()
+                                .or(cache.preferred.then_some(cache.session.as_str())),
                             context,
                             &payload,
                             replay,
@@ -4625,7 +4647,14 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             let http = connection.as_ref().expect("connected transport").is_http();
             match ws_await_operation(&mut client, &mut client_seen, stopped.clone(), async {
                 Ok(guard
-                    .verify(&state, &identity, account, &payload, platform)
+                    .verify(
+                        &state,
+                        &identity,
+                        account,
+                        &payload,
+                        platform,
+                        scoped_identity.0,
+                    )
                     .await)
             })
             .await
@@ -4932,6 +4961,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         )
                     );
                     liveness.response_started |= !safe_to_switch;
+                    guard.observe_model(&event).await;
                     let terminal = log.observe(&mut event).await.map_err(|error| {
                         error
                             .downcast::<WsInterruption>()

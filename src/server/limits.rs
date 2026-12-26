@@ -88,6 +88,18 @@ impl Slots {
         })
     }
 
+    // Leave room for foreground work when limits permit. Very small limits
+    // still need a probe slot alongside the triggering generation.
+    pub fn background(&self, user_id: i64) -> Option<Permit> {
+        let permit = self.acquire(user_id).ok()?;
+        let snapshot = self.snapshot(user_id);
+        if (self.per_user > 2 && snapshot.active_for_user == self.per_user)
+            || self.global.available_permits() == 0
+        {
+            return None;
+        }
+        Some(permit)
+    }
     pub fn snapshot(&self, user_id: i64) -> Snapshot {
         let users = self.users.lock().expect("slot mutex");
         let active = users

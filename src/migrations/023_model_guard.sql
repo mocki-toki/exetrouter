@@ -16,9 +16,25 @@ CREATE TABLE IF NOT EXISTS model_guard_observations (
     verdict TEXT NOT NULL CHECK(verdict IN ('verified','downgrade','unknown')),
     observed_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    uses INTEGER NOT NULL CHECK(uses BETWEEN 0 AND 25),
+    checking_until INTEGER NOT NULL DEFAULT 0,
+    incident INTEGER,
     buffering_seen INTEGER NOT NULL CHECK(buffering_seen IN (0,1)),
     request_order INTEGER NOT NULL UNIQUE,
     PRIMARY KEY(profile, resource_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS model_guard_expiry ON model_guard_observations(expires_at);
+
+-- Only conversations exposed to a confirmed account incident are recorded.
+CREATE TABLE IF NOT EXISTS model_guard_sessions (
+    digest BLOB NOT NULL CHECK(length(digest)=32),
+    profile BLOB NOT NULL,
+    resource_id INTEGER NOT NULL,
+    observation_order INTEGER NOT NULL,
+    verdict TEXT NOT NULL CHECK(verdict IN ('pending','verified','unknown')),
+    observed_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    request_order INTEGER,
+    PRIMARY KEY(profile, resource_id, digest),
+    FOREIGN KEY(profile, resource_id) REFERENCES model_guard_observations(profile, resource_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS model_guard_usage ON usage_events(account_id,at_utc) WHERE api_surface='model_guard';

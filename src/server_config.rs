@@ -13,6 +13,10 @@ pub struct ModelRule {
 #[serde(default, deny_unknown_fields)]
 pub struct ModelGuard {
     pub default: bool,
+    pub verification_interval_seconds: u32,
+    pub quarantine_seconds: u32,
+    pub weekly_budget_percent: f64,
+    pub weekly_capacity_usd: Option<f64>,
     pub models: std::collections::BTreeMap<String, ModelRule>,
 }
 
@@ -20,13 +24,11 @@ impl Default for ModelGuard {
     fn default() -> Self {
         Self {
             default: false,
-            models: [(
-                "gpt-6.3-astra".into(),
-                ModelRule {
-                    downgrades: vec!["gpt-5.6-luna".into(), "gpt-6-luna".into()],
-                },
-            )]
-            .into(),
+            verification_interval_seconds: 3600,
+            quarantine_seconds: 900,
+            weekly_budget_percent: 2.0,
+            weekly_capacity_usd: None,
+            models: Default::default(),
         }
     }
 }
@@ -92,6 +94,16 @@ pub fn load(path: &std::path::Path, required: bool) -> Result<Config> {
             return Err("saved server paths must be absolute".into());
         }
     }
+    let guard = &config.model_guard;
+    if guard.verification_interval_seconds == 0
+        || guard.quarantine_seconds == 0
+        || !(0.0..=100.0).contains(&guard.weekly_budget_percent)
+        || guard
+            .weekly_capacity_usd
+            .is_some_and(|v| v <= 0.0 || !v.is_finite())
+    {
+        return Err("invalid model guard interval or budget".into());
+    }
     for (model, rule) in &config.model_guard.models {
         if model.is_empty()
             || rule.downgrades.contains(model)
@@ -110,15 +122,14 @@ mod tests {
     #[test]
     fn model_guard_defaults_and_models_are_independent() {
         let parse = |value| serde_json::from_value::<Config>(value).unwrap().model_guard;
-        let builtin = parse(serde_json::json!({}));
-        assert!(!builtin.default);
+        let omitted = parse(serde_json::json!({}));
+        assert!(!omitted.default && omitted.models.is_empty());
         let enabled = parse(serde_json::json!({"model_guard":{"default":true}}));
-        assert!(enabled.default);
-        assert_eq!(
-            serde_json::to_value(enabled.models).unwrap(),
-            serde_json::to_value(builtin.models).unwrap()
+        assert!(enabled.default && enabled.models.is_empty());
+        let mapped = parse(
+            serde_json::json!({"model_guard":{"models":{"requested":{"downgrades":["fallback"]}}}}),
         );
-        let empty = parse(serde_json::json!({"model_guard":{"models":{}}}));
-        assert!(!empty.default && empty.models.is_empty());
+        assert!(!mapped.default);
+        assert_eq!(mapped.models["requested"].downgrades, ["fallback"]);
     }
 }

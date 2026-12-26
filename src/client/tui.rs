@@ -1660,7 +1660,7 @@ fn render_hits(
         hits.clear();
         let (title,text) = match modal {
             Modal::Usage { .. } => ("Usage breakdown", usage_breakdown(state)),
-            Modal::ModelGuard{id,enabled} => ("Change token policy",format!("Token: {id}\nModel guard: {}\nWhen enabled, checks consume quota. Unverified requests are blocked; downgrades terminate sessions. Confirm this change?",match enabled {Some(true)=>"On",Some(false)=>"Off",None=>"inherit server default"})),
+            Modal::ModelGuard{id,enabled} => ("Change token policy",format!("Token: {id}\nModel guard: {}\nBackground checks consume quota. Output may arrive before verification. A confirmed session downgrade ends the session. Confirm this change?",match enabled {Some(true)=>"On",Some(false)=>"Off",None=>"inherit server default"})),
             Modal::TokenPolicy { id, enabled, fast } => ("Change token policy", format!("Token: {id}\n{}\nThe existing secret is unchanged. Confirm this change?", if let Some(enabled)=enabled { if *enabled {"Enable token"} else {"Disable token"} } else { match fast {Some(Some(true))=>"Fast: Allow",Some(Some(false))=>"Fast: Block",_=>"Fast: inherit server default"} })),
             Modal::Search { kind, input } => match kind {
                 SearchKind::Models => ("Search models", format!("{}\n\nNames, IDs and capabilities", input.value)),

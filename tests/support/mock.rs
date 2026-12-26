@@ -20,6 +20,10 @@ use tokio::sync::Notify;
 #[derive(Default)]
 pub struct Mock {
     pub fingerprint_replies: Mutex<std::collections::VecDeque<String>>,
+    pub hold_fingerprints: std::sync::atomic::AtomicBool,
+    pub fingerprint_gate: Notify,
+    pub session_fingerprints:
+        Mutex<std::collections::HashMap<String, std::collections::VecDeque<String>>>,
     pub requests: Mutex<Vec<Value>>,
     pub zstd_requests: AtomicUsize,
     pub turn_states: Mutex<Vec<Option<String>>>,
@@ -425,7 +429,26 @@ async fn responses(State(state): State<Arc<Mock>>, headers: HeaderMap, wire: Byt
         return (StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":{"type":"usage_limit_reached","resets_at":chrono::Utc::now().timestamp()+300,"message":"Synthetic backend quota rejection"}}))).into_response();
     }
     let mut events = configured_events(&state, &body, &id, &mode, &account);
-    if let Some(text) = state.fingerprint_replies.lock().unwrap().pop_front() {
+    let fingerprint = if body.get("tools").is_none() {
+        let session = headers["session_id"].to_str().unwrap();
+        state
+            .session_fingerprints
+            .lock()
+            .unwrap()
+            .get_mut(session)
+            .and_then(|q| q.pop_front())
+            .or_else(|| state.fingerprint_replies.lock().unwrap().pop_front())
+    } else {
+        None
+    };
+    if let Some(text) = fingerprint {
+        let released = state.fingerprint_gate.notified();
+        if state.hold_fingerprints.load(Ordering::SeqCst) {
+            released.await;
+        }
+        assert_ne!(headers["session_id"].to_str().unwrap(), "");
+        assert!(body.get("previous_response_id").is_none() && body.get("conversation").is_none());
+        assert!(!body.to_string().contains("synthetic fixture"));
         for event in &mut events {
             if event["type"] == "response.output_text.delta" {
                 event["delta"] = json!(text);

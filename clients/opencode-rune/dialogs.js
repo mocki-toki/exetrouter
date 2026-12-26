@@ -16,7 +16,7 @@ function promptFor(input, name) {
             const mode = input.enabled == null ? "inherit server default" : input.enabled ? "on" : "off";
             return [
                 "Change model guard?",
-                `${name}: ${mode}. When enabled, checks consume quota. Unverified requests are blocked; downgrades terminate sessions.`,
+                `${name}: ${mode}. Background checks consume quota. Output may arrive before verification. A confirmed session downgrade ends the session.`,
                 "Save",
             ];
         }

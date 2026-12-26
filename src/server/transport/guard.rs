@@ -11,8 +11,9 @@ use tokio_util::sync::CancellationToken;
 use crate::server_config::ModelGuard;
 type SessionId = [u8; 32];
 
-type Flight = Arc<tokio::sync::Mutex<()>>;
-use crate::model_guard::{self as observations, Route, Verdict, MODEL_FALLBACK_DETECTED};
+mod monitor;
+use crate::model_guard::{self as observations, Route, Verdict};
+use monitor::{Flight, Member};
 
 #[derive(Default)]
 pub(in crate::server) struct Registry {
@@ -99,7 +100,6 @@ pub(in crate::server) enum Failure {
     Missing,
     Unsupported,
     Unknown,
-    Downgrade,
     Terminated,
 }
 impl Failure {
@@ -116,10 +116,6 @@ impl Failure {
             Self::Unknown => (
                 "model_verification_failed",
                 "The requested model could not be verified.",
-            ),
-            Self::Downgrade => (
-                MODEL_FALLBACK_DETECTED,
-                "Model downgrade detected. Session terminated. Start a new session.",
             ),
             Self::Terminated => (
                 "session_terminated",
@@ -185,6 +181,8 @@ pub(super) struct Session {
     id: Option<SessionId>,
     signal: Arc<CancellationToken>,
     observed: Option<i64>,
+    membership: Option<(Flight, Arc<Member>)>,
+    pub(super) affinity: Option<String>,
 }
 
 impl Session {
@@ -244,7 +242,7 @@ impl Session {
         Ok(Self {
             id: Some(id),
             signal,
-            observed: None,
+            ..Default::default()
         })
     }
     pub(super) async fn cancelled(&self) {
@@ -253,133 +251,32 @@ impl Session {
     pub(super) fn dead(&self) -> bool {
         self.signal.is_cancelled()
     }
-
-    pub(super) async fn exclusions(
-        &self,
-        state: &AppState,
-        identity: &Identity,
-        payload: &Value,
-    ) -> std::result::Result<Vec<i64>, Failure> {
-        if self.id.is_none() {
-            return Ok(Vec::new());
-        }
-        let profile = Route::new(identity, payload, 0, 0)?.profile(&state.guard.policy)?;
-        state
-            .db
-            .call(move |conn| {
-                observations::exclusions(conn, profile, chrono::Utc::now().timestamp())
-            })
-            .await
-            .map_err(|_| Failure::Unknown)
-    }
-    pub(super) async fn observe_http(&self, db: &Database, headers: &HeaderMap) {
-        let Some(order) = self.observed else { return };
-        let buffered = headers
-            .get("x-codex-safety-buffering-enabled")
-            .is_some_and(|v| v == "true");
-        if db
-            .call(move |conn| observations::observe_http(conn, order, buffered))
-            .await
-            .is_err()
-        {
-            tracing::warn!(event = "model_guard_header_observation_failed");
-        }
-    }
-    pub(super) async fn verify(
-        &mut self,
-        state: &AppState,
-        identity: &Identity,
-        account: &Account,
-        payload: &Value,
-        platform: PlatformAdmission,
-    ) -> std::result::Result<(), Failure> {
-        let Some(session_id) = self.id else {
-            return Ok(());
-        };
-        let route = Route::new(identity, payload, account.info.id, account.info.generation)?;
-        let profile = route.profile(&state.guard.policy)?;
-        let flight = state.guard.flight(route.clone()).ok_or(Failure::Unknown)?;
-        let _entry = tokio::select! { _=self.cancelled()=>return Err(Failure::Terminated),entry=flight.lock()=>entry };
-        if self.dead() {
-            return Err(Failure::Terminated);
-        }
-        let key = route.clone();
-        let admission = state
-            .db
-            .call(move |conn| {
-                observations::admit(conn, &key, profile, chrono::Utc::now().timestamp())
-            })
-            .await
-            .map_err(|_| Failure::Unknown)?;
-        let order = match admission {
-            observations::Admission::Blocked => return Err(Failure::Unknown),
-            observations::Admission::Verified(order) => order,
-            observations::Admission::Probe(order) => {
-                let verdict = tokio::select! {
-                    _=self.cancelled()=>return Err(Failure::Terminated),
-                    _=wait_for_stop(state.stopped.clone())=>return Err(Failure::Unknown),
-                    outcome=round(state, identity, account, &route, platform)=>outcome.unwrap_or(Verdict::Unknown),
-                };
-                let signal = self.signal.clone();
-                let accepted = state
-                    .db
-                    .call(move |conn| {
-                        let accepted = observations::finish(
-                            conn,
-                            &route,
-                            order,
-                            verdict,
-                            session_id,
-                            chrono::Utc::now().timestamp(),
-                        )?;
-                        if accepted && verdict == Verdict::Downgrade {
-                            signal.cancel();
-                        }
-                        Ok(accepted)
-                    })
-                    .await
-                    .map_err(|_| Failure::Unknown)?;
-                if !accepted {
-                    return Err(Failure::Unknown);
-                }
-                match verdict {
-                    Verdict::Verified => {}
-                    Verdict::Unknown => return Err(Failure::Unknown),
-                    Verdict::Downgrade => return Err(Failure::Downgrade),
-                }
-                order
-            }
-        };
-        self.observed = Some(order);
-        if !token_is_active(state, identity).await {
-            return Err(Failure::Unknown);
-        }
-        if self.dead() {
-            Err(Failure::Terminated)
-        } else {
-            Ok(())
-        }
-    }
 }
 
 async fn round(
     state: &AppState,
-    identity: &Identity,
+    member: &Member,
     account: &Account,
     route: &Route,
-    platform: PlatformAdmission,
+    investigate: bool,
 ) -> Option<Verdict> {
     let rule = state.guard.policy.models.get(&route.model)?;
     let detector = tokio::task::spawn_blocking(observations::detector)
         .await
         .ok()??;
     let challenges = lmfpd::generate_challenges(3).ok()?;
-    // Reuse the caller's slot; parallelism must not exceed the normal admission limit.
+    // Background work owns its slots; never borrow the foreground request's permit.
+    let _first = loop {
+        if let Some(permit) = state.generation_slots.background(member.user) {
+            break permit;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     let permits: Vec<_> = (0..2)
-        .map_while(|_| state.generation_slots.acquire(identity.user_id).ok())
+        .map_while(|_| state.generation_slots.background(member.user))
         .collect();
     let replies = futures_util::stream::iter(challenges)
-        .map(|challenge| probe(state, identity, account, route, platform, challenge))
+        .map(|challenge| probe(state, member, account, route, investigate, challenge))
         .buffered(1 + permits.len())
         .collect::<Vec<_>>()
         .await;
@@ -409,10 +306,10 @@ impl Drop for PendingProbe<'_> {
 
 async fn probe(
     state: &AppState,
-    identity: &Identity,
+    member: &Member,
     account: &Account,
     route: &Route,
-    platform: PlatformAdmission,
+    investigate: bool,
     challenge: lmfpd::Challenge,
 ) -> Option<lmfpd::Output> {
     let upstream = state.upstream.as_ref()?;
@@ -426,7 +323,7 @@ async fn probe(
     let random = RequestId::new();
     let scope = crate::cache::prepare(
         &state.key,
-        identity.user_id,
+        member.user,
         &mut body,
         Some(&random.0),
         None,
@@ -438,7 +335,14 @@ async fn probe(
             account,
             "responses",
             &body,
-            Some((&scope.identity_session, &scope.thread)),
+            Some((
+                if investigate {
+                    &member.upstream_session
+                } else {
+                    &scope.identity_session
+                },
+                &scope.thread,
+            )),
             crate::upstream::InferenceHeaders {
                 turn_state: None,
                 responses_lite: route.lite,
@@ -446,7 +350,7 @@ async fn probe(
         )
         .ok()?;
     let request = upstream.encode_post(account, request).await;
-    if !token_is_active(state, identity).await {
+    if !enabled(state, member.user, &member.token).await.ok()? {
         return None;
     }
     let id = RequestId::new();
@@ -456,18 +360,19 @@ async fn probe(
     };
     let mut log = RequestLog::begin(
         state,
-        record(
-            identity,
-            &id,
-            account,
-            &route.model,
-            "model_guard",
-            "internal",
-        ),
+        RequestRecord {
+            request_id: id.0.clone(),
+            user_id: member.user,
+            token_id: member.token.clone(),
+            account_id: account.info.id,
+            surface: "model_guard",
+            model: route.model.clone(),
+            client_transport: "internal",
+        },
         "http_sse",
         account,
         &[],
-        platform,
+        member.platform,
         [None, None],
     )
     .await
