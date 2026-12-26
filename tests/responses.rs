@@ -300,6 +300,10 @@ impl Fixture {
         self.restart_with_guard(false).await;
     }
     async fn restart_with_guard(&mut self, model_guard_default: bool) {
+        self.restart_with_policy(guard_policy(model_guard_default))
+            .await;
+    }
+    async fn restart_with_policy(&mut self, model_guard: exetrouter::server_config::ModelGuard) {
         self.stop.take().unwrap().send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), &mut self.server)
             .await
@@ -328,7 +332,7 @@ impl Fixture {
             generations_per_user: 8,
             websockets_per_user: 8,
             fast_mode: false,
-            model_guard: guard_policy(model_guard_default),
+            model_guard,
         };
         self.server = tokio::spawn(server::serve(self.db.clone(), vec![1; 32], config, async {
             let _ = stopped.await;
@@ -1173,6 +1177,107 @@ async fn model_guard_exhausted_budget_or_missing_detector_never_forward_user_inp
     f.stop().await;
 }
 
+async fn wait_for_guard(f: &Fixture, sql: &'static str) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if f.db
+                .call(move |conn| Ok(conn.query_row(sql, [], |r| r.get::<_, bool>(0))?))
+                .await
+                .unwrap()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect(sql);
+}
+
+#[tokio::test]
+#[ignore = "requires pinned offline bank and public fingerprint triples; no live inference"]
+async fn model_guard_unguarded_demand_only_monitors_configured_accounts() {
+    let samples: Vec<Vec<String>> = serde_json::from_slice(
+        &std::fs::read(std::env::var_os("EXR_TEST_FINGERPRINTS").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut f = Fixture::start(false).await;
+    let model = "gpt-6.3-astra";
+    f.first_profile(&[model, "gpt-test"], "");
+    let mut body = request();
+    body["model"] = json!(model);
+    body["stream"] = json!(false);
+    assert_eq!(f.post(body.clone()).await.status(), 200);
+    let mut policy = guard_policy(false);
+    policy.monitor_unguarded = true;
+    f.restart_with_policy(policy).await;
+    f.mock
+        .fingerprint_replies
+        .lock()
+        .unwrap()
+        .extend(samples[1].clone());
+    f.mock.hold_fingerprints.store(true, Ordering::SeqCst);
+    assert_eq!(f.post(request()).await.status(), 200);
+    let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(f.post(body.clone()), f.post(body.clone()))
+    })
+    .await
+    .unwrap();
+    assert_eq!((a.status().as_u16(), b.status().as_u16()), (200, 200));
+    wait_for_guard(
+        &f,
+        "SELECT EXISTS(SELECT 1 FROM model_guard_checks WHERE trigger='initial')",
+    )
+    .await;
+    f.mock.hold_fingerprints.store(false, Ordering::SeqCst);
+    f.mock.fingerprint_gate.notify_waiters();
+    wait_for_guard(
+        &f,
+        "SELECT EXISTS(SELECT 1 FROM model_guard_observations WHERE incident_id IS NOT NULL)",
+    )
+    .await;
+    assert_eq!(f.post(body.clone()).await.status(), 200);
+    f.db.call(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM model_guard_checks", [], |r| r
+                .get::<_, usize>(0))?,
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM model_guard_sessions", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM usage_events WHERE session_digest IS NOT NULL",
+                [],
+                |r| r.get::<_, usize>(0)
+            )?,
+            0
+        );
+        conn.execute("UPDATE model_guard_observations SET expires_at=0", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    f.mock
+        .fingerprint_replies
+        .lock()
+        .unwrap()
+        .extend(samples[0].clone());
+    let mut socket = f.ws().await;
+    body["type"] = json!("response.create");
+    socket
+        .send(Message::Text(body.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(terminal(&mut socket).await["type"], "response.completed");
+    wait_for_guard(&f,"SELECT EXISTS(SELECT 1 FROM model_guard_checks WHERE trigger='recovery' AND verdict='verified' AND applied=1)").await;
+    socket.close(None).await.unwrap();
+    f.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires pinned offline bank and public fingerprint triples; no live inference"]
 async fn model_guard_real_detector_single_flight_and_durable_termination() {
@@ -1204,22 +1309,6 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
     let mut other = body.clone();
     other["prompt_cache_key"] = json!("session-b");
     other["reasoning"] = json!({"effort":"medium"});
-    async fn wait_for(f: &Fixture, sql: &'static str) {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                if f.db
-                    .call(move |conn| Ok(conn.query_row(sql, [], |r| r.get::<_, bool>(0))?))
-                    .await
-                    .unwrap()
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-        })
-        .await
-        .expect(sql);
-    }
     // One eligible account so these concurrent conversations share a check.
     {
         let mut headers = f.mock.quota_headers.lock().unwrap();
@@ -1248,7 +1337,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .hold_fingerprints
         .store(false, std::sync::atomic::Ordering::SeqCst);
     f.mock.fingerprint_gate.notify_waiters();
-    wait_for(
+    wait_for_guard(
         &f,
         "SELECT EXISTS(SELECT 1 FROM model_guard_observations WHERE verdict='verified')",
     )
@@ -1324,7 +1413,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
     .await
     .unwrap();
     assert_eq!(f.post(body.clone()).await.status(), 200);
-    wait_for(&f,"SELECT EXISTS(SELECT 1 FROM terminated_sessions) AND EXISTS(SELECT 1 FROM model_guard_sessions WHERE verdict='verified')").await;
+    wait_for_guard(&f,"SELECT EXISTS(SELECT 1 FROM terminated_sessions) AND EXISTS(SELECT 1 FROM model_guard_sessions WHERE verdict='verified')").await;
     let tail = tokio::time::timeout(Duration::from_secs(5), live.text())
         .await
         .unwrap()
@@ -1386,7 +1475,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .unwrap()
         .extend(samples[0].clone());
     assert_eq!(f.post(other.clone()).await.status(), 200);
-    wait_for(
+    wait_for_guard(
         &f,
         "SELECT count(*)=2 FROM model_guard_observations WHERE checking_until=0",
     )
@@ -1445,7 +1534,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
             break;
         }
     }
-    wait_for(
+    wait_for_guard(
         &f,
         "SELECT count(*)=2 FROM model_guard_observations WHERE verdict='verified'",
     )

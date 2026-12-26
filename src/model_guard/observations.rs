@@ -189,10 +189,26 @@ pub(crate) fn exclusions(
     Ok(result)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Demand {
+    Guarded(Digest),
+    Recovery,
+    Unguarded,
+}
+
+impl Demand {
+    pub(crate) fn session(self) -> Option<Digest> {
+        match self {
+            Self::Guarded(d) => Some(d),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn admit(
     conn: &mut Connection,
     route: &Route,
-    digest: Option<Digest>,
+    demand: Demand,
     policy: &ModelGuard,
     now: i64,
 ) -> Result<Admission> {
@@ -201,6 +217,10 @@ pub(crate) fn admit(
     if !current(&tx, id, generation)? {
         return Ok(Admission::Blocked);
     }
+    if matches!(demand, Demand::Unguarded) && !policy.monitor_unguarded {
+        return Ok(Admission::Blocked);
+    }
+    let digest = demand.session();
     if let Some(d) = digest {
         if terminated(&tx, d)? {
             return Ok(Admission::Blocked);
@@ -232,7 +252,7 @@ pub(crate) fn admit(
             );
         }
     }
-    if digest.is_none() && incident.is_none() {
+    if matches!(demand, Demand::Recovery) && incident.is_none() {
         return Ok(Admission::Blocked);
     }
     let parent = if id < 0 {
@@ -420,7 +440,7 @@ mod tests {
             annotate(db, &p, &mut rows, now).unwrap();
             serde_json::to_value(rows.remove(0).model_guard).unwrap()
         };
-        let Monitor(order) = admit(&mut db, &r, Some(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 100).unwrap() else {
             panic!()
         };
         assert_eq!(snapshot(&db, 100)["models"][0]["status"], "checking");
@@ -447,7 +467,7 @@ mod tests {
         assert_eq!(m["terminated"], 1);
         assert_eq!(m["verified"], 1);
         assert_eq!(m["investigated"], 2);
-        let Recover(retry) = admit(&mut db, &r, None, &p, 1001).unwrap() else {
+        let Recover(retry) = admit(&mut db, &r, Demand::Recovery, &p, 1001).unwrap() else {
             panic!()
         };
         assert_eq!(snapshot(&db, 1001)["models"][0]["status"], "recovering");
@@ -460,7 +480,7 @@ mod tests {
     #[test]
     fn only_a_current_session_result_can_terminate() {
         let (mut db, r, p) = fixture();
-        let Monitor(order) = admit(&mut db, &r, Some(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 100).unwrap() else {
             panic!()
         };
         assert!(finish(&mut db, &r, order, Verdict::Downgrade, &[CHAT], &p, 101).unwrap());
@@ -471,12 +491,18 @@ mod tests {
             .avoid
             .is_empty());
         let first = claim(&mut db, order, CHAT, &p, 102).unwrap().unwrap();
-        assert_eq!(admit(&mut db, &r, Some(CHAT), &p, 103).unwrap(), Blocked);
+        assert_eq!(
+            admit(&mut db, &r, Demand::Guarded(CHAT), &p, 103).unwrap(),
+            Blocked
+        );
         assert!(claim(&mut db, order, CHAT, &p, 103).unwrap().is_none());
         assert!(!resolve(&mut db, first, CHAT, Verdict::Unknown, &p, 104).unwrap());
-        assert_eq!(admit(&mut db, &r, Some(CHAT), &p, 133).unwrap(), Blocked);
         assert_eq!(
-            admit(&mut db, &r, Some(CHAT), &p, 134).unwrap(),
+            admit(&mut db, &r, Demand::Guarded(CHAT), &p, 133).unwrap(),
+            Blocked
+        );
+        assert_eq!(
+            admit(&mut db, &r, Demand::Guarded(CHAT), &p, 134).unwrap(),
             Investigate(order)
         );
         let next = claim(&mut db, order, CHAT, &p, 134).unwrap().unwrap();
@@ -507,12 +533,15 @@ mod tests {
     #[test]
     fn quarantine_requires_positive_recovery_and_fences_old_investigations() {
         let (mut db, r, p) = fixture();
-        let Monitor(order) = admit(&mut db, &r, Some(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 100).unwrap() else {
             panic!()
         };
         finish(&mut db, &r, order, Verdict::Downgrade, &[CHAT], &p, 101).unwrap();
-        assert_eq!(admit(&mut db, &r, None, &p, 1000).unwrap(), Blocked);
-        let Recover(retry) = admit(&mut db, &r, None, &p, 1001).unwrap() else {
+        assert_eq!(
+            admit(&mut db, &r, Demand::Recovery, &p, 1000).unwrap(),
+            Blocked
+        );
+        let Recover(retry) = admit(&mut db, &r, Demand::Recovery, &p, 1001).unwrap() else {
             panic!()
         };
         finish(&mut db, &r, retry, Verdict::Unknown, &[], &p, 1002).unwrap();
@@ -520,35 +549,35 @@ mod tests {
         assert_eq!(excluded.avoid, [1]);
         assert_eq!(excluded.due, [1]);
         let ticket = claim(&mut db, order, CHAT, &p, 1902).unwrap().unwrap();
-        let Recover(retry) = admit(&mut db, &r, None, &p, 1902).unwrap() else {
+        let Recover(retry) = admit(&mut db, &r, Demand::Recovery, &p, 1902).unwrap() else {
             panic!()
         };
         finish(&mut db, &r, retry, Verdict::Verified, &[], &p, 1903).unwrap();
         assert!(!resolve(&mut db, ticket, CHAT, Verdict::Downgrade, &p, 1904).unwrap());
         assert_eq!(
-            admit(&mut db, &r, Some(CHAT), &p, 1904).unwrap(),
+            admit(&mut db, &r, Demand::Guarded(CHAT), &p, 1904).unwrap(),
             Allow(retry)
         );
     }
     #[test]
     fn only_time_not_usage_count_expires_verified_checks() {
         let (mut db, r, p) = fixture();
-        let Monitor(order) = admit(&mut db, &r, Some(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 100).unwrap() else {
             panic!()
         };
         finish(&mut db, &r, order, Verdict::Verified, &[], &p, 101).unwrap();
         for _ in 0..50 {
             assert_eq!(
-                admit(&mut db, &r, Some(CHAT), &p, 3700).unwrap(),
+                admit(&mut db, &r, Demand::Guarded(CHAT), &p, 3700).unwrap(),
                 Allow(order)
             );
         }
-        let Monitor(next) = admit(&mut db, &r, Some(CHAT), &p, 3701).unwrap() else {
+        let Monitor(next) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 3701).unwrap() else {
             panic!()
         };
         finish(&mut db, &r, next, Verdict::Verified, &[], &p, 3702).unwrap();
         assert_eq!(
-            admit(&mut db, &r, Some(CHAT), &p, 3703).unwrap(),
+            admit(&mut db, &r, Demand::Guarded(CHAT), &p, 3703).unwrap(),
             Allow(next)
         );
     }
@@ -560,15 +589,15 @@ mod tests {
             model: "other".into(),
             ..r.clone()
         };
-        let Monitor(old) = admit(&mut db, &r, Some(CHAT), &p, 100).unwrap() else {
+        let Monitor(old) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 100).unwrap() else {
             panic!()
         };
         assert_eq!(
-            admit(&mut db, &other, Some(CHAT), &p, 101).unwrap(),
+            admit(&mut db, &other, Demand::Guarded(CHAT), &p, 101).unwrap(),
             Blocked
         );
         assert!(matches!(
-            admit(&mut db, &other, Some(CHAT), &p, 100 + LEASE).unwrap(),
+            admit(&mut db, &other, Demand::Guarded(CHAT), &p, 100 + LEASE).unwrap(),
             Monitor(_)
         ));
         assert!(!finish(

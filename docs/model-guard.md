@@ -16,7 +16,7 @@ Rotation copies the override. The server checks policy
 on each request, including the next frame of an open WebSocket. Enabling this
 costs upstream quota, including billable usage on Platform. The account check runs in
 the background. **Output can arrive before detection and cannot be recalled.**
-Idle accounts and unguarded traffic do not trigger probes.
+Idle accounts never trigger probes. By default only guarded requests do.
 
 ## Server configuration
 
@@ -25,6 +25,15 @@ for inheriting tokens. `exrd serve --model-guard-default true|false` overrides
 the saved default. Standalone defaults to off. Explicit token overrides take
 precedence in both modes. `exr token show TOKEN_ID --json` reports the override
 as `model_guard` (`true`, `false` or `null` for inherit).
+
+Set `model_guard.monitor_unguarded` to `true` to let all inference requests
+for models listed in `model_guard.models` trigger background account checks
+and recovery, even when the token explicitly disables guard enforcement.
+This setting defaults to `false` and is independent of `model_guard.default`.
+Unguarded traffic does not wait for verification, require a session ID, avoid
+quarantined routes, or enter session investigations. A confirmed downgrade
+still protects guarded conversations on that route. Both sources of demand
+share one verification interval, in-flight check and subscription budget.
 
 There are no built-in model mappings. Configure `model_guard.models` before
 enabling the guard. An omitted or empty map blocks guarded requests without
@@ -38,6 +47,7 @@ server after changing the map. Standalone uses the defaults.
 {
   "model_guard": {
     "default": false,
+    "monitor_unguarded": false,
     "verification_interval_seconds": 3600,
     "quarantine_seconds": 900,
     "weekly_budget_percent": 2,
@@ -95,7 +105,7 @@ There is no shared model guard affinity. New conversations exclude quarantined
 routes for the requested model, including during failover. Verification and
 quarantine span reasoning efforts, service tiers and Lite settings.
 
-On first use or the next guarded request after expiry, the router starts one
+On first use or the next eligible request after expiry, the router starts one
 background round per resource, credential generation and model. The account
 probe uses the triggering request’s effort, tier and Lite settings; routing
 differences specific to another setting may therefore go undetected.

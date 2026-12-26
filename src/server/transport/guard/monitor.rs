@@ -1,7 +1,7 @@
 //! Demand-driven account monitoring. The route lock covers registration and
 //! transitions only; neither foreground admission nor cancellation waits for probes.
 use super::*;
-use observations::Admission;
+use observations::{Admission, Demand};
 
 pub(super) type Flight = Arc<tokio::sync::Mutex<Watch>>;
 #[derive(Default)]
@@ -15,7 +15,7 @@ pub(super) struct Watch {
 // Never retain a bearer, request body, raw cache key or upstream credential.
 pub(super) struct Member {
     pub(super) options: ProbeOptions,
-    pub(super) id: SessionId,
+    pub(super) demand: Demand,
     pub(super) user: i64,
     pub(super) token: String,
     pub(super) upstream_session: String,
@@ -53,13 +53,13 @@ impl Session {
                     route.generation = selected.info.generation;
                     let member = Arc::new(Member {
                         options: ProbeOptions::new(identity, payload)?,
-                        id,
+                        demand: Demand::Recovery,
                         user: identity.user_id,
                         token: identity.token_id.clone(),
                         upstream_session: String::new(),
                         platform: PlatformAdmission::Ordinary,
                     });
-                    let _ = schedule(state, route, member, true).await;
+                    let _ = schedule(state, route, member).await;
                 }
             }
         }
@@ -75,17 +75,43 @@ impl Session {
         platform: PlatformAdmission,
         upstream_session: &str,
     ) -> std::result::Result<(), Failure> {
-        let Some(id) = self.id else { return Ok(()) };
+        let policy = &state.guard.policy;
+        if self.id.is_none()
+            && !(policy.monitor_unguarded
+                && payload["model"]
+                    .as_str()
+                    .is_some_and(|m| policy.models.contains_key(m)))
+        {
+            return Ok(());
+        }
         let route = Route::new(payload, account.info.id, account.info.generation)?;
+        let options = match ProbeOptions::new(identity, payload) {
+            Err(_) if self.id.is_none() => return Ok(()),
+            other => other?,
+        };
         let member = Arc::new(Member {
-            options: ProbeOptions::new(identity, payload)?,
-            id,
+            options,
+            demand: self.id.map_or(Demand::Unguarded, Demand::Guarded),
             user: identity.user_id,
             token: identity.token_id.clone(),
-            upstream_session: upstream_session.into(),
+            upstream_session: if self.id.is_some() {
+                upstream_session.into()
+            } else {
+                String::new()
+            },
             platform,
         });
-        let result = schedule(state, route, member.clone(), false).await;
+        if self.id.is_none() {
+            // No foreground wait, conversation membership or enforcement for passive demand.
+            let app = state.clone();
+            state.jobs.spawn(async move {
+                if observations::available().await {
+                    let _ = schedule(&app, route, member).await;
+                }
+            });
+            return Ok(());
+        };
+        let result = schedule(state, route, member.clone()).await;
         if self.dead() {
             return Err(Failure::Terminated);
         }
@@ -102,14 +128,16 @@ async fn schedule(
     state: &Arc<AppState>,
     route: Route,
     member: Arc<Member>,
-    recovery: bool,
 ) -> std::result::Result<Flight, Failure> {
+    let demand = member.demand;
     let flight = state.guard.flight(route.clone()).ok_or(Failure::Unknown)?;
     let mut watch = flight.lock().await;
     watch.active.retain(|w| w.strong_count() > 0);
-    let id = member.id;
     if watch.checking.is_some() {
-        if recovery || watch.exposed.len() >= 1024 && !watch.exposed.contains_key(&id) {
+        let Some(id) = member.demand.session() else {
+            return Err(Failure::Unknown);
+        };
+        if watch.exposed.len() >= 1024 && !watch.exposed.contains_key(&id) {
             return Err(Failure::Unknown);
         }
         watch.exposed.insert(id, member.clone());
@@ -118,21 +146,14 @@ async fn schedule(
         let app = state.clone();
         let admission = state
             .db
-            .call(move |conn| {
-                observations::admit(
-                    conn,
-                    &key,
-                    (!recovery).then_some(id),
-                    &app.guard.policy,
-                    now(),
-                )
-            })
+            .call(move |conn| observations::admit(conn, &key, demand, &app.guard.policy, now()))
             .await
             .map_err(|_| Failure::Unknown)?;
         match admission {
             Admission::Blocked => return Err(Failure::Unknown),
             Admission::Allow(_) => {}
             Admission::Investigate(incident) => {
+                let id = member.demand.session().ok_or(Failure::Unknown)?;
                 let permit = watch
                     .retries
                     .get_or_insert_with(|| Arc::new(Semaphore::new(2)))
@@ -164,9 +185,11 @@ async fn schedule(
                         .active
                         .iter()
                         .filter_map(Weak::upgrade)
-                        .map(|m| (m.id, m))
+                        .filter_map(|m| Some((m.demand.session()?, m)))
                         .collect();
-                    watch.exposed.insert(id, member.clone());
+                    if let Some(id) = member.demand.session() {
+                        watch.exposed.insert(id, member.clone());
+                    }
                 }
                 state.jobs.spawn(monitor(
                     state.clone(),
@@ -181,7 +204,9 @@ async fn schedule(
             }
         }
     }
-    watch.active.push(Arc::downgrade(&member));
+    if member.demand.session().is_some() {
+        watch.active.push(Arc::downgrade(&member));
+    }
     drop(watch);
     Ok(flight)
 }
@@ -271,7 +296,9 @@ async fn monitor(
 async fn investigate(state: Arc<AppState>, route: Route, member: Arc<Member>, ticket: i64) {
     let verdict = check(&state, &route, &member, true, ticket).await;
     let app = state.clone();
-    let id = member.id;
+    let Some(id) = member.demand.session() else {
+        return;
+    };
     if state
         .db
         .call(move |conn| {

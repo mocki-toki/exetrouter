@@ -353,7 +353,8 @@ async fn probe(
         )
         .ok()?;
     let request = upstream.encode_post(account, request).await;
-    if !enabled(state, member.user, &member.token).await.ok()? {
+    let guarded = enabled(state, member.user, &member.token).await.ok()?;
+    if !guarded && (investigate || !state.guard.policy.monitor_unguarded) {
         return None;
     }
     let id = RequestId::new();
@@ -364,7 +365,11 @@ async fn probe(
     let mut log = RequestLog::begin(
         state,
         RequestRecord {
-            session_digest: investigate.then_some(member.id),
+            session_digest: if investigate {
+                member.demand.session()
+            } else {
+                None
+            },
             model_guard_check_id: Some(check_id),
             request_id: id.0.clone(),
             user_id: usage::GUARD_USER,

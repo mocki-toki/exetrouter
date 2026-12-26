@@ -13,6 +13,7 @@ pub struct ModelRule {
 #[serde(default, deny_unknown_fields)]
 pub struct ModelGuard {
     pub default: bool,
+    pub monitor_unguarded: bool,
     pub verification_interval_seconds: u32,
     pub quarantine_seconds: u32,
     pub weekly_budget_percent: f64,
@@ -24,6 +25,7 @@ impl Default for ModelGuard {
     fn default() -> Self {
         Self {
             default: false,
+            monitor_unguarded: false,
             verification_interval_seconds: 3600,
             quarantine_seconds: 900,
             weekly_budget_percent: 2.0,
@@ -123,13 +125,13 @@ mod tests {
     fn model_guard_defaults_and_models_are_independent() {
         let parse = |value| serde_json::from_value::<Config>(value).unwrap().model_guard;
         let omitted = parse(serde_json::json!({}));
-        assert!(!omitted.default && omitted.models.is_empty());
+        assert!(!omitted.default && !omitted.monitor_unguarded && omitted.models.is_empty());
         let enabled = parse(serde_json::json!({"model_guard":{"default":true}}));
         assert!(enabled.default && enabled.models.is_empty());
         let mapped = parse(
-            serde_json::json!({"model_guard":{"models":{"requested":{"downgrades":["fallback"]}}}}),
+            serde_json::json!({"model_guard":{"monitor_unguarded":true,"models":{"requested":{"downgrades":["fallback"]}}}}),
         );
-        assert!(!mapped.default);
+        assert!(!mapped.default && mapped.monitor_unguarded);
         assert_eq!(mapped.models["requested"].downgrades, ["fallback"]);
     }
 }
