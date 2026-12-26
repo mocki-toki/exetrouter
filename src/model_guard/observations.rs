@@ -157,8 +157,8 @@ pub(crate) fn admit(
         }
     }
     let order = crate::health::next(&tx)?;
-    tx.execute("INSERT INTO model_guard_observations(account_id,resource_id,generation,model,profile,verdict,observed_at,expires_at,checking_until,buffering_seen,request_order)
-        VALUES(?1,?2,?3,?4,?5,'unknown',?6,?6,?7,0,?8)
+    tx.execute("INSERT INTO model_guard_observations(account_id,resource_id,generation,model,profile,verdict,observed_at,expires_at,checking_until,request_order)
+        VALUES(?1,?2,?3,?4,?5,'unknown',?6,?6,?7,?8)
         ON CONFLICT(profile,resource_id) DO UPDATE SET checking_until=excluded.checking_until,request_order=excluded.request_order",
         params![parent,id,generation,route.model,profile,now,now+LEASE,order])?;
     tx.commit()?;
@@ -270,16 +270,6 @@ pub(crate) fn resolve(
     Ok(verdict == Verdict::Downgrade)
 }
 
-pub(crate) fn observe_hint(conn: &Connection, order: i64, buffering: Option<bool>) -> Result<bool> {
-    // Only invalidate the exact positive observation that admitted this request.
-    let sql = match buffering {
-        Some(true)=>"UPDATE model_guard_observations SET buffering_seen=1 WHERE request_order=?1 AND incident IS NULL",
-        Some(false)=>"UPDATE model_guard_observations SET expires_at=0 WHERE request_order=?1 AND verdict='verified' AND buffering_seen=1 AND expires_at>0",
-        None=>"UPDATE model_guard_observations SET expires_at=0 WHERE request_order=?1 AND verdict='verified' AND expires_at>0",
-    };
-    Ok(conn.execute(sql, [order])? == 1 && buffering != Some(true))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,7 +362,7 @@ mod tests {
         );
     }
     #[test]
-    fn usage_count_does_not_expire_checks_and_hints_are_fenced() {
+    fn only_time_not_usage_count_expires_verified_checks() {
         let (mut db, r, p) = fixture();
         let Monitor(order) = admit(&mut db, &r, PROFILE, Some(CHAT), &p, 100).unwrap() else {
             panic!()
@@ -388,14 +378,10 @@ mod tests {
             panic!()
         };
         finish(&mut db, &r, next, Verdict::Verified, &[], &p, 3702).unwrap();
-        assert!(!observe_hint(&db, next, Some(false)).unwrap());
-        assert!(!observe_hint(&db, next, Some(true)).unwrap());
-        assert!(!observe_hint(&db, order, Some(false)).unwrap());
-        assert!(observe_hint(&db, next, Some(false)).unwrap());
-        assert!(matches!(
+        assert_eq!(
             admit(&mut db, &r, PROFILE, Some(CHAT), &p, 3703).unwrap(),
-            Monitor(_)
-        ));
+            Allow(next)
+        );
     }
     #[test]
     fn budget_reserves_concurrent_rounds_and_releases_abandoned_leases() {

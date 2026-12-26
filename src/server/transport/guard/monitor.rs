@@ -14,8 +14,6 @@ pub(super) struct Watch {
 
 // Never retain a bearer, request body, raw cache key or upstream credential.
 pub(super) struct Member {
-    state: Weak<AppState>,
-    route: Route,
     id: SessionId,
     pub(super) user: i64,
     pub(super) token: String,
@@ -28,40 +26,6 @@ fn now() -> i64 {
 }
 
 impl Session {
-    pub(in crate::server::transport) async fn observe_model(&self, event: &Value) {
-        let Some((_, member)) = &self.membership else {
-            return;
-        };
-        if event
-            .pointer("/response/model")
-            .and_then(Value::as_str)
-            .is_some_and(|model| model != member.route.model)
-        {
-            self.observe_hint(None).await;
-        }
-    }
-    pub(in crate::server::transport) async fn observe_hint(&self, buffering: Option<bool>) {
-        let (Some(order), Some((_, member))) = (self.observed, &self.membership) else {
-            return;
-        };
-        let Some(state) = member.state.upgrade() else {
-            return;
-        };
-        match state
-            .db
-            .call(move |conn| observations::observe_hint(conn, order, buffering))
-            .await
-        {
-            Ok(true) => {
-                if let Ok(profile) = member.route.profile(&state.guard.policy) {
-                    let _ = schedule(&state, member.route.clone(), profile, member.clone(), false)
-                        .await;
-                }
-            }
-            Ok(false) => {}
-            Err(_) => tracing::warn!(event = "model_guard_hint_failed"),
-        }
-    }
     pub(in crate::server::transport) async fn exclusions(
         &mut self,
         state: &Arc<AppState>,
@@ -91,8 +55,6 @@ impl Session {
                     route.resource = selected.info.id;
                     route.generation = selected.info.generation;
                     let member = Arc::new(Member {
-                        state: Arc::downgrade(state),
-                        route: route.clone(),
                         id,
                         user: identity.user_id,
                         token: identity.token_id.clone(),
@@ -119,8 +81,6 @@ impl Session {
         let route = Route::new(identity, payload, account.info.id, account.info.generation)?;
         let profile = route.profile(&state.guard.policy)?;
         let member = Arc::new(Member {
-            state: Arc::downgrade(state),
-            route: route.clone(),
             id,
             user: identity.user_id,
             token: identity.token_id.clone(),
@@ -131,9 +91,8 @@ impl Session {
         if self.dead() {
             return Err(Failure::Terminated);
         }
-        let (flight, order) = result?;
+        let flight = result?;
         self.membership = Some((flight, member));
-        self.observed = Some(order);
         if !token_is_active(state, identity).await {
             return Err(Failure::Unknown);
         }
@@ -147,17 +106,16 @@ async fn schedule(
     profile: SessionId,
     member: Arc<Member>,
     recovery: bool,
-) -> std::result::Result<(Flight, i64), Failure> {
+) -> std::result::Result<Flight, Failure> {
     let flight = state.guard.flight(route.clone()).ok_or(Failure::Unknown)?;
     let mut watch = flight.lock().await;
     watch.active.retain(|w| w.strong_count() > 0);
     let id = member.id;
-    let order = if let Some(order) = watch.checking {
+    if watch.checking.is_some() {
         if recovery || watch.exposed.len() >= 1024 && !watch.exposed.contains_key(&id) {
             return Err(Failure::Unknown);
         }
         watch.exposed.insert(id, member.clone());
-        order
     } else {
         let key = route.clone();
         let app = state.clone();
@@ -177,7 +135,7 @@ async fn schedule(
             .map_err(|_| Failure::Unknown)?;
         match admission {
             Admission::Blocked => return Err(Failure::Unknown),
-            Admission::Allow(order) => order,
+            Admission::Allow(_) => {}
             Admission::Investigate(incident) => {
                 let permit = watch
                     .retries
@@ -224,13 +182,12 @@ async fn schedule(
                 if recovering {
                     return Err(Failure::Unknown);
                 }
-                order
             }
         }
-    };
+    }
     watch.active.push(Arc::downgrade(&member));
     drop(watch);
-    Ok((flight, order))
+    Ok(flight)
 }
 
 async fn check(state: &AppState, route: &Route, member: &Member, session: bool) -> Verdict {

@@ -401,6 +401,7 @@ impl AdmissionError {
 }
 
 struct RequestLog {
+    buffering: usage::SafetyBuffering,
     admission: Arc<Admission>,
     db: Database,
     id: String,
@@ -621,6 +622,7 @@ impl RequestLog {
             .await
             .map_err(|_| AdmissionError::Storage)??;
         Ok(Self {
+            buffering: Default::default(),
             admission,
             db: state.db.clone(),
             id,
@@ -797,6 +799,7 @@ impl RequestLog {
             return Ok(());
         }
         let outcome = RequestOutcome {
+            buffering: std::mem::take(&mut self.buffering),
             status,
             counters,
             upstream_transport: self.transport,
@@ -864,6 +867,7 @@ impl RequestLog {
             transport_error_kind=failure.transport_error_kind,close_code=failure.close_code);
     }
     async fn observe(&mut self, event: &mut Value) -> Result<bool> {
+        self.buffering.event(event);
         let received = chrono::Utc::now();
         let kind = event
             .get("type")
@@ -2046,7 +2050,7 @@ pub(super) async fn http(
                 return error(StatusCode::SERVICE_UNAVAILABLE, "service_stopping", "service stopping");
             },
             socket=upstream.websocket(&account,(&session,&thread),true,&dispatch_payload,responses_lite).instrument(tracing::info_span!("upstream_handshake", request_id=%id.0))=>match socket {
-                Ok((socket, _headers))=>Some(socket),
+                Ok((socket, headers))=>{log.buffering.headers(&headers);Some(socket)},
                 Err(crate::upstream::SocketError::Cooldown(until))=> {
                     let _=log.finish("local_rejected", Counters::default()).await;
                     return cooldown_error(until);
@@ -2169,16 +2173,7 @@ pub(super) async fn http(
                     );
                 }
             };
-            if account.info.id > 0 && response.status().is_success() {
-                guard
-                    .observe_hint(Some(
-                        response
-                            .headers()
-                            .get("x-codex-safety-buffering-enabled")
-                            .is_some_and(|v| v == "true"),
-                    ))
-                    .await;
-            }
+            log.buffering.headers(response.headers());
             response_headers = response_metadata(response.headers());
             log.request_id = response
                 .headers()
@@ -2443,7 +2438,6 @@ pub(super) async fn http(
                     let mut routing = Vec::new();
                     let ended = match &mut frame.event {
                         Some(event) => {
-                            guard.observe_model(event).await;
                             let ended=log.observe(event).await.inspect_err(|_| end_reason="event_observation_failed")?;
                             routing=log.project_routing(event).inspect_err(|_| end_reason="routing_projection_failed")?;
                             frame.wire = format!("event: {}\ndata: {}\n\n", event["type"].as_str().unwrap_or("error"), event).into_bytes();
@@ -2720,6 +2714,7 @@ pub(super) async fn embeddings(
             "upstream interrupted",
         );
     };
+    log.buffering.headers(response.headers());
     let status = response.status();
     if !status.is_success() {
         let headers = response.headers().clone();
@@ -2958,6 +2953,7 @@ impl<'a> WsSource<'a> {
         response: reqwest::Response,
         log: &mut RequestLog,
     ) -> std::result::Result<(Self, HeaderMap), WsInterruption> {
+        log.buffering.headers(response.headers());
         log.request_id = response
             .headers()
             .get("x-request-id")
@@ -4730,7 +4726,10 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 }
             };
             let handshake_metadata = match metadata.take() {
-                Some(headers) => ws_response_metadata(&headers, &log, identity.observe_account),
+                Some(headers) => {
+                    log.buffering.headers(&headers);
+                    ws_response_metadata(&headers, &log, identity.observe_account)
+                }
                 None if identity.observe_account => {
                     ws_response_metadata(&HeaderMap::new(), &log, true)
                 }
@@ -4961,7 +4960,6 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         )
                     );
                     liveness.response_started |= !safe_to_switch;
-                    guard.observe_model(&event).await;
                     let terminal = log.observe(&mut event).await.map_err(|error| {
                         error
                             .downcast::<WsInterruption>()

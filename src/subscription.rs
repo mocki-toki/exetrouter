@@ -251,8 +251,7 @@ mod tests {
             },
         )
         .unwrap();
-        db.execute_batch("ALTER TABLE access_tokens DROP COLUMN model_guard;")
-            .unwrap();
+        db.execute_batch(crate::store::DROP_GUARD_COLUMNS).unwrap();
         db.pragma_update(None, "user_version", 16).unwrap();
         crate::init(&db).unwrap();
         assert_eq!(snapshot(&db, 1).unwrap(), Some(expected));

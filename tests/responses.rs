@@ -1018,6 +1018,48 @@ async fn codex_responses_ignores_output_limit_through_a_stateless_tool_cycle() {
 }
 
 #[tokio::test]
+async fn safety_buffering_is_passive_and_scoped_to_one_usage_event() {
+    let f = Fixture::start(false).await;
+    let mut body = request();
+    body["stream"] = json!(false);
+    {
+        let mut headers = f.mock.quota_headers.lock().unwrap();
+        headers.insert("x-codex-safety-buffering-enabled", "false".parse().unwrap());
+        headers.insert(
+            "x-codex-safety-buffering-faster-model",
+            "invalid model name".parse().unwrap(),
+        );
+    }
+    assert_eq!(f.post(body.clone()).await.status(), 200);
+    f.mock.quota_headers.lock().unwrap().clear();
+    let mut socket = f.ws().await;
+    body["type"] = json!("response.create");
+    for mode in ["buffering_metadata", ""] {
+        body["test_mode"] = json!(mode);
+        socket
+            .send(Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(terminal(&mut socket).await["type"], "response.completed");
+    }
+    socket.close(None).await.unwrap();
+    let rows=f.db.call(|conn|{
+        let mut stmt=conn.prepare("SELECT safety_buffering_enabled,safety_buffering_faster_model FROM usage_events ORDER BY id")?;
+        let rows=stmt.query_map([],|r|Ok((r.get::<_,Option<bool>>(0)?,r.get::<_,Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }).await.unwrap();
+    assert_eq!(
+        rows,
+        [
+            (Some(false), None),
+            (Some(true), Some("fixture-fast".into())),
+            (None, None)
+        ]
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
 async fn model_guard_inherits_server_policy_and_can_override_it_off() {
     let mut f = Fixture::start(false).await;
     f.restart_with_guard(true).await;
@@ -1178,6 +1220,14 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .expect(sql);
     }
     let second = f.add_account(&[model], false).await;
+    {
+        let mut headers = f.mock.quota_headers.lock().unwrap();
+        headers.insert("x-codex-safety-buffering-enabled", "true".parse().unwrap());
+        headers.insert(
+            "x-codex-safety-buffering-faster-model",
+            "fixture-faster".parse().unwrap(),
+        );
+    }
     f.mock
         .hold_fingerprints
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1212,6 +1262,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
     );
     let original =
         f.db.call(|conn| {
+            assert_eq!(conn.query_row("SELECT count(*) FROM usage_events WHERE safety_buffering_enabled=1 AND safety_buffering_faster_model='fixture-faster'",[],|r|r.get::<_,usize>(0))?,5);
             Ok(conn.query_row(
                 "SELECT resource_id FROM model_guard_observations",
                 [],
@@ -1228,6 +1279,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .windows(2)
         .all(|a| a[0] == a[1]));
     // Collect the exact upstream identities from ordinary calls, independent of order.
+    f.mock.quota_headers.lock().unwrap().clear();
     let mut streaming = body.clone();
     streaming["stream"] = json!(true);
     streaming["test_mode"] = json!("wait");

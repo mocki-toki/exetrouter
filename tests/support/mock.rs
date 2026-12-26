@@ -582,6 +582,12 @@ async fn websocket(
                         state.next_response.fetch_add(1, Ordering::SeqCst) + 1
                     );
                     let mode = mode(&state, &body, &account);
+                    if mode == "buffering_metadata" {
+                        for metadata in [json!({"type":"safety_buffering","retry_model":"fixture-fast","reasons":["ignored"]}),json!({"type":"safety_buffering_released"})] {
+                            let event=json!({"type":"response.metadata","metadata":metadata});
+                            if socket.send(Message::Text(event.to_string().into())).await.is_err(){return;}
+                        }
+                    }
                     if mode == "message_too_big" {
                         let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
                             code: 1009,

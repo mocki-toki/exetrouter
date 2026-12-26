@@ -1,5 +1,8 @@
 -- NULL inherits the server default. Reviewed rollback retains terminations.
 ALTER TABLE access_tokens ADD COLUMN model_guard INTEGER CHECK(model_guard IN (0,1));
+-- Passive per-request diagnostics, never inputs to model guard policy.
+ALTER TABLE usage_events ADD COLUMN safety_buffering_enabled INTEGER CHECK(safety_buffering_enabled IN (0,1));
+ALTER TABLE usage_events ADD COLUMN safety_buffering_faster_model TEXT;
 CREATE TABLE IF NOT EXISTS terminated_sessions (
     digest BLOB PRIMARY KEY CHECK(length(digest)=32),
     reason TEXT NOT NULL,
@@ -18,7 +21,6 @@ CREATE TABLE IF NOT EXISTS model_guard_observations (
     expires_at INTEGER NOT NULL,
     checking_until INTEGER NOT NULL DEFAULT 0,
     incident INTEGER,
-    buffering_seen INTEGER NOT NULL CHECK(buffering_seen IN (0,1)),
     request_order INTEGER NOT NULL UNIQUE,
     PRIMARY KEY(profile, resource_id)
 ) WITHOUT ROWID;

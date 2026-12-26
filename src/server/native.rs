@@ -445,7 +445,7 @@ async fn handle(
             (result,_)=>result,
         };
         let status = match &result { Ok((status, _)) if status.is_success() => "completed", Ok(_) => "failed", Err(status) => status };
-        let outcome = RequestOutcome { status, counters, upstream_transport: "http", upstream_request_id: None, upstream_response_id: None,
+        let outcome = RequestOutcome { buffering:Default::default(), status, counters, upstream_transport: "http", upstream_request_id: None, upstream_response_id: None,
             duration_ms: start.elapsed().as_millis().min(i64::MAX as u128) as i64 };
         let request_id = id.0.clone();
         if state.db.call(move |conn| usage::finish_request(conn, &request_id, &outcome)).await.is_err() {

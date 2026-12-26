@@ -111,7 +111,89 @@ pub fn begin_request(conn: &Connection, record: &RequestRecord) -> Result<()> {
     Ok(())
 }
 
+/// Passive upstream diagnostics. Never retain free-form metadata, reasons or use cases.
+#[derive(Default)]
+pub(crate) struct SafetyBuffering {
+    enabled: Option<bool>,
+    faster_model: Option<String>,
+}
+
+impl SafetyBuffering {
+    const ENABLED: &'static str = "x-codex-safety-buffering-enabled";
+    const FASTER: &'static str = "x-codex-safety-buffering-faster-model";
+
+    fn model(&mut self, value: Option<&str>) {
+        if let Some(id) = value.filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+        }) {
+            self.faster_model = Some(id.to_owned());
+        }
+    }
+
+    pub(crate) fn headers(&mut self, headers: &axum::http::HeaderMap) {
+        let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        if let Some(flag) = value(Self::ENABLED).and_then(|s| s.parse().ok()) {
+            self.enabled = Some(flag);
+        }
+        self.model(value(Self::FASTER));
+    }
+
+    pub(crate) fn event(&mut self, event: &serde_json::Value) {
+        if !matches!(
+            event["type"].as_str(),
+            Some(
+                "response.created"
+                    | "response.metadata"
+                    | "codex.response.metadata"
+                    | "response.completed"
+            )
+        ) {
+            return;
+        }
+        for headers in [&event["headers"], &event["response"]["headers"]] {
+            if let Some(fields) = headers.as_object() {
+                for (key, value) in fields {
+                    if key.eq_ignore_ascii_case(Self::ENABLED) {
+                        if let Some(flag) = value.as_bool().or_else(|| value.as_str()?.parse().ok())
+                        {
+                            self.enabled = Some(flag);
+                        }
+                    } else if key.eq_ignore_ascii_case(Self::FASTER) {
+                        self.model(value.as_str());
+                    }
+                }
+            }
+        }
+        // A release ends a buffering episode; it does not mean buffering was disabled.
+        let details = event
+            .get("metadata")
+            .filter(|m| m["type"] == "safety_buffering");
+        for metadata in [
+            event.get("safety_buffering"),
+            event["response"].get("safety_buffering"),
+            details,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if metadata.is_object() {
+                self.enabled
+                    .get_or_insert(metadata["enabled"].as_bool().unwrap_or(true));
+                self.model(
+                    metadata["retry_model"]
+                        .as_str()
+                        .or_else(|| metadata["faster_model"].as_str()),
+                );
+            }
+        }
+    }
+}
+
 pub struct RequestOutcome {
+    pub buffering: SafetyBuffering,
     pub status: &'static str,
     pub counters: Counters,
     pub upstream_transport: &'static str,
@@ -141,7 +223,7 @@ pub fn finish_request(conn: &Connection, request_id: &str, outcome: &RequestOutc
         .map(|model| token_cost_nanos(&tx, model, counters))
         .transpose()?
         .flatten();
-    let changed=tx.execute("UPDATE usage_events SET status=?1,input_tokens=?2,output_tokens=?3,cached_input_tokens=?4,reasoning_output_tokens=?5,upstream_transport=?6,upstream_request_id=?7,upstream_response_id=?8,duration_ms=?9 WHERE request_id=?10 AND status IN ('accepted','sent')",params![outcome.status,counters.input,counters.output,counters.cached_input,counters.reasoning_output,outcome.upstream_transport,outcome.upstream_request_id,outcome.upstream_response_id,outcome.duration_ms,request_id])?;
+    let changed=tx.execute("UPDATE usage_events SET status=?1,input_tokens=?2,output_tokens=?3,cached_input_tokens=?4,reasoning_output_tokens=?5,upstream_transport=?6,upstream_request_id=?7,upstream_response_id=?8,duration_ms=?9,safety_buffering_enabled=?11,safety_buffering_faster_model=?12 WHERE request_id=?10 AND status IN ('accepted','sent')",params![outcome.status,counters.input,counters.output,counters.cached_input,counters.reasoning_output,outcome.upstream_transport,outcome.upstream_request_id,outcome.upstream_response_id,outcome.duration_ms,request_id,outcome.buffering.enabled,outcome.buffering.faster_model])?;
     if changed != 1 {
         return Err("request missing or already finalized".into());
     }
@@ -807,6 +889,7 @@ mod tests {
         };
         begin_request(&db, &request).unwrap();
         let outcome = RequestOutcome {
+            buffering: Default::default(),
             status: "completed",
             counters: Counters {
                 input: Some(0),
@@ -1202,6 +1285,7 @@ mod platform_pricing_tests {
             conn,
             id,
             &RequestOutcome {
+                buffering: Default::default(),
                 status: "completed",
                 counters: Counters {
                     input,

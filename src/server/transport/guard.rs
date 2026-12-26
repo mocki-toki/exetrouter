@@ -180,7 +180,6 @@ fn digest(key: &[u8], user: i64, hint: &str) -> SessionId {
 pub(super) struct Session {
     id: Option<SessionId>,
     signal: Arc<CancellationToken>,
-    observed: Option<i64>,
     membership: Option<(Flight, Arc<Member>)>,
     pub(super) affinity: Option<String>,
 }
@@ -386,6 +385,7 @@ async fn probe(
             .submit_post(account, request, log.health_order)
             .await
             .ok()?;
+        log.buffering.headers(response.headers());
         let now = chrono::Utc::now().timestamp();
         let observation =
             crate::quota::headers(response.headers(), response.status().as_u16(), now);

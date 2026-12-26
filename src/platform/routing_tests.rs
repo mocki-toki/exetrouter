@@ -68,7 +68,7 @@ async fn additive_route_reupgrade_retains_identity_health_secrets_and_never_uses
         conn.execute("INSERT INTO account_subscriptions(account_id,plan_usd,api_budget_cents) VALUES(1,200,0)",[])?;
         let now=chrono::Utc::now().timestamp();
         routes::quota(conn,-1,1,10,now+100)?;
-        conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN model_guard;")?;
+        conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)?;
         conn.pragma_update(None,"user_version",18)?;
         crate::store::init(conn)?;
         assert_eq!(conn.query_row("PRAGMA user_version",[],|r|r.get::<_,usize>(0))?,crate::store::SCHEMA_VERSION);

@@ -94,9 +94,17 @@ It sends three independent synthetic challenges with fresh session, thread and
 cache identities. They use their own generation slots, no conversation history,
 no tools or continuation state and `store: false`. Other guarded requests can
 proceed while a routine check runs. Expiry is time-based, not request-count
-based. Losing a previously observed Codex HTTP
-`x-codex-safety-buffering-enabled: true` or seeing a different response model
-can trigger a fresh check of a verified route. Neither hint proves a downgrade.
+based. Response model labels and safety buffering metadata never trigger a
+check, invalidate a verdict, quarantine a route or terminate a session.
+
+For diagnostics, `usage_events` records `safety_buffering_enabled` (1, 0 or
+NULL for unknown) and `safety_buffering_faster_model` (a bounded model ID or
+NULL) on individual requests, including synthetic probes. The source is the
+upstream HTTP or WebSocket handshake headers or equivalent response events.
+An explicit buffering episode counts as enabled if no flag was supplied;
+its release does not erase the observation. The faster model is a suggested
+retry target, not the identity of the serving model. No free-form safety
+reasons, use cases or raw headers are stored.
 
 A calibrated triple needs at least 95% confidence for the expected fingerprint
 or 99% for a configured downgrade. Missing detector files block admission.
@@ -193,7 +201,9 @@ and matching binaries and configuration. After new writes, do not restore a
 stale snapshot: stop writers and review a schema downgrade offline. Back up
 schema 23 and record the token overrides before dropping the `model_guard`
 column. Retain `terminated_sessions` for re-upgrade and discard temporary
-`model_guard_sessions`, then `model_guard_observations` and the `model_guard_usage` index before downgrading. Verify integrity and foreign
+`model_guard_sessions`, then `model_guard_observations` and the `model_guard_usage`
+index. Drop the `safety_buffering_enabled` and `safety_buffering_faster_model`
+columns from `usage_events` before downgrading. Verify integrity and foreign
 keys before setting `user_version=22`. Remove the `model_guard` configuration.
 Schema 22 cannot enforce guard policy; keep affected tokens out of service.
 Reapply overrides on re-upgrade before reopening traffic.
