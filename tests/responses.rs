@@ -1473,6 +1473,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
     f.db.call(move |conn| {
         assert_eq!(conn.query_row("SELECT count(DISTINCT account_id) FROM (SELECT account_id FROM usage_events WHERE api_surface<>'model_guard' ORDER BY id DESC LIMIT 16)",[],|r|r.get::<_,usize>(0))?,2);
         assert_eq!(conn.query_row("SELECT count(*) FROM model_guard_checks",[],|r|r.get::<_,usize>(0))?,6);
+        assert_eq!(conn.query_row("SELECT count(*) FROM usage_events e JOIN users u ON e.user_id=u.id JOIN access_tokens t ON t.id=e.token_id AND t.user_id=u.id WHERE e.api_surface='model_guard' AND u.name='System · Model guard' AND t.disabled=1 AND t.revoked_at IS NOT NULL",[],|r|r.get::<_,usize>(0))?,18);
         Ok(())
     }).await.unwrap();
     f.stop().await;

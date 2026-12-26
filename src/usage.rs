@@ -108,7 +108,36 @@ pub struct RequestRecord {
     pub client_transport: &'static str,
 }
 
+// SQLite assigns positive IDs to ordinary users. Neither this display name
+// nor the ledger-only token ID can be issued by the public auth API.
+pub(crate) const GUARD_USER: i64 = 0;
+pub(crate) const GUARD_TOKEN: &str = "system:model_guard";
+const GUARD_NAME: &str = "System · Model guard";
+
+fn ensure_guard_owner(conn: &Connection) -> Result<()> {
+    // Called in the same admission transaction as the first probe. No secret
+    // is generated: the inert token only satisfies the usage ledger's FK.
+    conn.execute("INSERT INTO users(id,name,created_at) VALUES(?1,?2,unixepoch()) ON CONFLICT(id) DO NOTHING",params![GUARD_USER,GUARD_NAME])?;
+    conn.execute("INSERT INTO access_tokens(id,user_id,name,digest,created_at,expires_at,revoked_at,disabled)
+        VALUES(?1,?2,?3,X'',unixepoch(),0,unixepoch(),1) ON CONFLICT(id) DO NOTHING",params![GUARD_TOKEN,GUARD_USER,GUARD_NAME])?;
+    let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM users u JOIN access_tokens t ON t.user_id=u.id
+        WHERE u.id=?1 AND u.name=?2 AND t.id=?3 AND t.disabled=1 AND t.revoked_at IS NOT NULL AND t.expires_at=0 AND t.digest=X'')",params![GUARD_USER,GUARD_NAME,GUARD_TOKEN],|r|r.get(0))?;
+    if !valid {
+        return Err("reserved model guard identity conflict".into());
+    }
+    Ok(())
+}
+
 pub fn begin_request(conn: &Connection, record: &RequestRecord) -> Result<()> {
+    if record.surface == "model_guard" {
+        if record.user_id != GUARD_USER
+            || record.token_id != GUARD_TOKEN
+            || record.model_guard_check_id.is_none()
+        {
+            return Err("invalid model guard attribution".into());
+        }
+        ensure_guard_owner(conn)?;
+    }
     conn.execute("INSERT INTO usage_events(at_utc,user_id,token_id,account_id,api_surface,model,status,request_id,client_transport,session_digest,model_guard_check_id) VALUES(?1,?2,?3,?4,?5,?6,'accepted',?7,?8,?9,?10)",params![Utc::now().timestamp(),record.user_id,record.token_id,record.account_id,record.surface,record.model,record.request_id,record.client_transport,record.session_digest,record.model_guard_check_id])?;
     Ok(())
 }
@@ -260,7 +289,7 @@ pub(crate) fn clients_by_account(
              MAX(e.at_utc) AS last_request_at,SUM(e.status IN ('accepted','sent')) AS in_flight
            FROM usage_events e JOIN access_tokens t ON t.id=e.token_id AND t.user_id=e.user_id
            JOIN oauth_accounts a ON a.id=e.account_id AND a.state='active'
-           WHERE e.at_utc<=?2 AND (e.at_utc>?3 OR e.status IN ('accepted','sent'))
+           WHERE e.user_id<>0 AND e.at_utc<=?2 AND (e.at_utc>?3 OR e.status IN ('accepted','sent'))
            GROUP BY e.account_id,e.token_id
          ), ranked AS (
            SELECT *,COUNT(*) OVER (PARTITION BY account_id) AS total,
@@ -646,6 +675,47 @@ mod tests {
         assert_eq!(
             token_cost_nanos(&db, "gpt-6.2-sol", &counters(272001)).unwrap(),
             Some(271901 * 4000_i64 + 100 * (200 + 15000))
+        );
+    }
+
+    #[test]
+    fn model_guard_usage_has_a_non_login_series_and_no_personal_token_activity() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        let user = create_user(&db, "alice").unwrap();
+        let token = create_token(&db, &[1; 32], user, "work", 1).unwrap();
+        ensure_guard_owner(&db).unwrap();
+        assert!(create_token(&db, &[1; 32], GUARD_USER, "invalid", 1).is_err());
+        assert!(crate::register_ssh_key(&db, GUARD_USER, "unused")
+            .unwrap_err()
+            .to_string()
+            .contains("system-managed"));
+        assert!(create_user(&db, GUARD_NAME).is_err());
+        db.execute("INSERT INTO oauth_accounts(account_id,state,encrypted_credentials,expires_at,created_at) VALUES('fixture','active',X'00',99999,0)",[]).unwrap();
+        let end = 1_700_000_000;
+        for (owner, id, surface, output) in [
+            (user, token.token.id.as_str(), "responses", 20),
+            (GUARD_USER, GUARD_TOKEN, "model_guard", 40),
+        ] {
+            db.execute("INSERT INTO usage_events(at_utc,user_id,token_id,account_id,api_surface,model,status,input_tokens,output_tokens,cached_input_tokens) VALUES(?1,?2,?3,1,?4,'gpt-5.5','completed',10,?5,0)",params![end-1,owner,id,surface,output]).unwrap();
+        }
+        let report =
+            |group| usage_range_for_user(&db, user, "24h", group, None, Some(end)).unwrap();
+        let chart = report(Some("user"));
+        for rows in [&chart.rows, &chart.timeline.last().unwrap().rows] {
+            assert_eq!(rows.len(), 2);
+            let system = rows.iter().find(|r| r.name == GUARD_NAME).unwrap();
+            assert_eq!(system.total_tokens, Some(50));
+            assert!(system.estimated_usd.unwrap() > 0.0);
+            assert_eq!(rows.iter().find(|r| r.name == "alice").unwrap().requests, 1);
+        }
+        assert_eq!(report(None).rows[0].requests, 2);
+        let personal = report(Some("token"));
+        assert_eq!(personal.rows.len(), 1);
+        assert_eq!(personal.rows[0].total_tokens, Some(30));
+        assert_eq!(
+            clients_by_account(&db, &[1; 32], user, end).unwrap()[&1]["count"],
+            1
         );
     }
 

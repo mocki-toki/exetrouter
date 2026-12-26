@@ -46,6 +46,9 @@ pub fn parse_ssh_public_key(input: &str) -> Result<(String, String)> {
 }
 
 pub fn register_ssh_key(conn: &Connection, user_id: i64, input: &str) -> Result<SshIdentity> {
+    if user_id == crate::usage::GUARD_USER {
+        return Err("system-managed user".into());
+    }
     let (public_key, fingerprint) = parse_ssh_public_key(input)?;
     let mut id_bytes = [0u8; 8];
     OsRng.fill_bytes(&mut id_bytes);
@@ -89,7 +92,7 @@ pub fn revoke_ssh_key(conn: &Connection, id: &str) -> Result<bool> {
 pub fn resolve_ssh_identity(conn: &Connection, id: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
-            "SELECT user_id FROM ssh_identities WHERE id=?1 AND revoked_at IS NULL",
+            "SELECT user_id FROM ssh_identities WHERE id=?1 AND revoked_at IS NULL AND user_id<>0",
             [id],
             |r| r.get(0),
         )
@@ -157,6 +160,9 @@ pub fn create_token(
     name: &str,
     days: i64,
 ) -> Result<IssuedToken> {
+    if user_id == crate::usage::GUARD_USER {
+        return Err("system-managed user".into());
+    }
     validate_token_name(name)?;
     if !(1..=365).contains(&days) {
         return Err("expires_days must be 1..=365".into());
@@ -293,7 +299,7 @@ fn authenticate_at(
         return Ok(None);
     }
     let found = conn.query_row(
-        "SELECT user_id,digest FROM access_tokens WHERE id=?1 AND revoked_at IS NULL AND disabled=0 AND expires_at>?2",
+        "SELECT user_id,digest FROM access_tokens WHERE id=?1 AND revoked_at IS NULL AND disabled=0 AND expires_at>?2 AND user_id<>0",
         params![id, now], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
     ).optional()?;
     let Some((user_id, stored_digest)) = found else {
