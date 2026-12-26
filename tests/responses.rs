@@ -1418,6 +1418,19 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         "SELECT count(*)=2 FROM model_guard_observations WHERE verdict='verified'",
     )
     .await;
+    // History must still explain the mixed incident after restart and recovery.
+    f.db.call(|conn| {
+        let history=conn.query_row("SELECT count(*),sum(s.verdict='verified'),count(t.digest)
+            FROM model_guard_checks a JOIN model_guard_checks s ON s.parent_check_id=a.id
+            LEFT JOIN terminated_sessions t ON t.digest=s.session_digest AND s.verdict='downgrade'
+            WHERE a.trigger='periodic' AND a.verdict='downgrade' AND a.applied AND a.confidence>=0.99
+            AND s.trigger='investigation' AND s.applied AND s.predicted_model IS NOT NULL AND s.confidence>=0.95
+            AND EXISTS(SELECT 1 FROM model_guard_checks r WHERE r.parent_check_id=a.id AND r.trigger='recovery' AND r.verdict='verified')
+            AND EXISTS(SELECT 1 FROM usage_events u WHERE u.session_digest=s.session_digest AND u.model_guard_check_id IS NULL)",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?;
+        assert_eq!(history,(2,1,1));
+        assert_eq!(conn.query_row("SELECT count(*) FROM model_guard_checks c WHERE (SELECT count(*) FROM usage_events u WHERE u.model_guard_check_id=c.id AND u.api_surface='model_guard' AND u.session_digest IS c.session_digest)<>3",[],|r|r.get::<_,usize>(0))?,0);
+        Ok(())
+    }).await.unwrap();
     // Both accounts are eligible again. Changing effort must start a separate
     // verification on the same preferred account, even for a fresh conversation.
     other["prompt_cache_key"] = json!("session-d");

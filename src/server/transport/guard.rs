@@ -12,7 +12,7 @@ use crate::server_config::ModelGuard;
 type SessionId = [u8; 32];
 
 mod monitor;
-use crate::model_guard::{self as observations, Route, Verdict};
+use crate::model_guard::{self as observations, Route, Score, Verdict};
 use monitor::{Flight, Member};
 
 #[derive(Default)]
@@ -178,7 +178,7 @@ fn digest(key: &[u8], user: i64, hint: &str) -> SessionId {
 
 #[derive(Clone, Default)]
 pub(super) struct Session {
-    id: Option<SessionId>,
+    pub(super) id: Option<SessionId>,
     signal: Arc<CancellationToken>,
     membership: Option<(Flight, Arc<Member>)>,
     pub(super) affinity: Option<String>,
@@ -258,7 +258,8 @@ async fn round(
     account: &Account,
     route: &Route,
     investigate: bool,
-) -> Option<Verdict> {
+    check_id: i64,
+) -> Option<Score> {
     let rule = state.guard.policy.models.get(&route.model)?;
     let detector = tokio::task::spawn_blocking(observations::detector)
         .await
@@ -275,7 +276,17 @@ async fn round(
         .map_while(|_| state.generation_slots.background(member.user))
         .collect();
     let replies = futures_util::stream::iter(challenges)
-        .map(|challenge| probe(state, member, account, route, investigate, challenge))
+        .map(|challenge| {
+            probe(
+                state,
+                member,
+                account,
+                route,
+                investigate,
+                check_id,
+                challenge,
+            )
+        })
         .buffered(1 + permits.len())
         .collect::<Vec<_>>()
         .await;
@@ -309,6 +320,7 @@ async fn probe(
     account: &Account,
     route: &Route,
     investigate: bool,
+    check_id: i64,
     challenge: lmfpd::Challenge,
 ) -> Option<lmfpd::Output> {
     let upstream = state.upstream.as_ref()?;
@@ -360,6 +372,8 @@ async fn probe(
     let mut log = RequestLog::begin(
         state,
         RequestRecord {
+            session_digest: investigate.then_some(member.id),
+            model_guard_check_id: Some(check_id),
             request_id: id.0.clone(),
             user_id: member.user,
             token_id: member.token.clone(),

@@ -1,11 +1,23 @@
 //! Account checks are optimistic only while a live worker owns the round.
 //! An incident survives failed recovery and never constitutes a session denial.
-use super::{terminate, terminated, Route, Verdict, MODEL_FALLBACK_DETECTED};
+use super::{terminate, terminated, Route, Score, Verdict, MODEL_FALLBACK_DETECTED};
 use crate::{server_config::ModelGuard, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 type Digest = [u8; 32];
 pub(crate) const LEASE: i64 = 240;
+
+// Store what the detector returned, independently of whether that result was
+// still eligible to change state (and of any retained quarantine on failure).
+fn complete(conn: &Connection, id: i64, score: &Score, applied: bool, now: i64) -> Result<bool> {
+    let verdict = match score.verdict {
+        Verdict::Verified => "verified",
+        Verdict::Downgrade => "downgrade",
+        Verdict::Unknown => "unknown",
+    };
+    Ok(conn.execute("UPDATE model_guard_checks SET finished_at=?2,predicted_model=?3,confidence=?4,verdict=?5,applied=?6
+        WHERE id=?1 AND finished_at IS NULL",params![id,now,score.prediction,score.confidence,verdict,applied])?==1)
+}
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Admission {
@@ -157,6 +169,10 @@ pub(crate) fn admit(
         }
     }
     let order = crate::health::next(&tx)?;
+    tx.execute("INSERT INTO model_guard_checks(id,account_id,resource_id,generation,model,profile,parent_check_id,trigger,started_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?7 IS NOT NULL THEN 'recovery'
+        WHEN EXISTS(SELECT 1 FROM model_guard_checks WHERE resource_id=?3 AND generation=?4 AND profile=?6)
+        THEN 'periodic' ELSE 'initial' END,?8)",params![order,parent,id,generation,route.model,profile,incident,now])?;
     tx.execute("INSERT INTO model_guard_observations(account_id,resource_id,generation,model,profile,verdict,observed_at,expires_at,checking_until,request_order)
         VALUES(?1,?2,?3,?4,?5,'unknown',?6,?6,?7,?8)
         ON CONFLICT(profile,resource_id) DO UPDATE SET checking_until=excluded.checking_until,request_order=excluded.request_order",
@@ -173,20 +189,22 @@ pub(crate) fn finish(
     conn: &mut Connection,
     route: &Route,
     order: i64,
-    verdict: Verdict,
+    score: impl Into<Score>,
     members: &[Digest],
     policy: &ModelGuard,
     now: i64,
 ) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !current(&tx, route.resource, route.generation)? {
-        return Ok(false);
-    }
+    let score = score.into();
+    let verdict = score.verdict;
     let old=tx.query_row("SELECT profile,incident FROM model_guard_observations WHERE request_order=?1 AND resource_id=?2 AND generation=?3 AND checking_until>?4",
         params![order,route.resource,route.generation,now],|r|Ok((r.get::<_,Digest>(0)?,r.get::<_,Option<i64>>(1)?))).optional()?;
-    let Some((profile, previous)) = old else {
+    let valid = old.is_some() && current(&tx, route.resource, route.generation)?;
+    if !complete(&tx, order, &score, valid, now)? || !valid {
+        tx.commit()?;
         return Ok(false);
-    };
+    }
+    let (profile, previous) = old.expect("validated observation");
     let (name, ttl, incident) = match verdict {
         Verdict::Verified => ("verified", policy.verification_interval_seconds, None),
         Verdict::Downgrade => (
@@ -234,6 +252,9 @@ pub(crate) fn claim(
     }
     let ticket = crate::health::next(&tx)?;
     if tx.execute("UPDATE model_guard_sessions SET request_order=?1,verdict='pending',expires_at=?2 WHERE observation_order=?3 AND digest=?4 AND expires_at<=?5",params![ticket,now+LEASE,incident,d,now])?!=1{return Ok(None);}
+    if tx.execute("INSERT INTO model_guard_checks(id,account_id,resource_id,generation,model,profile,session_digest,parent_check_id,trigger,started_at)
+        SELECT ?1,account_id,resource_id,generation,model,profile,?2,id,'investigation',?3
+        FROM model_guard_checks WHERE id=?4 AND applied=1 AND verdict='downgrade'",params![ticket,d,now,incident])?!=1 {return Ok(None);}
     tx.commit()?;
     Ok(Some(ticket))
 }
@@ -242,17 +263,21 @@ pub(crate) fn resolve(
     conn: &mut Connection,
     ticket: i64,
     d: Digest,
-    verdict: Verdict,
+    score: impl Into<Score>,
     policy: &ModelGuard,
     now: i64,
 ) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let info=tx.query_row("SELECT o.resource_id,o.generation FROM model_guard_sessions s JOIN model_guard_observations o USING(profile,resource_id)
         WHERE s.digest=?1 AND s.request_order=?2 AND s.observation_order=o.incident AND s.expires_at>?3",params![d,ticket,now],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let Some((id, generation)) = info else {
-        return Ok(false);
+    let score = score.into();
+    let verdict = score.verdict;
+    let valid = match info {
+        Some((id, generation)) => current(&tx, id, generation)? && !terminated(&tx, d)?,
+        None => false,
     };
-    if !current(&tx, id, generation)? {
+    if !complete(&tx, ticket, &score, valid, now)? || !valid {
+        tx.commit()?;
         return Ok(false);
     }
     if verdict == Verdict::Downgrade {
@@ -326,6 +351,20 @@ mod tests {
         db.execute("UPDATE oauth_accounts SET generation=1", [])
             .unwrap();
         assert!(!resolve(&mut db, next, CHAT, Verdict::Downgrade, &p, 136).unwrap());
+        assert!(db
+            .query_row(
+                "SELECT verdict='unknown' AND applied=1 FROM model_guard_checks WHERE id=?1",
+                [first],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+        assert!(db
+            .query_row(
+                "SELECT verdict='downgrade' AND applied=0 FROM model_guard_checks WHERE id=?1",
+                [next],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
         assert!(!terminated(&db, CHAT).unwrap());
         assert!(exclusions(&db, PROFILE, [3; 32], 136)
             .unwrap()

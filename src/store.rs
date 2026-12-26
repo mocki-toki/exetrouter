@@ -31,6 +31,10 @@ const MIGRATIONS: &[&str] = &[
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 #[cfg(test)]
 pub(crate) const DROP_GUARD_COLUMNS: &str = "ALTER TABLE access_tokens DROP COLUMN model_guard;
+    DROP INDEX usage_guard_check;
+    DROP INDEX usage_guard_session;
+    ALTER TABLE usage_events DROP COLUMN model_guard_check_id;
+    ALTER TABLE usage_events DROP COLUMN session_digest;
     ALTER TABLE usage_events DROP COLUMN safety_buffering_enabled;
     ALTER TABLE usage_events DROP COLUMN safety_buffering_faster_model;";
 const QUEUE_CAPACITY: usize = 32;

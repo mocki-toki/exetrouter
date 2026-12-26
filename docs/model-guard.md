@@ -188,12 +188,49 @@ and timestamp are retained. All guarded tokens of that user share the denial,
 including rotated credentials. Turning verification off bypasses enforcement
 without deleting the record. Other conversations and users are independent.
 
+## Comparing account and session checks
+
+`model_guard_checks` retains one row per round across restarts, recovery and
+route deletion. `initial` and `periodic` checks use an isolated session.
+`investigation` and `recovery` rows point to the original account downgrade
+via `parent_check_id`. The row is reserved at admission and finalized once.
+`applied=0` marks pending, interrupted or stale results. An inconclusive
+recovery records `unknown` even though the account stays quarantined.
+Prediction and confidence are nullable when calibrated scoring is unavailable.
+
+Compare distinct investigated sessions for each incident, excluding stale
+results and counting inconclusive retries separately:
+
+```sql
+SELECT a.id, a.account_id, a.resource_id, a.generation, a.model, a.started_at,
+       a.predicted_model, a.confidence,
+       count(DISTINCT CASE WHEN s.verdict='verified' THEN s.session_digest END) AS verified,
+       count(DISTINCT CASE WHEN s.verdict='downgrade' THEN t.digest END) AS terminated,
+       count(CASE WHEN s.verdict='unknown' THEN 1 END) AS inconclusive_rounds
+FROM model_guard_checks a
+LEFT JOIN model_guard_checks s ON s.parent_check_id=a.id
+  AND s.trigger='investigation' AND s.applied=1
+LEFT JOIN terminated_sessions t ON t.digest=s.session_digest
+WHERE a.trigger IN ('initial','periodic') AND a.applied=1 AND a.verdict='downgrade'
+GROUP BY a.id ORDER BY a.started_at DESC;
+```
+
+Join `usage_events.model_guard_check_id` to `model_guard_checks.id` for
+probe costs and buffering diagnostics. Guarded inference and investigation
+probes share the keyed `session_digest`; isolated account probes leave it NULL.
+Filter ordinary traffic by `model_guard_check_id IS NULL` and compare the
+same account and time window. History has no automatic expiry.
+
+Mixed results suggest session-dependent routing, but timing and synthetic
+inputs can also explain differences. Only account downgrades trigger session
+checks, so this cannot measure session-only downgrades on clean accounts.
+
 ## Schema 23 and rollback
 
 Stop writers, take and verify a private snapshot with the old binary and
 retain the original binaries, keys and configuration. Upgrade all writers
 together. Migration 023 adds nullable `access_tokens.model_guard` and the
-`terminated_sessions`, `model_guard_observations` and `model_guard_sessions` tables. Existing tokens
+`terminated_sessions`, `model_guard_checks`, `model_guard_observations` and `model_guard_sessions` tables. Existing tokens
 inherit the server setting. Verify
 `PRAGMA user_version` (23), integrity and foreign keys before reopening traffic.
 For rollback before accepting writes, restore the verified pre-upgrade snapshot
@@ -202,7 +239,9 @@ stale snapshot: stop writers and review a schema downgrade offline. Back up
 schema 23 and record the token overrides before dropping the `model_guard`
 column. Retain `terminated_sessions` for re-upgrade and discard temporary
 `model_guard_sessions`, then `model_guard_observations` and the `model_guard_usage`
-index. Drop the `safety_buffering_enabled` and `safety_buffering_faster_model`
+index. Retain `model_guard_checks` for re-upgrade. Archive usage links before
+dropping the `usage_guard_session` and `usage_guard_check` indexes, then
+the `session_digest`, `model_guard_check_id`, `safety_buffering_enabled` and `safety_buffering_faster_model`
 columns from `usage_events` before downgrading. Verify integrity and foreign
 keys before setting `user_version=22`. Remove the `model_guard` configuration.
 Schema 22 cannot enforce guard policy; keep affected tokens out of service.

@@ -14,7 +14,7 @@ pub(super) struct Watch {
 
 // Never retain a bearer, request body, raw cache key or upstream credential.
 pub(super) struct Member {
-    id: SessionId,
+    pub(super) id: SessionId,
     pub(super) user: i64,
     pub(super) token: String,
     pub(super) upstream_session: String,
@@ -190,7 +190,13 @@ async fn schedule(
     Ok(flight)
 }
 
-async fn check(state: &AppState, route: &Route, member: &Member, session: bool) -> Verdict {
+async fn check(
+    state: &AppState,
+    route: &Route,
+    member: &Member,
+    session: bool,
+    check_id: i64,
+) -> Score {
     let run = async {
         let account = state
             .upstream
@@ -201,11 +207,11 @@ async fn check(state: &AppState, route: &Route, member: &Member, session: bool) 
         if account.info.generation != route.generation {
             return None;
         }
-        round(state, member, &account, route, session).await
+        round(state, member, &account, route, session, check_id).await
     };
     tokio::select! {
-        _=wait_for_stop(state.stopped.clone())=>Verdict::Unknown,
-        v=tokio::time::timeout(Duration::from_secs((observations::LEASE-10) as u64),run)=>v.ok().flatten().unwrap_or(Verdict::Unknown),
+        _=wait_for_stop(state.stopped.clone())=>Verdict::Unknown.into(),
+        v=tokio::time::timeout(Duration::from_secs((observations::LEASE-10) as u64),run)=>v.ok().flatten().unwrap_or_else(||Verdict::Unknown.into()),
     }
 }
 
@@ -216,7 +222,7 @@ async fn monitor(
     member: Arc<Member>,
     order: i64,
 ) {
-    let verdict = check(&state, &route, &member, false).await;
+    let verdict = check(&state, &route, &member, false, order).await;
     let mut watch = flight.lock().await;
     let members = if watch.checking == Some(order) {
         watch.checking = None;
@@ -267,7 +273,7 @@ async fn monitor(
 }
 
 async fn investigate(state: Arc<AppState>, route: Route, member: Arc<Member>, ticket: i64) {
-    let verdict = check(&state, &route, &member, true).await;
+    let verdict = check(&state, &route, &member, true, ticket).await;
     let app = state.clone();
     let id = member.id;
     if state

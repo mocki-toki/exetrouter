@@ -404,6 +404,8 @@ async fn handle(
         );
     }
     let record = RequestRecord {
+        session_digest: None,
+        model_guard_check_id: None,
         request_id: id.0.clone(),
         user_id: user,
         token_id: identity.token_id,

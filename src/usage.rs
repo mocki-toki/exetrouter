@@ -97,6 +97,8 @@ impl Counters {
 }
 
 pub struct RequestRecord {
+    pub session_digest: Option<[u8; 32]>,
+    pub model_guard_check_id: Option<i64>,
     pub request_id: String,
     pub user_id: i64,
     pub token_id: String,
@@ -107,7 +109,7 @@ pub struct RequestRecord {
 }
 
 pub fn begin_request(conn: &Connection, record: &RequestRecord) -> Result<()> {
-    conn.execute("INSERT INTO usage_events(at_utc,user_id,token_id,account_id,api_surface,model,status,request_id,client_transport) VALUES(?1,?2,?3,?4,?5,?6,'accepted',?7,?8)",params![Utc::now().timestamp(),record.user_id,record.token_id,record.account_id,record.surface,record.model,record.request_id,record.client_transport])?;
+    conn.execute("INSERT INTO usage_events(at_utc,user_id,token_id,account_id,api_surface,model,status,request_id,client_transport,session_digest,model_guard_check_id) VALUES(?1,?2,?3,?4,?5,?6,'accepted',?7,?8,?9,?10)",params![Utc::now().timestamp(),record.user_id,record.token_id,record.account_id,record.surface,record.model,record.request_id,record.client_transport,record.session_digest,record.model_guard_check_id])?;
     Ok(())
 }
 
@@ -235,6 +237,7 @@ pub fn finish_request(conn: &Connection, request_id: &str, outcome: &RequestOutc
 }
 
 pub fn recover_requests(conn: &Connection) -> Result<usize> {
+    conn.execute("UPDATE model_guard_checks SET verdict='unknown',finished_at=unixepoch() WHERE finished_at IS NULL",[])?;
     Ok(conn.execute("UPDATE usage_events SET status='aborted_unknown' WHERE request_id IS NOT NULL AND status IN ('accepted','sent')",[])?)
 }
 
@@ -879,6 +882,8 @@ mod tests {
         )
         .unwrap();
         let mut request = RequestRecord {
+            session_digest: None,
+            model_guard_check_id: None,
             request_id: "request-one".into(),
             user_id: user,
             token_id: token.token.id,
@@ -1264,6 +1269,8 @@ mod platform_pricing_tests {
         usage::begin_request(
             conn,
             &RequestRecord {
+                session_digest: None,
+                model_guard_check_id: None,
                 request_id: id.into(),
                 user_id: 1,
                 token_id: token.into(),

@@ -1126,8 +1126,11 @@ fn record(
     model: &str,
     surface: &'static str,
     client_transport: &'static str,
+    session_digest: Option<[u8; 32]>,
 ) -> RequestRecord {
     RequestRecord {
+        session_digest,
+        model_guard_check_id: None,
         request_id: id.0.clone(),
         user_id: identity.user_id,
         token_id: identity.token_id.clone(),
@@ -2019,6 +2022,7 @@ pub(super) async fn http(
             &model,
             surface,
             if streaming { "http_sse" } else { "http_json" },
+            guard.id,
         ),
         if compact && account.info.id < 0 {
             "platform_http_json"
@@ -2295,6 +2299,7 @@ pub(super) async fn http(
                                         &model,
                                         surface,
                                         if streaming { "http_sse" } else { "http_json" },
+                                        guard.id,
                                     ),
                                     if compact && alternate.info.id < 0 {
                                         "platform_http_json"
@@ -2684,7 +2689,15 @@ pub(super) async fn embeddings(
     };
     let mut log = match RequestLog::begin(
         &state,
-        record(&identity, &id, &account, &model, "embeddings", "http_json"),
+        record(
+            &identity,
+            &id,
+            &account,
+            &model,
+            "embeddings",
+            "http_json",
+            None,
+        ),
         "platform_http_json",
         &account,
         &[],
@@ -4707,7 +4720,15 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             };
             let mut log = match RequestLog::begin(
                 &state,
-                record(&identity, &id, account, &model, "responses", "websocket"),
+                record(
+                    &identity,
+                    &id,
+                    account,
+                    &model,
+                    "responses",
+                    "websocket",
+                    guard.id,
+                ),
                 if http { "http_sse" } else { "websocket" },
                 account,
                 routing_outputs(&payload, &pending_routing),

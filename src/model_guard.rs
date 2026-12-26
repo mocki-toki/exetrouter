@@ -25,6 +25,22 @@ pub(crate) enum Verdict {
     Unknown,
 }
 
+pub(crate) struct Score {
+    pub verdict: Verdict,
+    pub prediction: Option<String>,
+    pub confidence: Option<f64>,
+}
+
+impl From<Verdict> for Score {
+    fn from(verdict: Verdict) -> Self {
+        Self {
+            verdict,
+            prediction: None,
+            confidence: None,
+        }
+    }
+}
+
 pub(crate) fn enabled(conn: &Connection, user: i64, token: &str, default: bool) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT coalesce(model_guard,?3) FROM access_tokens WHERE user_id=?1 AND id=?2
@@ -100,7 +116,7 @@ pub(crate) async fn score(
     outputs: Vec<lmfpd::Output>,
     model: &str,
     rule: &ModelRule,
-) -> Option<Verdict> {
+) -> Option<Score> {
     let analysis = tokio::task::spawn_blocking(move || detector.analyze(&outputs, false))
         .await
         .ok()?
@@ -114,12 +130,12 @@ pub(crate) async fn score(
     if !analysis.results.iter().any(|r| r.model == model) {
         return None;
     }
-    Some(classify(
-        model,
-        rule,
-        &analysis.prediction,
-        analysis.probability?,
-    ))
+    let confidence = analysis.probability.filter(|p| (0.0..=1.0).contains(p))?;
+    Some(Score {
+        verdict: classify(model, rule, &analysis.prediction, confidence),
+        prediction: Some(analysis.prediction),
+        confidence: Some(confidence),
+    })
 }
 
 #[cfg(test)]
