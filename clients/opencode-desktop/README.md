@@ -7,6 +7,11 @@ It uses OpenCode's native Responses client; inference goes directly to
 ExetRouter over HTTP or WebSocket. The native dashboard is the separate
 [Rune plugin](../../docs/opencode-desktop.md#rune-desktop).
 
+For [model guard](../../docs/model-guard.md), each model request carries an
+`x-exetrouter-session` digest stable across compaction, restart and model changes.
+Use Tokens in Rune or `exr` to toggle verification. The server owns policy;
+client headers cannot turn verification off.
+
 ## Install or update
 
 Requires Node.js 22.12+ and npm. In this directory:

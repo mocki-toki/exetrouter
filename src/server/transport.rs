@@ -18,6 +18,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashSet, VecDeque};
 use tokio::sync::mpsc;
 use tracing::Instrument;
+pub(super) mod guard;
 
 const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const WS_PRE_RESPONSE_SILENCE: Duration = Duration::from_secs(90);
@@ -1199,6 +1200,17 @@ pub(super) async fn replay_ticket(
     let Some(scope) = replay_scope(&body.chat, &body.model) else {
         return ContextError::Invalid.response();
     };
+    if let Err(e) = guard::Session::open(
+        &state,
+        &identity,
+        &json!({"prompt_cache_key":body.chat}),
+        &body.model,
+        None,
+    )
+    .await
+    {
+        return e.response();
+    }
     let Ok(owner) = affinity::reasoning_owner(&body.checkpoint, &state.key, identity.user_id)
     else {
         return ContextError::Missing.response();
@@ -1757,6 +1769,10 @@ pub(super) async fn http(
     headers: HeaderMap,
 ) -> Response {
     let chat_request = surface == "chat_completions";
+    let mut guard = match guard::Session::open(&state, &identity, &payload, &model, None).await {
+        Ok(guard) => guard,
+        Err(e) => return e.response(),
+    };
     let chat_prefers_websocket = chat_request
         && headers
             .get("x-exetrouter-upstream-transport")
@@ -1934,6 +1950,18 @@ pub(super) async fn http(
             PLATFORM_TRIGGER_UNSUPPORTED,
         );
     }
+    let ownership = owner.or(replay);
+    let platform = if ownership.is_some() {
+        PlatformAdmission::Linked
+    } else {
+        PlatformAdmission::Ordinary
+    };
+    if let Err(e) = guard
+        .verify(&state, &identity, &account, &payload, platform)
+        .await
+    {
+        return e.response();
+    }
     let mut pending_routing = Vec::new();
     if let Some(previous) = owner.filter(|&id| id != account.info.id) {
         if let Err(err) = transfer_context(
@@ -1950,14 +1978,8 @@ pub(super) async fn http(
         }
         turn_state = None;
     }
-    let ownership = owner.or(replay);
     let same_pair = replay.is_some() || ownership.is_some_and(|id| id < 0);
     let migration_source = ownership.filter(|&source| source != account.info.id);
-    let platform = if ownership.is_some() {
-        PlatformAdmission::Linked
-    } else {
-        PlatformAdmission::Ordinary
-    };
     let mut dispatch_payload =
         match upstream_responses_payload(&payload, &state.key, identity.user_id, account.info.id) {
             Ok(value) => value,
@@ -2044,6 +2066,8 @@ pub(super) async fn http(
             return failure.response(&id);
         }
         let sent = tokio::select! {
+            biased;
+            _=guard.cancelled()=>{let _=log.finish("interrupted",Counters::default()).await;return guard::Failure::Terminated.response();},
             _=wait_for_stop(stopped.clone())=>Err(WsInterruption::new("service_stopping")),
             sent=send_upstream(&mut socket,UpstreamMessage::Text(dispatch_payload.to_string().into()))=>sent,
         };
@@ -2107,6 +2131,8 @@ pub(super) async fn http(
         let mut excluded = Vec::new();
         let response = 'http_attempt: loop {
             let response = tokio::select! {
+                biased;
+                _=guard.cancelled()=>{let _=log.finish("interrupted",Counters::default()).await;return guard::Failure::Terminated.response();},
                 _=wait_for_stop(stopped.clone())=>Err("service stopping".into()),
                 response=upstream.submit_post(&account,request,log.health_order)=>response,
             };
@@ -2122,6 +2148,9 @@ pub(super) async fn http(
                     );
                 }
             };
+            if account.info.id > 0 && response.status().is_success() {
+                guard.observe_http(response.headers());
+            }
             response_headers = response_metadata(response.headers());
             log.request_id = response
                 .headers()
@@ -2191,6 +2220,18 @@ pub(super) async fn http(
                                         "unsupported_parameter",
                                         PLATFORM_TRIGGER_UNSUPPORTED,
                                     );
+                                }
+                                if let Err(e) = guard
+                                    .verify(
+                                        &state,
+                                        &identity,
+                                        &alternate,
+                                        &payload,
+                                        PlatformAdmission::Linked,
+                                    )
+                                    .await
+                                {
+                                    return e.response();
                                 }
                                 let previous = account.info.id;
                                 if let Err(err) = transfer_context(
@@ -2280,6 +2321,7 @@ pub(super) async fn http(
                 &mut log,
                 stopped.clone(),
                 identity.observe_account,
+                &guard,
             )
             .await;
         }
@@ -2330,7 +2372,7 @@ pub(super) async fn http(
         let mut terminal = None;
         let mut end_reason = "terminal_event";
         let mut chat_done_queued = false;
-        let result: Result<()> = async {
+        let process = async {
             loop {
                 let frames = tokio::select! {
                     _=wait_for_stop(stopped.clone())=>{end_reason="service_stopping";return Err("service stopping".into());},
@@ -2442,8 +2484,19 @@ pub(super) async fn http(
                     }
                 }
             }
+        };
+        let result:Result<()>=tokio::select!{
+            biased;
+            _=guard.cancelled()=>Err("session terminated".into()),
+            r=process=>r,
+        };
+        if guard.dead(){
+            let _=log.finish("interrupted",Counters::default()).await;
+            let failure=guard::Failure::Terminated;
+            if streaming {let _=tokio::time::timeout(Duration::from_secs(1),send.send(failure.stream(chat_request))).await;}
+            else {let _=json_send.send(Ok(JsonReply::BackendError(StatusCode::FORBIDDEN,json!({"error":failure.error()}))));}
+            return;
         }
-        .await;
         if streaming {
             let (last_event_kind, _, last_event_age_ms) = log.last_event.fields(Instant::now());
             tracing::info!(event="http_sse_finished", request_id=%log.id, upstream_transport=log.transport,
@@ -2730,8 +2783,11 @@ async fn platform_compact(
     log: &mut RequestLog,
     stopped: watch::Receiver<bool>,
     observe_account: bool,
+    guard: &guard::Session,
 ) -> Response {
     let read = tokio::select! {
+        biased;
+        _=guard.cancelled()=>{let _=log.finish("interrupted",Counters::default()).await;return guard::Failure::Terminated.response();},
         _=wait_for_stop(stopped)=>Err("service stopping".into()),
         value=crate::oauth::read_json(response,crate::payload::PROJECTED_OUTPUT_BYTES)=>value,
     };
@@ -3433,6 +3489,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
     let mut window: Option<super::continuation::Window> = None;
     let mut idle_log: Option<RequestLog> = None;
     let mut ws_scope = None;
+    let mut guard = guard::Session::default();
     let stopped = state.stopped.clone();
     let mut idle_deadline = Instant::now() + WS_CLIENT_IDLE;
     let mut client_seen = Instant::now();
@@ -3451,6 +3508,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             tokio::select! {
                 // Consume queued upstream closure before a simultaneously ready new request.
                 biased;
+                _=guard.cancelled()=>{guard::Failure::Terminated.close(&mut client).await;break 'frames;},
                 _ = wait_for_stop(stopped.clone()) => {
                     client_log.reason = "service_stopping";
                     break 'frames;
@@ -3656,6 +3714,14 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             )
             .await;
             continue;
+        };
+        guard = match guard::Session::open(&state, &identity, &payload, &model, Some(&guard)).await
+        {
+            Ok(g) => g,
+            Err(e) => {
+                e.close(&mut client).await;
+                break 'frames;
+            }
         };
         let replay = match replay_owner(&state, &identity, &model) {
             Ok(replay) => replay,
@@ -4527,6 +4593,23 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 }
             }
             let http = connection.as_ref().expect("connected transport").is_http();
+            match ws_await_operation(&mut client, &mut client_seen, stopped.clone(), async {
+                Ok(guard
+                    .verify(&state, &identity, account, &payload, platform)
+                    .await)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    e.close(&mut client).await;
+                    break 'frames;
+                }
+                Err(failure) => {
+                    client_log.reason = failure.reason;
+                    break 'frames;
+                }
+            }
             let id = RequestId::new();
             let dispatch = match prepare_ws_dispatch(
                 &upstream,
@@ -4648,7 +4731,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             let mut recovered = None;
             let mut recovery_output = Some(super::output::CompletionOutput::default());
             let mut liveness = WsLiveness::new(Instant::now());
-            let result: std::result::Result<(), WsInterruption> = async {
+            let process = async {
                 tracing::info!(event="upstream_websocket_request_started",request_id=%log.id,
                     connection_id=%connection_id.0,connection_age_ms=connected.elapsed().as_millis() as u64,
                     finished_requests=*finished,client_connection_id=%client_log.id.0,
@@ -4658,22 +4741,39 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 let mut source = match (connection, dispatch) {
                     (ResponsesConnection::WebSocket(socket), WsDispatch::Native(message)) => {
                         if let Err(failure) = send_upstream(socket, message).await {
-                            let _ = log.health(Some(crate::health::Rejection::Temporary), "transport").await;
+                            let _ = log
+                                .health(Some(crate::health::Rejection::Temporary), "transport")
+                                .await;
                             return Err(failure.at("request_write"));
                         }
                         WsSource::WebSocket(socket)
-                    },
+                    }
                     (ResponsesConnection::Http, WsDispatch::Http(request)) => {
-                        let (source, headers) = ws_await_operation(&mut client, &mut client_seen, stopped.clone(), async {
-                            let response = upstream.submit_post(account, *request, log.health_order)
-                                .await.inspect_err(|error| log.post_failed(error.as_ref())).map_err(|_| WsInterruption::new("upstream_connection_failed").at("request_write"))?;
-                            WsSource::http(response, &mut log).await
-                        }).await?;
+                        let (source, headers) = ws_await_operation(
+                            &mut client,
+                            &mut client_seen,
+                            stopped.clone(),
+                            async {
+                                let response = upstream
+                                    .submit_post(account, *request, log.health_order)
+                                    .await
+                                    .inspect_err(|error| log.post_failed(error.as_ref()))
+                                    .map_err(|_| {
+                                        WsInterruption::new("upstream_connection_failed")
+                                            .at("request_write")
+                                    })?;
+                                WsSource::http(response, &mut log).await
+                            },
+                        )
+                        .await?;
                         // As on HTTP, an unbindable header is omitted while the
                         // accepted inference is still drained and accounted for.
-                        handshake_metadata = ws_response_metadata(&headers, &log, identity.observe_account).ok().flatten();
+                        handshake_metadata =
+                            ws_response_metadata(&headers, &log, identity.observe_account)
+                                .ok()
+                                .flatten();
                         source
-                    },
+                    }
                     _ => unreachable!("prepared dispatch matches its connection"),
                 };
                 if let WsSource::Rejected(event) = &mut source {
@@ -4753,10 +4853,12 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     let text = match message {
                         UpstreamMessage::Text(text) => text,
                         UpstreamMessage::Ping(bytes) => {
-                            source.control(UpstreamMessage::Pong(bytes)).await
+                            source
+                                .control(UpstreamMessage::Pong(bytes))
+                                .await
                                 .map_err(|failure| failure.at("upstream_pong_write"))?;
                             continue;
-                        },
+                        }
                         UpstreamMessage::Pong(_) => continue,
                         message => {
                             let failure = match message {
@@ -4769,28 +4871,48 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                             // A provider message-size rejection is request-specific,
                             // not evidence that the whole account is unavailable.
                             if !failure.request_too_large() {
-                                let _ = log.health(Some(crate::health::Rejection::Temporary), "transport").await;
+                                let _ = log
+                                    .health(Some(crate::health::Rejection::Temporary), "transport")
+                                    .await;
                             }
                             return Err(failure);
-                        },
+                        }
                     };
                     let mut event: Value = match serde_json::from_str(&text) {
                         Ok(event) => event,
                         Err(_) => {
-                            let _ = log.health(Some(crate::health::Rejection::Temporary), "protocol").await;
+                            let _ = log
+                                .health(Some(crate::health::Rejection::Temporary), "protocol")
+                                .await;
                             return Err(WsInterruption::new("upstream_invalid_json"));
                         }
                     };
-                    let pre_generation_quota = safe_to_switch && payload["conversation"].is_null() && !log.created && quota_refusal(&event);
-                    safe_to_switch &= matches!(event["type"].as_str(), Some("ping" | "codex.rate_limits" | "codex.response.metadata" | "response.metadata" | "responsesapi.websocket_timing"));
+                    let pre_generation_quota = safe_to_switch
+                        && payload["conversation"].is_null()
+                        && !log.created
+                        && quota_refusal(&event);
+                    safe_to_switch &= matches!(
+                        event["type"].as_str(),
+                        Some(
+                            "ping"
+                                | "codex.rate_limits"
+                                | "codex.response.metadata"
+                                | "response.metadata"
+                                | "responsesapi.websocket_timing"
+                        )
+                    );
                     liveness.response_started |= !safe_to_switch;
-                    let terminal = log.observe(&mut event).await
-                        .map_err(|error| {
-                            error.downcast::<WsInterruption>()
-                                .map(|failure| failure.at("event_observation"))
-                                .unwrap_or_else(|_| WsInterruption::new("event_observation_failed").at("event_observation"))
-                        })?;
-                    let mut routing = log.project_routing(&mut event)
+                    let terminal = log.observe(&mut event).await.map_err(|error| {
+                        error
+                            .downcast::<WsInterruption>()
+                            .map(|failure| failure.at("event_observation"))
+                            .unwrap_or_else(|_| {
+                                WsInterruption::new("event_observation_failed")
+                                    .at("event_observation")
+                            })
+                    })?;
+                    let mut routing = log
+                        .project_routing(&mut event)
                         .map_err(|_| WsInterruption::new("routing_projection_failed"))?;
                     if log.events_seen == 1 {
                         tracing::info!(event="upstream_websocket_first_event",request_id=%log.id,
@@ -4809,19 +4931,24 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     // before response.created; Codex also accepts metadata here.
                     if event["type"] == "response.created" {
                         if let Some(metadata) = handshake_metadata.take() {
-                            send_client(&mut client, metadata).await
+                            send_client(&mut client, metadata)
+                                .await
                                 .map_err(|failure| failure.at("metadata_write"))?;
                         }
                         if let Some(metadata) = pending_metadata.take() {
-                            send_client(&mut client, metadata).await
+                            send_client(&mut client, metadata)
+                                .await
                                 .map_err(|failure| failure.at("metadata_write"))?;
                         }
                     }
                     for routed in &mut routing {
-                        send_client(&mut client, routed.to_string()).await
+                        send_client(&mut client, routed.to_string())
+                            .await
                             .map_err(|failure| failure.at("routing_write"))?;
                         if let Some(output) = &mut recovery_output {
-                            if output.observe(routed).is_err() { recovery_output = None; }
+                            if output.observe(routed).is_err() {
+                                recovery_output = None;
+                            }
                         }
                     }
                     if let Some(output) = &mut recovery_output {
@@ -4836,7 +4963,17 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         return Ok(());
                     }
                 }
-            }.await;
+            };
+            let result: std::result::Result<(), WsInterruption> = tokio::select! {
+                biased;
+                _=guard.cancelled()=>Err(WsInterruption::new("session_terminated")),
+                r=process=>r,
+            };
+            if guard.dead() {
+                let _ = log.finish("interrupted", Counters::default()).await;
+                guard::Failure::Terminated.close(&mut client).await;
+                break 'frames;
+            }
             if let Err(failure) = result {
                 log.ws_interrupted(
                     &failure,

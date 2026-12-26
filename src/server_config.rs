@@ -3,6 +3,33 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRule {
+    pub expected: String,
+    pub downgrades: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ModelGuard(pub std::collections::BTreeMap<String, ModelRule>);
+
+impl Default for ModelGuard {
+    fn default() -> Self {
+        let model = "gpt-6.3-astra";
+        Self(
+            [(
+                model.into(),
+                ModelRule {
+                    expected: model.into(),
+                    downgrades: vec!["gpt-5.6-luna".into(), "gpt-6-luna".into()],
+                },
+            )]
+            .into(),
+        )
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -14,6 +41,8 @@ pub struct Config {
     pub listen: Option<std::net::SocketAddr>,
     #[serde(default)]
     pub fast_mode: bool,
+    #[serde(default)]
+    pub model_guard: ModelGuard,
     #[serde(default)]
     pub routing_resources: Option<crate::platform::Resources>,
     #[serde(default)]
@@ -60,6 +89,15 @@ pub fn load(path: &std::path::Path, required: bool) -> Result<Config> {
     {
         if !value.is_absolute() {
             return Err("saved server paths must be absolute".into());
+        }
+    }
+    for (model, rule) in &config.model_guard.0 {
+        if model.is_empty()
+            || rule.expected.is_empty()
+            || rule.downgrades.contains(&rule.expected)
+            || rule.downgrades.iter().any(String::is_empty)
+        {
+            return Err("invalid model guard mapping".into());
         }
     }
     Ok(config)

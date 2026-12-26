@@ -338,6 +338,10 @@ enum SearchKind {
     Tokens,
 }
 enum Modal {
+    ModelGuard {
+        id: String,
+        enabled: bool,
+    },
     Usage {
         scroll: u16,
     },
@@ -824,6 +828,9 @@ fn token_lines(state: &State, _width: u16) -> Vec<Line<'static>> {
             )),
             Span::styled(format!(" {status} "), Style::default().fg(fg).bg(bg)),
         ];
+        if token["model_guard"] == true {
+            header.push(Span::raw(" Model guard: On "));
+        }
         if let Some(allow) = token["fast_mode"].as_bool() {
             header.push(Span::raw(" "));
             header.push(Span::styled(
@@ -1076,6 +1083,20 @@ fn action_menu(state: &State, _connection: &Connection) -> (String, Vec<(String,
                         ),
                     );
                     entries.insert(4, ("Fast mode".into(), KeyCode::Char('f')));
+                    if token["model_guard"].is_boolean() {
+                        entries.insert(
+                            5,
+                            (
+                                if token["model_guard"] == true {
+                                    "Disable model guard"
+                                } else {
+                                    "Enable model guard"
+                                }
+                                .into(),
+                                KeyCode::Char('g'),
+                            ),
+                        );
+                    }
                 }
             }
             entries
@@ -1646,6 +1667,7 @@ fn render_hits(
         hits.clear();
         let (title,text) = match modal {
             Modal::Usage { .. } => ("Usage breakdown", usage_breakdown(state)),
+            Modal::ModelGuard{id,enabled} => ("Change token policy",format!("Token: {id}\n{}",if *enabled {"Enable model guard? Checks consume quota. Unverified requests are blocked; downgrades terminate sessions."} else {"Disable model guard?"})),
             Modal::TokenPolicy { id, enabled, fast } => ("Change token policy", format!("Token: {id}\n{}\nThe existing secret is unchanged. Confirm this change?", if let Some(enabled)=enabled { if *enabled {"Enable token"} else {"Disable token"} } else { match fast {Some(Some(true))=>"Fast: Allow",Some(Some(false))=>"Fast: Block",_=>"Fast: inherit server default"} })),
             Modal::Search { kind, input } => match kind {
                 SearchKind::Models => ("Search models", format!("{}\n\nNames, IDs and capabilities", input.value)),
@@ -1784,7 +1806,9 @@ fn render_hits(
                 ("Rotate token", KeyCode::Char('y')),
                 ("Cancel", KeyCode::Esc),
             ],
-            Modal::TokenPolicy { .. } => &[("Save", KeyCode::Char('y')), ("Cancel", KeyCode::Esc)],
+            Modal::ModelGuard { .. } | Modal::TokenPolicy { .. } => {
+                &[("Save", KeyCode::Char('y')), ("Cancel", KeyCode::Esc)]
+            }
             Modal::Confirm { rotate: false, .. } => &[
                 ("Revoke token", KeyCode::Char('y')),
                 ("Cancel", KeyCode::Esc),
@@ -2973,6 +2997,11 @@ pub(super) async fn run(original: &Session, config_path: &std::path::Path) -> Re
                     }
                     _ => {}
                 },
+                Modal::ModelGuard{id,enabled}=> match key.code {
+                    KeyCode::Esc=>state.modal=None,
+                    KeyCode::Char('y')=>{mutation=Some(ControlRequest::TokenModelGuard{id:id.clone(),enabled:*enabled}); state.modal=None;}
+                    _=>{}
+                },
                 Modal::TokenPolicy { id, enabled, fast } => match key.code {
                     KeyCode::Esc => state.modal=None,
                     KeyCode::Char('y') => {
@@ -3327,6 +3356,11 @@ pub(super) async fn run(original: &Session, config_path: &std::path::Path) -> Re
                 KeyCode::Char('d') if state.tab == TOKENS => {
                     if let Some(row)=selected_token(&state).filter(|row|token_policy_available(row)) {
                         if let Some(id)=row["id"].as_str() { state.modal=Some(Modal::TokenPolicy{id:id.into(),enabled:Some(row["disabled"]==true),fast:None}); }
+                    }
+                }
+                KeyCode::Char('g') if state.tab == TOKENS => {
+                    if let Some(row)=selected_token(&state).filter(|row|token_policy_available(row)) {
+                        if let (Some(id),Some(on))=(row["id"].as_str(),row["model_guard"].as_bool()){state.modal=Some(Modal::ModelGuard{id:id.into(),enabled:!on});}
                     }
                 }
                 KeyCode::Char('f') if state.tab == TOKENS => {

@@ -233,6 +233,7 @@ impl Fixture {
             generations_per_user: limit,
             websockets_per_user: limit,
             fast_mode,
+            model_guard: Default::default(),
         };
         let server = tokio::spawn(server::serve(serve_db, vec![1; 32], config, async {
             let _ = stopped.await;
@@ -320,6 +321,7 @@ impl Fixture {
             generations_per_user: 8,
             websockets_per_user: 8,
             fast_mode: false,
+            model_guard: Default::default(),
         };
         self.server = tokio::spawn(server::serve(self.db.clone(), vec![1; 32], config, async {
             let _ = stopped.await;
@@ -1006,6 +1008,189 @@ async fn codex_responses_ignores_output_limit_through_a_stateless_tool_cycle() {
         assert_eq!(sent[1]["input"][3], result);
     }
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn model_guard_requires_identity_and_fails_closed_on_existing_ws() {
+    let f = Fixture::start(false).await;
+    let mut ws = f.ws().await;
+    let id = f.token_id.clone();
+    f.db.call(move |conn| {
+        exetrouter::control(
+            conn,
+            &[1; 32],
+            1,
+            exetrouter::ControlRequest::TokenModelGuard { id, enabled: true },
+        )
+    })
+    .await
+    .unwrap();
+    let denied = f.post(request()).await;
+    assert_eq!(denied.status(), 403);
+    assert_eq!(denied.headers()["x-should-retry"], "false");
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["error"]["code"],
+        "model_guard_session_required"
+    );
+    let mut body = request();
+    body["prompt_cache_key"] = json!("guard-test");
+    assert_eq!(f.compact(body.clone()).await.status(), 403);
+    body["type"] = json!("response.create");
+    ws.send(Message::Text(body.to_string().into()))
+        .await
+        .unwrap();
+    let event: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(event["error"]["code"], "model_verification_unavailable");
+    assert_eq!(event["error"]["retryable"], false);
+    assert!(
+        matches!(ws.next().await.unwrap().unwrap(),Message::Close(Some(frame)) if u16::from(frame.code)==1008)
+    );
+    assert!(f.rows().await.is_empty());
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn model_guard_unavailable_or_invalid_samples_never_forward_user_input() {
+    let f = Fixture::start(false).await;
+    let model = "gpt-6.3-astra";
+    f.first_profile(&[model], "");
+    let id = f.token_id.clone();
+    f.db.call(move |conn| {
+        exetrouter::control(
+            conn,
+            &[1; 32],
+            1,
+            exetrouter::ControlRequest::TokenModelGuard { id, enabled: true },
+        )
+    })
+    .await
+    .unwrap();
+    let mut body = request();
+    body["model"] = json!(model);
+    body["prompt_cache_key"] = json!("session-c");
+    for _ in 0..2 {
+        let response = f.post(body.clone()).await;
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "model_verification_failed"
+        );
+    }
+    let rows = f.rows().await;
+    assert!(matches!(rows.len(), 0 | 3));
+    assert!(rows.iter().all(|r| r["surface"] == "model_guard"));
+    assert!(f
+        .mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| !r.to_string().contains("synthetic fixture")));
+    f.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires pinned offline bank and public fingerprint triples; no live inference"]
+async fn model_guard_real_detector_single_flight_and_durable_termination() {
+    let samples: Vec<Vec<String>> = serde_json::from_slice(
+        &std::fs::read(std::env::var_os("EXR_TEST_FINGERPRINTS").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut f = Fixture::start(false).await;
+    let model = "gpt-6.3-astra";
+    f.first_profile(&[model], "");
+    let id = f.token_id.clone();
+    f.db.call(move |conn| {
+        exetrouter::control(
+            conn,
+            &[1; 32],
+            1,
+            exetrouter::ControlRequest::TokenModelGuard { id, enabled: true },
+        )
+    })
+    .await
+    .unwrap();
+    let mut body = request();
+    body["model"] = json!(model);
+    body["prompt_cache_key"] = json!("session-a");
+    body["stream"] = json!(false);
+    let mut other = body.clone();
+    other["prompt_cache_key"] = json!("session-b");
+    f.mock
+        .fingerprint_replies
+        .lock()
+        .unwrap()
+        .extend(samples[0].clone());
+    let (a, b) = tokio::join!(f.post(body.clone()), f.post(other.clone()));
+    assert_eq!(a.status(), 200, "{}", a.text().await.unwrap());
+    assert_eq!(b.status(), 200);
+    assert_eq!(
+        f.rows()
+            .await
+            .iter()
+            .filter(|r| r["surface"] == "model_guard")
+            .count(),
+        3
+    );
+    assert!(f.mock.requests.lock().unwrap()[..3]
+        .iter()
+        .all(|r| r["model"] == model
+            && r.get("tools").is_none()
+            && !r.to_string().contains("synthetic fixture")));
+    let mut streaming = body.clone();
+    streaming["stream"] = json!(true);
+    streaming["test_mode"] = json!("wait");
+    let mut live = f.post(streaming).await;
+    assert!(live.chunk().await.unwrap().is_some());
+    let mut ws = f.ws().await;
+    let mut frame = body.clone();
+    frame["type"] = json!("response.create");
+    frame["test_mode"] = json!("wait");
+    ws.send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+    let created = ws.next().await.unwrap().unwrap();
+    assert!(created.to_text().unwrap().contains("response.created"));
+    f.mock
+        .fingerprint_replies
+        .lock()
+        .unwrap()
+        .extend(samples[1].clone());
+    let mut changed = body.clone();
+    changed["reasoning"] = json!({"effort":"low"});
+    let rejected = f.post(changed).await;
+    assert_eq!(rejected.status(), 403);
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["error"]["code"],
+        "model_fallback_detected"
+    );
+    let tail = tokio::time::timeout(Duration::from_secs(3), live.text())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tail.contains("response.failed")
+            && tail.contains("session_terminated")
+            && !tail.contains("response.completed")
+    );
+    let event = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(event.to_text().unwrap().contains("session_terminated"));
+    assert_eq!(f.rows().await.len(), 10);
+    assert_eq!(f.post(other).await.status(), 200);
+    f.restart().await;
+    body["model"] = json!("another-model");
+    assert_eq!(
+        f.post(body).await.json::<Value>().await.unwrap()["error"]["code"],
+        "session_terminated"
+    );
+    assert_eq!(f.rows().await.len(), 11);
+    f.stop().await;
 }
 
 #[tokio::test]

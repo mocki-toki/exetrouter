@@ -26,6 +26,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/020_platform_manual_balance.sql"),
     include_str!("migrations/021_routing_resources.sql"),
     include_str!("migrations/022_platform_poll.sql"),
+    include_str!("migrations/023_model_guard.sql"),
 ];
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 const QUEUE_CAPACITY: usize = 32;

@@ -191,6 +191,7 @@ impl Fixture {
             generations_per_user: 8,
             websockets_per_user: 8,
             fast_mode: false,
+            model_guard: Default::default(),
         };
         let server = tokio::spawn(server::serve(db.clone(), vec![1; 32], config, async {
             let _ = stopped.await;
@@ -282,6 +283,7 @@ impl Fixture {
             generations_per_user: 8,
             websockets_per_user: 8,
             fast_mode: false,
+            model_guard: Default::default(),
         };
         self.server = tokio::spawn(server::serve(self.db.clone(), vec![1; 32], config, async {
             let _ = stopped.await;

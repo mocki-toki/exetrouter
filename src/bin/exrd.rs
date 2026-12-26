@@ -467,6 +467,7 @@ async fn run() -> Result<()> {
                 generations_per_user: usize::from(generations_per_user),
                 websockets_per_user: usize::from(websockets_per_user),
                 fast_mode: fast_mode.unwrap_or(false),
+                model_guard: saved.model_guard,
             },
             shutdown,
         )

@@ -64,6 +64,7 @@ function tokenMenu(env, item, status, state) {
     const items = [
         { id: "rename", title: "Rename", enabled },
         { id: "fast", title: "Fast mode", enabled: usable, children: modes },
+        { id: "guard", title: item.model_guard ? "Disable model guard" : "Enable model guard", enabled: usable && typeof item.model_guard === "boolean" },
         { id: "enable", title: item.disabled ? "Enable" : "Disable", enabled: usable },
         { id: "rotate", title: "Rotate", enabled: usable },
         { id: "revoke", title: "Revoke", enabled: enabled && status !== "Revoked", danger: true },
@@ -85,7 +86,10 @@ function tokenMenu(env, item, status, state) {
             const input = { id, confirmed: true };
             if (picked === "rename") return state.open({ action: "token_rename", id }, name);
             if (picked === "rotate") input.action = "token_rotate";
-            else if (picked === "enable") {
+            else if (picked === "guard") {
+                input.action = "token_model_guard";
+                input.enabled = !item.model_guard;
+            } else if (picked === "enable") {
                 input.action = "token_set_enabled";
                 input.enabled = item.disabled === true;
             } else if (picked === "revoke") input.action = "token_revoke";
@@ -124,6 +128,7 @@ function tokenRow(env, item, state, copy) {
     ]);
     const badges = [
         badge(status, status === "Active" ? "success" : null),
+        item.model_guard && badge("Model guard: On"),
         item.fast_mode != null && badge(item.fast_mode ? "Fast: Allow" : "Fast: Block"),
         state.local && tokenMenu(env, item, status, state),
     ];
@@ -132,7 +137,7 @@ function tokenRow(env, item, state, copy) {
         copy(item.id, "Copy token ID"),
     ]);
     // Keep dates readable when the status controls would split their line.
-    if (env.width < (item.fast_mode != null ? 374 : 310)) {
+    if (env.width < (item.fast_mode != null ? 374 : 310) + (item.model_guard ? 120 : 0)) {
         return ui.col({ w: "full", py: 16, gap: 4 }, [
             ui.row({ w: "full", wrap: true, gap: 8, align: "center" }, [
                 heading(value(item.name), { ...grow, w: 86 }),

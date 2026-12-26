@@ -12,6 +12,8 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/exrd /usr/local/bin/exrd
 COPY --from=build /out/exr /usr/local/bin/exr
+ADD --checksum=sha256:3910a6041914fdcee18b55bbd7e210a1d59164087365d81e934023549a8b0a82 --chmod=0444 https://raw.githubusercontent.com/Ikaleio/dubias/fec1f13a4a747eddbe6b787dd07d4d70a6eb5c08/data/shared_detector.bin /usr/local/share/exetrouter/dubias/shared_detector.bin
+ADD --checksum=sha256:1968cc40427d4f6b437c7630975fe60e58eb010bd53ae15e325bf34eaaae7899 --chmod=0444 https://raw.githubusercontent.com/Ikaleio/dubias/fec1f13a4a747eddbe6b787dd07d4d70a6eb5c08/data/unified_bank.json /usr/local/share/exetrouter/dubias/unified_bank.json
 # Host gateway and optional compatibility helpers are shipped with the same image.
 COPY deploy/docker/update-host deploy/docker/exrd-host /usr/local/share/exetrouter/
 ARG EXETROUTER_VERSION=development
@@ -20,7 +22,7 @@ LABEL org.opencontainers.image.source="https://github.com/mocki-toki/exetrouter"
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="$EXETROUTER_VERSION" \
       org.opencontainers.image.revision="$EXETROUTER_REVISION" \
-      io.exetrouter.schema-version="22"
+      io.exetrouter.schema-version="23"
 USER 10001:10002
 ENTRYPOINT ["/usr/local/bin/exrd"]
 CMD ["serve", "--allow-container-listen"]

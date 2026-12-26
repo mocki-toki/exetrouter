@@ -1,0 +1,117 @@
+# Model guard
+
+Verification is **off by default** for existing and new tokens. In the Tokens tab
+of `exr` or the OpenCode Rune dashboard, select a token and choose Enable or
+Disable model guard. Use matching server, CLI and plugin builds. Alternatively:
+
+```sh
+exr token model-guard TOKEN_ID on
+exr token show TOKEN_ID
+exr token model-guard TOKEN_ID off
+```
+
+Rotation preserves the policy and session lineage. The server checks policy
+on each request, including the next frame of an open WebSocket. Enabling this
+costs upstream quota, including billable usage on Platform. A cold request
+waits for verification; allow time for three model calls. No idle probes run.
+
+## Server configuration
+
+The optional `model_guard` map in the saved `exrd` JSON configuration replaces
+the following defaults. Keys are requested model IDs; `expected` and `downgrades`
+are exact [Dubias](https://github.com/Ikaleio/dubias) reference IDs. Restart the
+server after changing the map. Standalone uses the defaults.
+
+```json
+{
+  "model_guard": {
+    "gpt-6.3-astra": {
+      "expected": "gpt-6.3-astra",
+      "downgrades": ["gpt-5.6-luna", "gpt-6-luna"]
+    }
+  }
+}
+```
+
+Only mapped text generation routes (Responses including compaction, and Chat)
+can pass verification. Unmapped models, auxiliary calls using such models,
+embeddings, native images, search and MCP are blocked for guarded tokens.
+Model discovery remains available. Test each new mapping against independent
+samples before relying on it.
+
+## Offline data
+
+Nix and Docker package the pinned data. For native installations, stage both
+files under `/usr/local/share/exetrouter/dubias` or set `EXR_DUBIAS_DIR` on the
+process serving inference. Use a directory writable only by the operator.
+Download at installation time, never from a request handler:
+
+```sh
+base=https://raw.githubusercontent.com/Ikaleio/dubias/fec1f13a4a747eddbe6b787dd07d4d70a6eb5c08/data
+curl -fSLO "$base/unified_bank.json"
+curl -fSLO "$base/shared_detector.bin"
+sha256sum -c <<'EOF'
+1968cc40427d4f6b437c7630975fe60e58eb010bd53ae15e325bf34eaaae7899  unified_bank.json
+3910a6041914fdcee18b55bbd7e210a1d59164087365d81e934023549a8b0a82  shared_detector.bin
+EOF
+```
+
+The server checks both hashes and loads the detector once, lazily. Missing or
+corrupt data fails closed; restart after repair. No customer input, credentials
+or inference outputs are sent to Dubias. Only synthetic challenges are sent
+to the selected upstream resource. Usage events have `api_surface=model_guard`
+and are attributed to the token that initiated the shared check.
+
+## Enforcement
+
+The router uses three independent challenges on the selected account and
+resource, without user context, tools, continuation or replay state. Concurrent
+checks share results for the same resource, credential generation, model,
+service tier, effort and Lite setting. Recheck on route changes or after five
+minutes or 25 verified admissions, whichever comes first. Negative results
+last five minutes, inconclusive results 30 seconds. Caches are process local.
+If a successful Codex HTTP response loses a previously observed
+`x-codex-safety-buffering-enabled: true` header, expire that positive result
+for the next check. This hint alone never verifies or terminates a session.
+
+Dubias confidence is relative to the reference bank. It does not prove which
+model served an individual request. Upstream changes between checks can go
+undetected and already delivered output cannot be recalled.
+
+- Require three valid replies, reference calibration and at least 95% for the
+  expected model. Errors, partial rankings and ambiguous results refuse the
+  request without terminating the session (`model_verification_failed`).
+- A configured downgrade at 99% or higher terminates the requesting session
+  (`model_fallback_detected`). No automatic account retry. Future guarded turns
+  return `session_terminated` even after restart, rotation or model changes.
+- Refusals use HTTP 403, `retryable:false`, or an error frame and WS close
+  1008. Interrupted Responses SSE streams receive `response.failed`.
+
+Send a unique, stable `x-exetrouter-session` per conversation. Otherwise the
+server uses thread, session or explicit prompt cache hints, in that order.
+Do not share hints between conversations. A socket retains its binding across
+incremental frames. Missing identity returns `model_guard_session_required`.
+Identities are client supplied: a new ID starts a new session. The database
+stores only a keyed digest scoped to user and token lineage plus termination
+time, not conversation content. Other tokens and sessions are independent.
+
+## Schema 23 and rollback
+
+Stop writers, take and verify a private snapshot with the old binary and
+retain the original binaries, keys and configuration. Upgrade all writers
+together. Migration 023 adds two tables without rewriting tokens. Verify
+`PRAGMA user_version` (23), integrity and foreign keys before reopening traffic.
+For rollback before accepting writes, restore the verified pre-upgrade snapshot
+and matching binaries and configuration. After new writes, do not restore a
+stale snapshot: stop writers and review a schema downgrade offline. A schema
+22 binary ignores both additive tables and cannot enforce guard policy; keep
+guarded tokens out of service. Remove the new config entry before reverting.
+
+## Optional offline integration test
+
+With `EXR_DUBIAS_DIR` set as above, use public numeric samples only:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Armancollab/gpt-6-3-astra-routing-evidence/021fe611c4aad43f4bff1b650a34abea82ee6a37/evidence/dec24-silent-audio-drop.json | jq '[.accounts[0,2].dubias_samples | map(.text)]' > target/samples.json
+EXR_TEST_FINGERPRINTS=target/samples.json cargo test --locked --test responses model_guard_real_detector -- --ignored
+```

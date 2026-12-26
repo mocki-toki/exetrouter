@@ -23,8 +23,8 @@ case "$request" in
   *'"action":"private_put"'*) printf '%s' '{"ok":true,"result":{"updated":true}}' ;;
   *'"action":"token_show"'*) printf '%s' '{"ok":true,"result":{"id":"tok_test","name":"Laptop"}}' ;;
   *'"action":"token_rename"'*) printf '%s' '{"ok":true,"result":{"updated":true}}' ;;
-  *'"action":"token_set_enabled"'*|*'"action":"token_fast_mode"'*) printf '%s' '{"ok":true,"result":{"updated":true}}' ;;
-  *'"action":"token_list"'*) printf '%s' '{"ok":true,"result":[{"id":"tok_test","name":"Laptop","expires_at":2000000000,"revoked_at":null,"last_used_at":null}]}' ;;
+  *'"action":"token_set_enabled"'*|*'"action":"token_fast_mode"'*|*'"action":"token_model_guard"'*) printf '%s' '{"ok":true,"result":{"updated":true}}' ;;
+  *'"action":"token_list"'*) printf '%s' '{"ok":true,"result":[{"id":"tok_test","name":"Laptop","model_guard":false,"expires_at":2000000000,"revoked_at":null,"last_used_at":null}]}' ;;
   *'"action":"models"'*) printf '%s' '{"ok":true,"result":{"data":[{"id":"gpt-test","object":"model","owned_by":"openai","display_name":"Test model","capabilities":["reasoning","tools"],"exetrouter":{"context_window":100000,"input_modalities":["text","image"],"supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low"}},{"id":"gpt-other","object":"model","owned_by":"openai","display_name":"Other model","capabilities":["reasoning"],"exetrouter":{"context_window":200000,"input_modalities":["text"],"supported_reasoning_levels":[{"effort":"high"}]}}]}}' ;;
   *'"action":"doctor"'*|*'"action":"limits"'*) printf '%s' '{"ok":true,"result":{"capabilities":{"account_routing_rules":1},"quota_accounts":[{"id":1,"label":"test@example.com","preference":{"enabled":true,"priority":1,"locked":false,"rules":{"switch_at":null,"switch_at_short":null,"switch_at_weekly":null},"settings":{}},"reset_credits":{"available_count":2,"credits":[]},"quota":{"status":"current","windows":[{"kind":"primary","window_minutes":480,"used_percent":20,"remaining_percent":80,"status":"current"},{"kind":"secondary","window_minutes":10080,"used_percent":30,"remaining_percent":70,"status":"stale"}]}}]}}' ;;
   *'"action":"usage"'*'"by":"token"'*) printf '%s' '{"ok":true,"result":{"period":"day","timezone":"Europe/Moscow","rows":[{"name":"tok_test","display_name":"Laptop","requests":3,"input_tokens":10,"output_tokens":2}]}}' ;;
@@ -318,6 +318,33 @@ fn desktop_clipboard_unavailable_refuses_issuance_before_any_remote_request() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["value"]["status"], "clipboard_unavailable");
     assert!(!client.dir.path().join("requests.log").exists());
+    assert!(!client.dir.path().join("clipboard").exists());
+}
+
+#[test]
+fn cli_model_guard_changes_only_named_token_and_rejects_bad_modes() {
+    let client = Client::configured();
+    for mode in ["on", "off"] {
+        assert!(client
+            .run(&["token", "model-guard", "tok_test", mode])
+            .status
+            .success());
+    }
+    assert!(!client
+        .run(&["token", "model-guard", "tok_test", "invalid"])
+        .status
+        .success());
+    let requests = fs::read_to_string(client.dir.path().join("requests.log")).unwrap();
+    let changes = requests
+        .lines()
+        .filter(|s| s.contains("token_model_guard"))
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(changes.len(), 2);
+    for (change, on) in changes.iter().zip([true, false]) {
+        assert_eq!(change["enabled"], on);
+        assert_eq!(change["id"], "tok_test");
+    }
     assert!(!client.dir.path().join("clipboard").exists());
 }
 
@@ -995,6 +1022,7 @@ fn dashboard_token_enable_and_fast_changes_require_confirmation_without_issuing_
     for (shortcut, action) in [
         (b"d".as_slice(), "token_set_enabled"),
         (b"fB".as_slice(), "token_fast_mode"),
+        (b"g".as_slice(), "token_model_guard"),
     ] {
         let client = Client::configured();
         let mut dashboard = Dashboard::start(client.command());
@@ -1032,7 +1060,7 @@ fn dashboard_search_targets_the_matching_token_and_usage_breakdown_is_passive() 
     let client = Client::configured();
     let path = client.dir.path().join("ssh");
     let original = fs::read_to_string(&path).unwrap();
-    let old = r#"{"ok":true,"result":[{"id":"tok_test","name":"Laptop","expires_at":2000000000,"revoked_at":null,"last_used_at":null}]}"#;
+    let old = r#"{"ok":true,"result":[{"id":"tok_test","name":"Laptop","model_guard":false,"expires_at":2000000000,"revoked_at":null,"last_used_at":null}]}"#;
     let new = r#"{"ok":true,"result":[{"id":"tok_test","name":"Laptop","expires_at":2000000000,"revoked_at":null,"last_used_at":null},{"id":"tok_ci","name":"CI runner","expires_at":2000000000,"revoked_at":null,"last_used_at":null}]}"#;
     assert!(original.contains(old));
     fs::write(path, original.replace(old, new)).unwrap();

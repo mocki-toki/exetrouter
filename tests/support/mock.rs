@@ -19,6 +19,7 @@ use tokio::sync::Notify;
 
 #[derive(Default)]
 pub struct Mock {
+    pub fingerprint_replies: Mutex<std::collections::VecDeque<String>>,
     pub requests: Mutex<Vec<Value>>,
     pub zstd_requests: AtomicUsize,
     pub turn_states: Mutex<Vec<Option<String>>>,
@@ -423,7 +424,14 @@ async fn responses(State(state): State<Arc<Mock>>, headers: HeaderMap, wire: Byt
     {
         return (StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":{"type":"usage_limit_reached","resets_at":chrono::Utc::now().timestamp()+300,"message":"Synthetic backend quota rejection"}}))).into_response();
     }
-    let events = configured_events(&state, &body, &id, &mode, &account);
+    let mut events = configured_events(&state, &body, &id, &mode, &account);
+    if let Some(text) = state.fingerprint_replies.lock().unwrap().pop_front() {
+        for event in &mut events {
+            if event["type"] == "response.output_text.delta" {
+                event["delta"] = json!(text);
+            }
+        }
+    }
     let quota_headers = state.quota_headers.lock().unwrap().clone();
     let missing_content_type = mode == "no_content_type";
     let return_turn_state = mode == "turn_state";

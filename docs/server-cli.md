@@ -1,5 +1,7 @@
 # Server commands
 
+See [Model guard](model-guard.md) for per-token verification, server mappings, offline detector data and schema 23 rollback.
+
 `exrd` hosts the model API. `exr` is its user-facing client and also has an independent standalone mode. Use `exrd --help` or subcommand `--help` for the installed version.
 
 ## Configure paths once

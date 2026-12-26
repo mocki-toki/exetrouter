@@ -51,6 +51,8 @@ pub struct TokenInfo {
     pub revoked_at: Option<i64>,
     /// None inherits the global server policy.
     pub fast_mode: Option<bool>,
+    #[serde(default)]
+    pub model_guard: bool,
     pub disabled: bool,
 }
 

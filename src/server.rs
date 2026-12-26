@@ -51,6 +51,7 @@ pub struct ServeConfig {
     pub generations_per_user: usize,
     pub websockets_per_user: usize,
     pub fast_mode: bool,
+    pub model_guard: crate::server_config::ModelGuard,
 }
 
 const CONTROL_LIMIT: u64 = 32_768;
@@ -64,6 +65,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct AppState {
+    guard: transport::guard::Registry,
     db: Database,
     key: Arc<[u8]>,
     gateway_uid: u32,
@@ -82,6 +84,7 @@ struct AppState {
 
 #[derive(Clone)]
 struct Identity {
+    guard_hint: Option<String>,
     observe_account: bool,
     user_id: i64,
     token_id: String,
@@ -187,6 +190,7 @@ pub async fn serve(
         decode_slots: Arc::new(Semaphore::new(4)),
         continuation_bytes: Arc::new(Semaphore::new(continuation::TOTAL_BYTES)),
         native_slots: Arc::new(Semaphore::new(4)),
+        guard: transport::guard::Registry::new(config.model_guard),
         mcp: mcp::McpState::new(config.generations_per_user.min(limits::GLOBAL_LIMIT)),
         generation_slots: limits::Slots::with_global_limit(
             config.generations_per_user,
@@ -299,6 +303,7 @@ pub(crate) async fn local_api(
         decode_slots: Arc::new(Semaphore::new(4)),
         continuation_bytes: Arc::new(Semaphore::new(continuation::TOTAL_BYTES)),
         native_slots: Arc::new(Semaphore::new(4)),
+        guard: Default::default(),
         mcp: mcp::McpState::new(DEFAULT_PER_USER_LIMIT),
         generation_slots: limits::Slots::new(DEFAULT_PER_USER_LIMIT),
         websocket_slots: limits::Slots::new(DEFAULT_PER_USER_LIMIT),
@@ -628,6 +633,21 @@ async fn authorize(
         .await
     {
         Ok(Some((user_id, token_id))) => {
+            if matches!(
+                request.uri().path(),
+                "/mcp"
+                    | "/v1/images/generations"
+                    | "/v1/images/edits"
+                    | "/v1/alpha/search"
+                    | "/v1/embeddings"
+            ) {
+                let id = token_id.clone();
+                match state.db.call(move|conn|Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM token_model_guard WHERE token_id=?1 AND enabled=1)",[id],|row|row.get::<_,bool>(0))?)).await {
+                    Ok(false)=>{},
+                    Ok(true)=>return transport::guard::Failure::Unsupported.response(),
+                    Err(_)=>return transport::guard::Failure::Unknown.response(),
+                }
+            }
             let cache_hint = [
                 "session_id",
                 "session-id",
@@ -658,7 +678,13 @@ async fn authorize(
                 .cloned();
             let replay_ticket = request.headers().get("x-exetrouter-replay-ticket").cloned();
             let replay_chat = request.headers().get("x-exetrouter-replay-chat").cloned();
+            let guard_hint = request
+                .headers()
+                .get("x-exetrouter-session")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             request.extensions_mut().insert(Identity {
+                guard_hint,
                 observe_account,
                 user_id,
                 token_id,
@@ -909,6 +935,7 @@ mod tests {
             http_slots: Arc::new(Semaphore::new(1)),
             decode_slots: Arc::new(Semaphore::new(4)),
             native_slots: Arc::new(Semaphore::new(4)),
+            guard: Default::default(),
             mcp: mcp::McpState::new(1),
             continuation_bytes: Arc::new(Semaphore::new(continuation::TOTAL_BYTES)),
             generation_slots: limits::Slots::new(1),

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add opt-in [model guard](docs/model-guard.md) to the CLI, TUI and OpenCode dashboard. Confirmed downgrades terminate the affected session; inconclusive checks block submission. Review schema 23 rollback and install the pinned offline data before enabling. Building from source now requires Rust 1.89 for the detector dependency.
+
 ## 0.14.3
 
 - Correct the Platform delayed-Costs regression test and keep successful daily coverage current.

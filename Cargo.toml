@@ -3,7 +3,7 @@ name = "exetrouter"
 version = "0.14.3"
 edition = "2021"
 license = "MIT"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "A privacy-conscious Codex/OpenCode model router with SSH management"
 repository = "https://github.com/mocki-toki/exetrouter"
 readme = "README.md"
@@ -46,6 +46,7 @@ zstd = { version = "0.13", default-features = false }
 
 crossterm = "0.29"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+lmfpd = "=0.4.0"
 
 [dev-dependencies]
 tempfile = "3"
