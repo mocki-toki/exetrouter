@@ -19,24 +19,27 @@ waits for verification; allow time for three model calls. No idle probes run.
 
 ## Server configuration
 
-Set `"model_guard_default": true` in the saved configuration to enable verification
+Set `model_guard.default` to `true` in the saved configuration to enable verification
 for inheriting tokens. `exrd serve --model-guard-default true|false` overrides
 the saved default. Standalone defaults to off. Explicit token overrides take
 precedence in both modes. `exr token show TOKEN_ID --json` reports the override
 as `model_guard` (`true`, `false` or `null` for inherit).
 
-The optional `model_guard` map in the saved `exrd` JSON configuration replaces
-the following defaults. Each key is both the requested model ID and its expected
+Omit `model_guard.models` to keep the built-in mappings shown below. Providing
+the map replaces them; an empty map blocks all guarded models. Each key is
+both the requested model ID and its expected
 [Dubias](https://github.com/Ikaleio/dubias) fingerprint ID. List other exact
 reference IDs under `downgrades`. Restart the
 server after changing the map. Standalone uses the defaults.
 
 ```json
 {
-  "model_guard_default": false,
   "model_guard": {
-    "gpt-6.3-astra": {
-      "downgrades": ["gpt-5.6-luna", "gpt-6-luna"]
+    "default": false,
+    "models": {
+      "gpt-6.3-astra": {
+        "downgrades": ["gpt-5.6-luna", "gpt-6-luna"]
+      }
     }
   }
 }
@@ -129,7 +132,7 @@ and matching binaries and configuration. After new writes, do not restore a
 stale snapshot: stop writers and review a schema downgrade offline. Back up
 schema 23 and record the token overrides before dropping the `model_guard`
 column. Retain `terminated_sessions` for re-upgrade. Verify integrity and foreign
-keys before setting `user_version=22`. Remove both configuration entries.
+keys before setting `user_version=22`. Remove the `model_guard` configuration.
 Schema 22 cannot enforce guard policy; keep affected tokens out of service.
 Reapply overrides on re-upgrade before reopening traffic.
 

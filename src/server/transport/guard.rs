@@ -162,7 +162,7 @@ impl Failure {
 
 pub(in crate::server) async fn enabled(state: &AppState, user: i64, token: &str) -> Result<bool> {
     let token = token.to_owned();
-    let default = state.model_guard_default;
+    let default = state.guard.policy.default;
     state
         .db
         .call(move |conn| {
@@ -248,7 +248,7 @@ impl Session {
         if dead || signal.is_cancelled() {
             return Err(Failure::Terminated);
         }
-        if !state.guard.policy.0.contains_key(model) {
+        if !state.guard.policy.models.contains_key(model) {
             return Err(Failure::Unsupported);
         }
         Ok(Self {
@@ -428,7 +428,7 @@ async fn round(
     route: &Route,
     platform: PlatformAdmission,
 ) -> Option<Verdict> {
-    let rule = state.guard.policy.0.get(&route.model)?;
+    let rule = state.guard.policy.models.get(&route.model)?;
     let detector = tokio::task::spawn_blocking(detector).await.ok()??;
     let challenges = lmfpd::generate_challenges(3).ok()?;
     // Reuse the caller's slot; parallelism must not exceed the normal admission limit.
@@ -615,10 +615,11 @@ mod tests {
 
     #[test]
     fn policy_only_accepts_configured_high_confidence_matches() {
-        let config: crate::server_config::Config =
-            serde_json::from_value(json!({"model_guard":{"target":{"downgrades":["reduced"]}}}))
-                .unwrap();
-        let (model, rule) = config.model_guard.0.first_key_value().unwrap();
+        let config: crate::server_config::Config = serde_json::from_value(
+            json!({"model_guard":{"models":{"target":{"downgrades":["reduced"]}}}}),
+        )
+        .unwrap();
+        let (model, rule) = config.model_guard.models.first_key_value().unwrap();
         assert_eq!(classify(model, rule, "target", 0.95), Verdict::Verified);
         assert_eq!(classify(model, rule, "target", 0.94), Verdict::Unknown);
         assert_eq!(classify(model, rule, "reduced", 0.989), Verdict::Unknown);

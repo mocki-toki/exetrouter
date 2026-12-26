@@ -471,8 +471,10 @@ async fn run() -> Result<()> {
                 generations_per_user: usize::from(generations_per_user),
                 websockets_per_user: usize::from(websockets_per_user),
                 fast_mode: fast_mode.unwrap_or(false),
-                model_guard_default: model_guard_default.unwrap_or(saved.model_guard_default),
-                model_guard: saved.model_guard,
+                model_guard: exetrouter::server_config::ModelGuard {
+                    default: model_guard_default.unwrap_or(saved.model_guard.default),
+                    ..saved.model_guard
+                },
             },
             shutdown,
         )

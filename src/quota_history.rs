@@ -454,6 +454,8 @@ mod tests {
             .unwrap();
         conn.execute_batch(include_str!("migrations/014_quota_history.sql"))
             .unwrap();
+        conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN model_guard;")
+            .unwrap();
         conn.pragma_update(None, "user_version", 15).unwrap();
         let base = chrono::Utc::now().timestamp() / 3600 * 3600;
         conn.execute(
@@ -516,6 +518,8 @@ mod tests {
         save(&mut conn, base + 1199, 2, 0, 30.0);
         save(&mut conn, base + 3599, 3, 0, 40.0);
         let tx = conn.transaction().unwrap();
+        tx.execute_batch("ALTER TABLE access_tokens DROP COLUMN model_guard;")
+            .unwrap();
         tx.execute_batch("ALTER TABLE oauth_quota_history RENAME TO history_archive; DROP INDEX oauth_quota_history_hour;").unwrap();
         tx.execute_batch(include_str!("migrations/014_quota_history.sql"))
             .unwrap();

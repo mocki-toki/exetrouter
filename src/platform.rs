@@ -651,6 +651,8 @@ mod tests {
             .unwrap(),
             2
         );
+        db.execute_batch("ALTER TABLE access_tokens DROP COLUMN model_guard;")
+            .unwrap();
         db.pragma_update(None, "user_version", 16).unwrap();
         crate::init(&db).unwrap();
         verify_credentials(&db, &vault).unwrap();
