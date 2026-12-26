@@ -177,6 +177,26 @@ async function reloadHistory() {
     await click("View Synthetic account details");
 }
 let originalSubscription = accountFixture.subscription;
+accountFixture.model_guard = {
+    spent_percent: 0.7,
+    budget_percent: 2,
+    models: [
+        { model: "target", status: "downgraded", expires_at: NOW + 720, observed_at: NOW - 180,
+          predicted_model: "fallback", confidence: 0.9999, investigated: 2, terminated: 1, verified: 1, inconclusive: 0 },
+        { model: "expired", status: "verified", expires_at: NOW - 1 },
+    ],
+};
+await click("Done");
+await click("Refresh router snapshot");
+assert(find(render(), "Downgraded · 12m"));
+await click("View Synthetic account details");
+assert(find(render(), "Model guard") && find(render(), "fallback") && find(render(), "99.99%"));
+assert(find(render(), "Terminated") && find(render(), "Estimated weekly probes: 0.70% / 2.00%"));
+assert(!find(render(), "expired · Codex"));
+accountFixture.model_guard.models[0].expires_at = NOW - 1;
+await reloadHistory();
+assert(find(render(), "Downgraded · recheck due"));
+delete accountFixture.model_guard;
 accountFixture.subscription = { plan_usd: 100, billing_day: 31 };
 await reloadHistory();
 assert(find(render(), "Subscription & billing"));
@@ -752,8 +772,13 @@ await click("Refresh router snapshot");
 moveCursor(0);
 checkTooltip("May 17", "Fixture token", "Unknown tokens");
 console.log("PASS Rune Usage: daily tooltip shows only the month and day of the bucket start");
-fixtures.usage = populatedUsage;
+fixtures.usage.rows = [{ name: "System · Model guard", requests: 3, input_tokens: 10, output_tokens: 40 }];
+fixtures.usage.timeline[0].rows = fixtures.usage.rows;
 await pickOption("usage-group", "user");
+moveCursor(0);
+checkTooltip("May 17", "System · Model guard", "50 tokens");
+fixtures.usage = populatedUsage;
+await click("Refresh router snapshot");
 assert(!find(render(), "Only your API tokens are included."));
 await pickOption("usage-metric", "estimated_usd");
 console.log("PASS Rune Usage: pricing help is limited to USD; token scope and empty interval guidance match Electron");
@@ -1358,6 +1383,16 @@ async function checkFastMode(previous, choice, enabled, current) {
 await checkFastMode(null, "fast-allow", true, "Fast: Allow");
 await checkFastMode("Fast: Allow", "fast-block", false, "Fast: Block");
 await checkFastMode("Fast: Block", "fast-default", null, null);
+fixtures.token[0].model_guard = null;
+await click("Refresh router snapshot");
+for (const [choice, enabled] of [["guard-on", true], ["guard-off", false], ["guard-default", undefined]]) {
+    await tokenMenu(choice);
+    await click("Save");
+    const change = mutations[mutations.length - 1];
+    assert(change.action === "token_model_guard" && change.enabled === enabled);
+    assert(!!find(listRows(render())[0], "Model guard: On") === (enabled === true));
+    assert(!!find(listRows(render())[0], "Model guard: Off") === (enabled === false));
+}
 async function checkTokenChange(actionId, expected, oldRow, newRow) {
     let start = mutations.length;
     assert(hasTokenRow(render(), oldRow));

@@ -338,6 +338,10 @@ enum SearchKind {
     Tokens,
 }
 enum Modal {
+    ModelGuard {
+        id: String,
+        enabled: Option<bool>,
+    },
     Usage {
         scroll: u16,
     },
@@ -824,6 +828,13 @@ fn token_lines(state: &State, _width: u16) -> Vec<Line<'static>> {
             )),
             Span::styled(format!(" {status} "), Style::default().fg(fg).bg(bg)),
         ];
+        if let Some(on) = token["model_guard"].as_bool() {
+            header.push(Span::raw(if on {
+                " Model guard: On "
+            } else {
+                " Model guard: Off "
+            }));
+        }
         if let Some(allow) = token["fast_mode"].as_bool() {
             header.push(Span::raw(" "));
             header.push(Span::styled(
@@ -1076,6 +1087,9 @@ fn action_menu(state: &State, _connection: &Connection) -> (String, Vec<(String,
                         ),
                     );
                     entries.insert(4, ("Fast mode".into(), KeyCode::Char('f')));
+                    if token.get("model_guard").is_some() {
+                        entries.insert(5, ("Model guard".into(), KeyCode::Char('g')));
+                    }
                 }
             }
             entries
@@ -1646,6 +1660,7 @@ fn render_hits(
         hits.clear();
         let (title,text) = match modal {
             Modal::Usage { .. } => ("Usage breakdown", usage_breakdown(state)),
+            Modal::ModelGuard{id,enabled} => ("Change token policy",format!("Token: {id}\nModel guard: {}\nBackground checks consume quota. Output may arrive before verification. A confirmed session downgrade ends the session. Confirm this change?",match enabled {Some(true)=>"On",Some(false)=>"Off",None=>"inherit server default"})),
             Modal::TokenPolicy { id, enabled, fast } => ("Change token policy", format!("Token: {id}\n{}\nThe existing secret is unchanged. Confirm this change?", if let Some(enabled)=enabled { if *enabled {"Enable token"} else {"Disable token"} } else { match fast {Some(Some(true))=>"Fast: Allow",Some(Some(false))=>"Fast: Block",_=>"Fast: inherit server default"} })),
             Modal::Search { kind, input } => match kind {
                 SearchKind::Models => ("Search models", format!("{}\n\nNames, IDs and capabilities", input.value)),
@@ -1784,7 +1799,9 @@ fn render_hits(
                 ("Rotate token", KeyCode::Char('y')),
                 ("Cancel", KeyCode::Esc),
             ],
-            Modal::TokenPolicy { .. } => &[("Save", KeyCode::Char('y')), ("Cancel", KeyCode::Esc)],
+            Modal::ModelGuard { .. } | Modal::TokenPolicy { .. } => {
+                &[("Save", KeyCode::Char('y')), ("Cancel", KeyCode::Esc)]
+            }
             Modal::Confirm { rotate: false, .. } => &[
                 ("Revoke token", KeyCode::Char('y')),
                 ("Cancel", KeyCode::Esc),
@@ -1971,6 +1988,24 @@ fn overview(frame: &mut Frame<'_>, area: Rect, state: &State, value: &Value) {
         ))];
         let mut metadata = Vec::new();
         let routing = render::account_routing(&account);
+        let now = chrono::Utc::now().timestamp();
+        if let Some((m, status)) = account["model_guard"]["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|m| render::guard_status(m, now).map(|status| (m, status)))
+        {
+            let color = match m["status"].as_str() {
+                Some("downgraded") => Color::Rgb(223, 150, 144),
+                Some("verified") => Color::Rgb(145, 188, 145),
+                Some("inconclusive") => Color::Rgb(217, 181, 114),
+                _ => palette::ACCENT,
+            };
+            label.push(Span::styled(
+                format!(" · {status}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        }
         if let Some(plan) = render::subscription_plan(&account) {
             label.push(Span::styled(
                 format!(" · {plan}"),
@@ -2973,6 +3008,11 @@ pub(super) async fn run(original: &Session, config_path: &std::path::Path) -> Re
                     }
                     _ => {}
                 },
+                Modal::ModelGuard{id,enabled}=> match key.code {
+                    KeyCode::Esc=>state.modal=None,
+                    KeyCode::Char('y')=>{mutation=Some(ControlRequest::TokenModelGuard{id:id.clone(),enabled:*enabled}); state.modal=None;}
+                    _=>{}
+                },
                 Modal::TokenPolicy { id, enabled, fast } => match key.code {
                     KeyCode::Esc => state.modal=None,
                     KeyCode::Char('y') => {
@@ -3327,6 +3367,16 @@ pub(super) async fn run(original: &Session, config_path: &std::path::Path) -> Re
                 KeyCode::Char('d') if state.tab == TOKENS => {
                     if let Some(row)=selected_token(&state).filter(|row|token_policy_available(row)) {
                         if let Some(id)=row["id"].as_str() { state.modal=Some(Modal::TokenPolicy{id:id.into(),enabled:Some(row["disabled"]==true),fast:None}); }
+                    }
+                }
+                KeyCode::Char('g') if state.tab == TOKENS => {
+                    if selected_token(&state).is_some_and(|row|token_policy_available(row) && row.get("model_guard").is_some()) {
+                        state.modal=Some(Modal::Actions{title:"Model guard".into(),entries:vec![("Default".into(),KeyCode::Char('I')),("On".into(),KeyCode::Char('Y')),("Off".into(),KeyCode::Char('N'))],selected:0});
+                    }
+                }
+                KeyCode::Char(c @ ('I'|'Y'|'N')) if state.tab == TOKENS => {
+                    if let Some(id)=selected_token(&state).filter(|row|token_policy_available(row) && row.get("model_guard").is_some()).and_then(|row|row["id"].as_str()) {
+                        state.modal=Some(Modal::ModelGuard{id:id.into(),enabled:match c {'Y'=>Some(true),'N'=>Some(false),_=>None}});
                     }
                 }
                 KeyCode::Char('f') if state.tab == TOKENS => {
@@ -5186,6 +5236,32 @@ mod tests {
         state.values[MODELS] = Some(serde_json::json!({"data":[]}));
         select_item(&mut state, true, 10, 66);
         assert_eq!(selected_model_id(&state), None);
+    }
+    #[test]
+    fn model_guard_status_survives_cooldown_but_verified_expires() {
+        let now = chrono::Utc::now().timestamp();
+        let mut state = State::default();
+        state.values[OVERVIEW] = Some(
+            serde_json::json!({"quota_accounts":[{"id":1,"label":"Fixture","quota":{"windows":[]},"model_guard":{"spent_percent":0.7,"budget_percent":2,"models":[{"model":"target","status":"downgraded","predicted_model":"fallback","confidence":0.9999,"observed_at":now-901,"expires_at":now-1,"investigated":2,"terminated":1,"verified":1,"inconclusive":0},{"model":"expired","status":"verified","expires_at":now-1}]}}]}),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        terminal
+            .draw(|f| render(f, &state, &Connection::default(), false))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(text.contains("Downgraded · recheck due"));
+        let details = account_detail_text(&state, 1);
+        assert!(
+            details.contains("fallback · 99.99%")
+                && details.contains("Terminated: 1")
+                && !details.contains("expired")
+        );
     }
     #[test]
     fn best_clients_and_scrollable_account_details_are_visible() {

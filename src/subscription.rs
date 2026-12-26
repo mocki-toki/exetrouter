@@ -251,6 +251,7 @@ mod tests {
             },
         )
         .unwrap();
+        db.execute_batch(crate::store::DROP_GUARD_COLUMNS).unwrap();
         db.pragma_update(None, "user_version", 16).unwrap();
         crate::init(&db).unwrap();
         assert_eq!(snapshot(&db, 1).unwrap(), Some(expected));

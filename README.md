@@ -63,7 +63,7 @@ The package includes both `exr` and `exrd`. See [Nix installation](docs/installa
 
 ### Build from source
 
-Use Rust 1.88 or newer and a C compiler:
+Use Rust 1.89 or newer and a C compiler:
 
 ```sh
 cargo install --locked --git https://github.com/mocki-toki/exetrouter --bin exr

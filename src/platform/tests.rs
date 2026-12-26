@@ -655,6 +655,7 @@ async fn migration_rollback_keeps_unknown_mutations_keys_and_policy_and_retentio
         .unwrap();
     db.call(move|conn| {
         apply_legacy_fallback(conn,true)?;
+        conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)?;
         conn.pragma_update(None,"user_version",17)?;crate::init(conn)?;
         verify_credentials(conn,&vault)?;assert!(Policy::read(conn)?.shared_platform());
         let day=chrono::Utc::now().timestamp()/86400*86400;

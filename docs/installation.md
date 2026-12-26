@@ -98,7 +98,7 @@ python3 scripts/check-publication.py
 
 ### Locked source build
 
-To build from source, use Rust 1.88 or newer and a C compiler:
+To build from source, use Rust 1.89 or newer and a C compiler:
 
 ```sh
 cargo install --locked --git https://github.com/mocki-toki/exetrouter --bin exr

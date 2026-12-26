@@ -195,6 +195,12 @@ enum TokenCommand {
     Rename { id: String, name: String },
     /// Set Fast mode for this token (on, off, or inherit the server setting).
     FastMode { id: String, mode: String },
+    /// Set verification (on/off/inherit). Checks consume quota and can terminate sessions.
+    ModelGuard {
+        id: String,
+        #[arg(value_parser=["on","off","inherit"])]
+        setting: String,
+    },
     /// Temporarily disable a token without changing its secret.
     Disable { id: String },
     /// Re-enable a temporarily disabled token with the same secret.
@@ -496,6 +502,15 @@ async fn run_session(args: &Session, config_path: &std::path::Path) -> Result<()
             TokenCommand::Rename { id, name } => ControlRequest::TokenRename {
                 id: id.clone(),
                 name: name.clone(),
+            },
+            TokenCommand::ModelGuard { id, setting } => ControlRequest::TokenModelGuard {
+                id: id.clone(),
+                enabled: match setting.as_str() {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    "inherit" => None,
+                    _ => return Err("Model guard must be on, off, or inherit".into()),
+                },
             },
             TokenCommand::FastMode { id, mode } => ControlRequest::TokenFastMode {
                 id: id.clone(),
@@ -868,6 +883,7 @@ fn request_kind(command: &CommandLine) -> String {
             TokenCommand::Revoke { .. } => "revoke",
             TokenCommand::Rename { .. } => "rename",
             TokenCommand::FastMode { .. } => "fast_mode",
+            TokenCommand::ModelGuard { .. } => "model_guard",
             TokenCommand::Disable { .. } | TokenCommand::Enable { .. } => "token_enabled",
             _ => "secret",
         },

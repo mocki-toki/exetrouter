@@ -34,6 +34,8 @@ pub struct ImagePause {
 #[derive(Serialize, Deserialize)]
 pub struct AccountQuota {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_guard: Option<GuardReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pause: Option<ImagePause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<crate::platform::Status>,
@@ -65,6 +67,29 @@ pub struct AccountQuota {
     pub quota_history: Option<crate::quota_history::History>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_forecast: Option<Vec<crate::quota_forecast::Forecast>>,
+}
+
+// Aggregate observations only. Never send check IDs, session digests or token identities.
+#[derive(Serialize, Deserialize)]
+pub struct GuardReport {
+    pub models: Vec<GuardModel>,
+    pub spent_percent: f64,
+    pub budget_percent: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct GuardModel {
+    pub model: String,
+    pub platform: bool,
+    pub status: String,
+    pub predicted_model: Option<String>,
+    pub confidence: Option<f64>,
+    pub observed_at: i64,
+    pub expires_at: i64,
+    pub investigated: usize,
+    pub verified: usize,
+    pub terminated: usize,
+    pub inconclusive: usize,
 }
 
 // These fields are appended by account_preferences::annotate after the core
@@ -275,6 +300,7 @@ pub(crate) fn snapshot(
             pool.stale_quota_accounts += 1;
         }
         quota_accounts.push(AccountQuota {
+            model_guard:None,
             image_pause: crate::upstream::native::paused(conn, id, crate::upstream::native::Feature::Images, now)?
                 .map(|(retry_at, quota)| ImagePause {retry_at, kind: if quota {"quota"} else {"backoff"}.into()}),
             subscription: crate::subscription::snapshot(conn, id)?,

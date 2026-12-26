@@ -16,6 +16,15 @@ pub(super) fn safe(s: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
+fn guard_label(token: &Value) -> &'static str {
+    match token.get("model_guard") {
+        Some(Value::Bool(true)) => "on",
+        Some(Value::Bool(false)) => "off",
+        Some(Value::Null) => "inherit",
+        _ => "unavailable",
+    }
+}
+
 fn field(v: &Value, key: &str) -> String {
     match &v[key] {
         Value::String(s) => safe(s),
@@ -225,10 +234,11 @@ pub(super) fn response(kind: &str, v: &Value) -> String {
             format!("Available models\n\n{}\nExport metadata: exr models --json --format <codex-json|opencode-v1-json|opencode-v2-json>", table(&["MODEL","NAME","CONTEXT","CAPABILITIES","ROUTE"], &rows))
         }
         "tokens" => {
-            let rows = v.as_array().into_iter().flatten().map(|t| vec![field(t,"id"),field(t,"name"), token_status(t),token_dates(t),match t["fast_mode"].as_bool(){Some(true)=>"Fast: Allow".into(),Some(false)=>"Fast: Block".into(),None=>String::new()}]).collect::<Vec<_>>();
-            format!("Your API tokens\n\n{}",table(&["ID","NAME","STATUS","DATES","FAST OVERRIDE"], &rows))
+            let rows = v.as_array().into_iter().flatten().map(|t| vec![field(t,"id"),field(t,"name"), token_status(t),token_dates(t),match t["fast_mode"].as_bool(){Some(true)=>"Fast: Allow".into(),Some(false)=>"Fast: Block".into(),None=>String::new()},guard_label(t).into()]).collect::<Vec<_>>();
+            format!("Your API tokens\n\n{}",table(&["ID","NAME","STATUS","DATES","FAST OVERRIDE","MODEL GUARD"], &rows))
         }
-        "token" => format!("Token       {}\nName        {}\nStatus      {}\n{}{}\n",field(v,"id"),field(v,"name"),token_status(v),match v["fast_mode"].as_bool() {Some(true)=>"Fast: Allow\n",Some(false)=>"Fast: Block\n",None=>""},token_dates(v)),
+        "token" => format!("Token       {}\nName        {}\nStatus      {}\nModel guard {}\n{}{}\n",field(v,"id"),field(v,"name"),token_status(v),guard_label(v),match v["fast_mode"].as_bool() {Some(true)=>"Fast: Allow\n",Some(false)=>"Fast: Block\n",None=>""},token_dates(v)),
+        "model_guard" => format!("Token model guard: {}.\n",guard_label(v)),
         "revoke" => if v["revoked"].as_bool()==Some(true) { "Token revoked.\n".into() } else { "Token was already revoked or does not exist.\n".into() },
         "fast_mode" => format!("Token Fast mode: {}.\n", match v["fast_mode"].as_bool() {Some(true)=>"on",Some(false)=>"off",None=>"inherit"}),
         "token_enabled" => format!("Token {}.\n",if v["enabled"]==true {"enabled"} else {"disabled"}),
@@ -631,6 +641,21 @@ fn routing_current(account: &Value, now: i64) -> bool {
             .is_none_or(|at| now < at)
 }
 
+pub(super) fn guard_status(model: &Value, now: i64) -> Option<String> {
+    let left = model["expires_at"].as_i64()?.saturating_sub(now);
+    Some(match model["status"].as_str()? {
+        "downgraded" if left > 0 => format!("Downgraded · {}m", (left + 59) / 60),
+        "downgraded" => "Downgraded · recheck due".into(),
+        "recovering" if left > 0 => "Recovering".into(),
+        "recovering" => "Downgraded · refresh".into(),
+        _ if left <= 0 => return None,
+        "checking" => "Checking".into(),
+        "inconclusive" => "Inconclusive".into(),
+        "verified" => "Verified".into(),
+        _ => return None,
+    })
+}
+
 pub(super) fn account_details(account: &Value, now: i64) -> String {
     let mut text = String::new();
     let billing = &account["subscription"];
@@ -645,6 +670,53 @@ pub(super) fn account_details(account: &Value, now: i64) -> String {
         text.push_str(&format!(
             "Subscription & billing\nSubscription price: {price}\nBilling day: {day}\n\n"
         ));
+    }
+    let guard = &account["model_guard"];
+    let mut details = String::new();
+    for m in guard["models"].as_array().into_iter().flatten() {
+        let Some(status) = guard_status(m, now) else {
+            continue;
+        };
+        let name = safe(m["model"].as_str().unwrap_or("Unknown"));
+        let route = if m["platform"] == true {
+            "Platform"
+        } else {
+            "Codex"
+        };
+        details.push_str(&format!("{name} · {route} · {status}\n"));
+        if let (Some(predicted), Some(confidence)) =
+            (m["predicted_model"].as_str(), m["confidence"].as_f64())
+        {
+            details.push_str(&format!(
+                "Detected: {} · {:.2}%\n",
+                safe(predicted),
+                confidence * 100.0
+            ));
+        }
+        let when = if m["status"] == "checking" {
+            "Started"
+        } else {
+            "Observed"
+        };
+        details.push_str(&format!("{when}: {}\n", date(&m["observed_at"])));
+        if m["status"] == "downgraded" || m["status"] == "recovering" {
+            details.push_str(&format!(
+                "Investigated: {} · Verified: {}\nTerminated: {} · Inconclusive: {}\n",
+                m["investigated"], m["verified"], m["terminated"], m["inconclusive"]
+            ));
+        }
+    }
+    if !details.is_empty() {
+        text.push_str(&format!("Model guard\n{details}"));
+        if let (Some(spent), Some(limit)) = (
+            guard["spent_percent"].as_f64(),
+            guard["budget_percent"].as_f64(),
+        ) {
+            text.push_str(&format!(
+                "Estimated weekly probes: {spent:.2}% / {limit:.2}%\n"
+            ));
+        }
+        text.push('\n');
     }
     let Some(count) = account["clients"]["count"].as_u64() else {
         text.push_str("Client activity unavailable on this server.");

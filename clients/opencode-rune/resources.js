@@ -61,9 +61,16 @@ function tokenMenu(env, item, status, state) {
         { id: "fast-allow", title: "Allow", checked: item.fast_mode === true, enabled: usable },
         { id: "fast-block", title: "Block", checked: item.fast_mode === false, enabled: usable },
     ];
+    const canGuard = usable && item.model_guard !== undefined;
+    const guards = [
+        { id: "guard-default", title: "Default", checked: item.model_guard == null, enabled: canGuard },
+        { id: "guard-on", title: "On", checked: item.model_guard === true, enabled: canGuard },
+        { id: "guard-off", title: "Off", checked: item.model_guard === false, enabled: canGuard },
+    ];
     const items = [
         { id: "rename", title: "Rename", enabled },
         { id: "fast", title: "Fast mode", enabled: usable, children: modes },
+        { id: "guard", title: "Model guard", enabled: canGuard, children: guards },
         { id: "enable", title: item.disabled ? "Enable" : "Disable", enabled: usable },
         { id: "rotate", title: "Rotate", enabled: usable },
         { id: "revoke", title: "Revoke", enabled: enabled && status !== "Revoked", danger: true },
@@ -80,12 +87,15 @@ function tokenMenu(env, item, status, state) {
                 width: 188,
                 items,
             });
-            const entry = [...items, ...modes].find((option) => option.id === picked && option.enabled);
+            const entry = [...items, ...modes, ...guards].find((option) => option.id === picked && option.enabled);
             if (!entry || entry.children) return;
             const input = { id, confirmed: true };
             if (picked === "rename") return state.open({ action: "token_rename", id }, name);
             if (picked === "rotate") input.action = "token_rotate";
-            else if (picked === "enable") {
+            else if (picked === "guard-default" || picked === "guard-on" || picked === "guard-off") {
+                input.action = "token_model_guard";
+                if (picked !== "guard-default") input.enabled = picked === "guard-on";
+            } else if (picked === "enable") {
                 input.action = "token_set_enabled";
                 input.enabled = item.disabled === true;
             } else if (picked === "revoke") input.action = "token_revoke";
@@ -124,6 +134,7 @@ function tokenRow(env, item, state, copy) {
     ]);
     const badges = [
         badge(status, status === "Active" ? "success" : null),
+        item.model_guard != null && badge(item.model_guard ? "Model guard: On" : "Model guard: Off"),
         item.fast_mode != null && badge(item.fast_mode ? "Fast: Allow" : "Fast: Block"),
         state.local && tokenMenu(env, item, status, state),
     ];
@@ -132,7 +143,7 @@ function tokenRow(env, item, state, copy) {
         copy(item.id, "Copy token ID"),
     ]);
     // Keep dates readable when the status controls would split their line.
-    if (env.width < (item.fast_mode != null ? 374 : 310)) {
+    if (env.width < (item.fast_mode != null ? 374 : 310) + (item.model_guard != null ? 120 : 0)) {
         return ui.col({ w: "full", py: 16, gap: 4 }, [
             ui.row({ w: "full", wrap: true, gap: 8, align: "center" }, [
                 heading(value(item.name), { ...grow, w: 86 }),

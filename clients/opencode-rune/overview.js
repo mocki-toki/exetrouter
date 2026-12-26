@@ -128,11 +128,66 @@ function funds(env, account, state, detail) {
         detail,
     );
 }
+// The server orders current observations by severity. A cooldown ending
+// permits another check; only a verified recovery clears the warning.
+function guardModels(account, now) {
+    const models = [];
+    for (const m of account.guard?.models ?? []) {
+        const left = m.expires_at - now;
+        const incident = m.status === "downgraded" || m.status === "recovering";
+        if (!incident && !(left > 0)) continue;
+        let label, tone;
+        if (m.status === "downgraded") {
+            label = left > 0 ? `Downgraded · ${Math.ceil(left / 60)}m` : "Downgraded · recheck due";
+            tone = "danger";
+        } else if (m.status === "recovering") {
+            label = left > 0 ? "Recovering" : "Downgraded · refresh";
+            tone = left > 0 ? "info" : "danger";
+        } else if (m.status === "checking") {
+            label = "Checking";
+            tone = "info";
+        } else if (m.status === "verified") {
+            label = "Verified";
+            tone = "success";
+        } else if (m.status === "inconclusive") {
+            label = "Inconclusive";
+            tone = "warning";
+        } else continue;
+        models.push({ m, label, tone, incident, name: `${m.model} · ${m.platform ? "Platform" : "Codex"}` });
+    }
+    return models;
+}
+function guardDetails(env, account, state, models) {
+    const items = models.map(({ m, label, tone, incident, name }) => {
+        const rows = [[m.status === "checking" ? "Started" : "Observed", env.date(m.observed_at)]];
+        if (m.predicted_model) rows.push(["Detected model", m.predicted_model]);
+        if (Number.isFinite(m.confidence)) rows.push(["Confidence", `${(100 * m.confidence).toFixed(2)}%`]);
+        if (incident) {
+            rows.push(
+                ["Sessions investigated", env.count(m.investigated)],
+                ["Verified", env.count(m.verified)],
+                ["Terminated", env.count(m.terminated)],
+                ["Inconclusive", env.count(m.inconclusive)],
+            );
+        }
+        return ui.col({ ...panel, pad: 16, gap: 12 }, [
+            ui.row({ w: "full", align: "center", wrap: true, gap: 8 }, [figure(name), badge(label, tone)]),
+            fields(rows),
+        ]);
+    });
+    const g = account.guard;
+    if (Number.isFinite(g.spent_percent) && Number.isFinite(g.budget_percent))
+        items.push(caption(`Estimated weekly probes: ${g.spent_percent.toFixed(2)}% / ${g.budget_percent.toFixed(2)}%`));
+    return section("Model guard", items, null, state.stale ? "Cached snapshot" : null);
+}
 function tags(account, state, now) {
     const enabled = account.preference?.enabled !== false;
     const routing = account.routing ?? {};
     const valid = (at) => fresh(routing.observed_at, at) && (routing.valid_until == null || at < routing.valid_until);
     const items = [];
+    const guard = guardModels(account, now)[0];
+    if (guard)
+        items.push(badge(guard.label, guard.tone, `Model guard · ${guard.name}${state.stale ? " · cached snapshot" : ""}`));
     if (!enabled) items.push(badge("Deactivated"));
     if (enabled && routing.best && valid(state.report.checked)) {
         items.push(
@@ -525,6 +580,8 @@ function accountDialog(ctx, client, snapshot, revision, environment, redraw) {
                 const meters = windows(a).map((w) => quota(env, a, w, state, true));
                 if (a.platform) meters.push(funds(env, a, state, true));
                 if (meters.length) items.push(ui.col({ w: "full", gap: 12, cols: Math.min(2, meters.length) }, meters));
+                const models = guardModels(a, env.now);
+                if (models.length) items.push(guardDetails(env, a, state, models));
                 const end = history?.to_utc ?? a.history?.to_utc ?? Math.floor(env.now / 600) * 600 + 600;
                 items.push(
                     ui.col({ w: "full", gap: 8 }, [

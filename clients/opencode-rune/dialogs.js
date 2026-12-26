@@ -12,6 +12,14 @@ function promptFor(input, name) {
             ];
         case "token_rename":
             return ["Rename token", "Change the encrypted label without changing its secret.", "Save name"];
+        case "token_model_guard": {
+            const mode = input.enabled == null ? "inherit server default" : input.enabled ? "on" : "off";
+            return [
+                "Change model guard?",
+                `${name}: ${mode}. Background checks consume quota. Output may arrive before verification. A confirmed session downgrade ends the session.`,
+                "Save",
+            ];
+        }
         case "token_fast_mode": {
             const mode = input.enabled == null ? "default" : input.enabled ? "allow" : "block";
             return [

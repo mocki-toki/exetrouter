@@ -97,6 +97,8 @@ impl Counters {
 }
 
 pub struct RequestRecord {
+    pub session_digest: Option<[u8; 32]>,
+    pub model_guard_check_id: Option<i64>,
     pub request_id: String,
     pub user_id: i64,
     pub token_id: String,
@@ -106,12 +108,123 @@ pub struct RequestRecord {
     pub client_transport: &'static str,
 }
 
-pub fn begin_request(conn: &Connection, record: &RequestRecord) -> Result<()> {
-    conn.execute("INSERT INTO usage_events(at_utc,user_id,token_id,account_id,api_surface,model,status,request_id,client_transport) VALUES(?1,?2,?3,?4,?5,?6,'accepted',?7,?8)",params![Utc::now().timestamp(),record.user_id,record.token_id,record.account_id,record.surface,record.model,record.request_id,record.client_transport])?;
+// Negative IDs are system-managed; zero is invalid. Neither this display name
+// nor the ledger-only token ID can be issued by the public auth API.
+pub(crate) const GUARD_USER: i64 = -1;
+pub(crate) const GUARD_TOKEN: &str = "system:model_guard";
+const GUARD_NAME: &str = "System · Model guard";
+
+fn ensure_guard_owner(conn: &Connection) -> Result<()> {
+    // Called in the same admission transaction as the first probe. No secret
+    // is generated: the inert token only satisfies the usage ledger's FK.
+    conn.execute("INSERT INTO users(id,name,created_at) VALUES(?1,?2,unixepoch()) ON CONFLICT(id) DO NOTHING",params![GUARD_USER,GUARD_NAME])?;
+    conn.execute("INSERT INTO access_tokens(id,user_id,name,digest,created_at,expires_at,revoked_at,disabled)
+        VALUES(?1,?2,?3,X'',unixepoch(),0,unixepoch(),1) ON CONFLICT(id) DO NOTHING",params![GUARD_TOKEN,GUARD_USER,GUARD_NAME])?;
+    let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM users u JOIN access_tokens t ON t.user_id=u.id
+        WHERE u.id=?1 AND u.name=?2 AND t.id=?3 AND t.disabled=1 AND t.revoked_at IS NOT NULL AND t.expires_at=0 AND t.digest=X'')",params![GUARD_USER,GUARD_NAME,GUARD_TOKEN],|r|r.get(0))?;
+    if !valid {
+        return Err("reserved model guard identity conflict".into());
+    }
     Ok(())
 }
 
+pub fn begin_request(conn: &Connection, record: &RequestRecord) -> Result<()> {
+    if record.surface == "model_guard" {
+        if record.user_id != GUARD_USER
+            || record.token_id != GUARD_TOKEN
+            || record.model_guard_check_id.is_none()
+        {
+            return Err("invalid model guard attribution".into());
+        }
+        ensure_guard_owner(conn)?;
+    }
+    conn.execute("INSERT INTO usage_events(at_utc,user_id,token_id,account_id,api_surface,model,status,request_id,client_transport,session_digest,model_guard_check_id) VALUES(?1,?2,?3,?4,?5,?6,'accepted',?7,?8,?9,?10)",params![Utc::now().timestamp(),record.user_id,record.token_id,record.account_id,record.surface,record.model,record.request_id,record.client_transport,record.session_digest,record.model_guard_check_id])?;
+    Ok(())
+}
+
+/// Passive upstream diagnostics. Never retain free-form metadata, reasons or use cases.
+#[derive(Default)]
+pub(crate) struct SafetyBuffering {
+    enabled: Option<bool>,
+    faster_model: Option<String>,
+}
+
+impl SafetyBuffering {
+    const ENABLED: &'static str = "x-codex-safety-buffering-enabled";
+    const FASTER: &'static str = "x-codex-safety-buffering-faster-model";
+
+    fn model(&mut self, value: Option<&str>) {
+        if let Some(id) = value.filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+        }) {
+            self.faster_model = Some(id.to_owned());
+        }
+    }
+
+    pub(crate) fn headers(&mut self, headers: &axum::http::HeaderMap) {
+        let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        if let Some(flag) = value(Self::ENABLED).and_then(|s| s.parse().ok()) {
+            self.enabled = Some(flag);
+        }
+        self.model(value(Self::FASTER));
+    }
+
+    pub(crate) fn event(&mut self, event: &serde_json::Value) {
+        if !matches!(
+            event["type"].as_str(),
+            Some(
+                "response.created"
+                    | "response.metadata"
+                    | "codex.response.metadata"
+                    | "response.completed"
+            )
+        ) {
+            return;
+        }
+        for headers in [&event["headers"], &event["response"]["headers"]] {
+            if let Some(fields) = headers.as_object() {
+                for (key, value) in fields {
+                    if key.eq_ignore_ascii_case(Self::ENABLED) {
+                        if let Some(flag) = value.as_bool().or_else(|| value.as_str()?.parse().ok())
+                        {
+                            self.enabled = Some(flag);
+                        }
+                    } else if key.eq_ignore_ascii_case(Self::FASTER) {
+                        self.model(value.as_str());
+                    }
+                }
+            }
+        }
+        // A release ends a buffering episode; it does not mean buffering was disabled.
+        let details = event
+            .get("metadata")
+            .filter(|m| m["type"] == "safety_buffering");
+        for metadata in [
+            event.get("safety_buffering"),
+            event["response"].get("safety_buffering"),
+            details,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if metadata.is_object() {
+                self.enabled
+                    .get_or_insert(metadata["enabled"].as_bool().unwrap_or(true));
+                self.model(
+                    metadata["retry_model"]
+                        .as_str()
+                        .or_else(|| metadata["faster_model"].as_str()),
+                );
+            }
+        }
+    }
+}
+
 pub struct RequestOutcome {
+    pub buffering: SafetyBuffering,
     pub status: &'static str,
     pub counters: Counters,
     pub upstream_transport: &'static str,
@@ -141,7 +254,7 @@ pub fn finish_request(conn: &Connection, request_id: &str, outcome: &RequestOutc
         .map(|model| token_cost_nanos(&tx, model, counters))
         .transpose()?
         .flatten();
-    let changed=tx.execute("UPDATE usage_events SET status=?1,input_tokens=?2,output_tokens=?3,cached_input_tokens=?4,reasoning_output_tokens=?5,upstream_transport=?6,upstream_request_id=?7,upstream_response_id=?8,duration_ms=?9 WHERE request_id=?10 AND status IN ('accepted','sent')",params![outcome.status,counters.input,counters.output,counters.cached_input,counters.reasoning_output,outcome.upstream_transport,outcome.upstream_request_id,outcome.upstream_response_id,outcome.duration_ms,request_id])?;
+    let changed=tx.execute("UPDATE usage_events SET status=?1,input_tokens=?2,output_tokens=?3,cached_input_tokens=?4,reasoning_output_tokens=?5,upstream_transport=?6,upstream_request_id=?7,upstream_response_id=?8,duration_ms=?9,safety_buffering_enabled=?11,safety_buffering_faster_model=?12 WHERE request_id=?10 AND status IN ('accepted','sent')",params![outcome.status,counters.input,counters.output,counters.cached_input,counters.reasoning_output,outcome.upstream_transport,outcome.upstream_request_id,outcome.upstream_response_id,outcome.duration_ms,request_id,outcome.buffering.enabled,outcome.buffering.faster_model])?;
     if changed != 1 {
         return Err("request missing or already finalized".into());
     }
@@ -153,6 +266,7 @@ pub fn finish_request(conn: &Connection, request_id: &str, outcome: &RequestOutc
 }
 
 pub fn recover_requests(conn: &Connection) -> Result<usize> {
+    conn.execute("UPDATE model_guard_checks SET verdict='unknown',finished_at=unixepoch() WHERE finished_at IS NULL",[])?;
     Ok(conn.execute("UPDATE usage_events SET status='aborted_unknown' WHERE request_id IS NOT NULL AND status IN ('accepted','sent')",[])?)
 }
 
@@ -175,7 +289,7 @@ pub(crate) fn clients_by_account(
              MAX(e.at_utc) AS last_request_at,SUM(e.status IN ('accepted','sent')) AS in_flight
            FROM usage_events e JOIN access_tokens t ON t.id=e.token_id AND t.user_id=e.user_id
            JOIN oauth_accounts a ON a.id=e.account_id AND a.state='active'
-           WHERE e.at_utc<=?2 AND (e.at_utc>?3 OR e.status IN ('accepted','sent'))
+           WHERE e.user_id>0 AND e.at_utc<=?2 AND (e.at_utc>?3 OR e.status IN ('accepted','sent'))
            GROUP BY e.account_id,e.token_id
          ), ranked AS (
            SELECT *,COUNT(*) OVER (PARTITION BY account_id) AS total,
@@ -565,6 +679,58 @@ mod tests {
     }
 
     #[test]
+    fn model_guard_usage_has_a_non_login_series_and_no_personal_token_activity() {
+        let mut db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        ensure_guard_owner(&db).unwrap();
+        assert_eq!(GUARD_USER, -1);
+        let user = create_user(&db, "alice").unwrap();
+        assert_eq!(user, 1);
+        let token = create_token(&db, &[1; 32], user, "work", 1).unwrap();
+        for reserved in [0, GUARD_USER, -2] {
+            assert!(create_token(&db, &[1; 32], reserved, "invalid", 1).is_err());
+            assert!(crate::register_ssh_key(&db, reserved, "unused")
+                .unwrap_err()
+                .to_string()
+                .contains("system-managed"));
+            assert!(crate::control(
+                &mut db,
+                &[1; 32],
+                reserved,
+                crate::ControlRequest::TokenList
+            )
+            .is_err());
+        }
+        assert!(create_user(&db, GUARD_NAME).is_err());
+        db.execute("INSERT INTO oauth_accounts(account_id,state,encrypted_credentials,expires_at,created_at) VALUES('fixture','active',X'00',99999,0)",[]).unwrap();
+        let end = 1_700_000_000;
+        for (owner, id, surface, output) in [
+            (user, token.token.id.as_str(), "responses", 20),
+            (GUARD_USER, GUARD_TOKEN, "model_guard", 40),
+        ] {
+            db.execute("INSERT INTO usage_events(at_utc,user_id,token_id,account_id,api_surface,model,status,input_tokens,output_tokens,cached_input_tokens) VALUES(?1,?2,?3,1,?4,'gpt-5.5','completed',10,?5,0)",params![end-1,owner,id,surface,output]).unwrap();
+        }
+        let report =
+            |group| usage_range_for_user(&db, user, "24h", group, None, Some(end)).unwrap();
+        let chart = report(Some("user"));
+        for rows in [&chart.rows, &chart.timeline.last().unwrap().rows] {
+            assert_eq!(rows.len(), 2);
+            let system = rows.iter().find(|r| r.name == GUARD_NAME).unwrap();
+            assert_eq!(system.total_tokens, Some(50));
+            assert!(system.estimated_usd.unwrap() > 0.0);
+            assert_eq!(rows.iter().find(|r| r.name == "alice").unwrap().requests, 1);
+        }
+        assert_eq!(report(None).rows[0].requests, 2);
+        let personal = report(Some("token"));
+        assert_eq!(personal.rows.len(), 1);
+        assert_eq!(personal.rows[0].total_tokens, Some(30));
+        assert_eq!(
+            clients_by_account(&db, &[1; 32], user, end).unwrap()[&1]["count"],
+            1
+        );
+    }
+
+    #[test]
     fn rolling_pages_have_exact_exclusive_boundaries_and_private_token_rows() {
         let db = Connection::open_in_memory().unwrap();
         init(&db).unwrap();
@@ -797,6 +963,8 @@ mod tests {
         )
         .unwrap();
         let mut request = RequestRecord {
+            session_digest: None,
+            model_guard_check_id: None,
             request_id: "request-one".into(),
             user_id: user,
             token_id: token.token.id,
@@ -807,6 +975,7 @@ mod tests {
         };
         begin_request(&db, &request).unwrap();
         let outcome = RequestOutcome {
+            buffering: Default::default(),
             status: "completed",
             counters: Counters {
                 input: Some(0),
@@ -1181,6 +1350,8 @@ mod platform_pricing_tests {
         usage::begin_request(
             conn,
             &RequestRecord {
+                session_digest: None,
+                model_guard_check_id: None,
                 request_id: id.into(),
                 user_id: 1,
                 token_id: token.into(),
@@ -1202,6 +1373,7 @@ mod platform_pricing_tests {
             conn,
             id,
             &RequestOutcome {
+                buffering: Default::default(),
                 status: "completed",
                 counters: Counters {
                     input,

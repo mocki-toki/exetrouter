@@ -316,6 +316,8 @@ mod tests {
                 .unwrap(),
             (SNAPSHOT_BUCKETS + 32) * 2
         );
+        conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)
+            .unwrap();
         conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();
         crate::init(&conn).unwrap();
@@ -454,6 +456,8 @@ mod tests {
             .unwrap();
         conn.execute_batch(include_str!("migrations/014_quota_history.sql"))
             .unwrap();
+        conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)
+            .unwrap();
         conn.pragma_update(None, "user_version", 15).unwrap();
         let base = chrono::Utc::now().timestamp() / 3600 * 3600;
         conn.execute(
@@ -516,6 +520,7 @@ mod tests {
         save(&mut conn, base + 1199, 2, 0, 30.0);
         save(&mut conn, base + 3599, 3, 0, 40.0);
         let tx = conn.transaction().unwrap();
+        tx.execute_batch(crate::store::DROP_GUARD_COLUMNS).unwrap();
         tx.execute_batch("ALTER TABLE oauth_quota_history RENAME TO history_archive; DROP INDEX oauth_quota_history_hour;").unwrap();
         tx.execute_batch(include_str!("migrations/014_quota_history.sql"))
             .unwrap();

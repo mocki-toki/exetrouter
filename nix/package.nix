@@ -1,5 +1,6 @@
 {
   lib,
+  fetchurl,
   rustPlatform,
   makeWrapper,
   openssh,
@@ -11,6 +12,10 @@
   zstd,
 }: let
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
+  dubias = name: hash: fetchurl {
+    url = "https://raw.githubusercontent.com/Ikaleio/dubias/fec1f13a4a747eddbe6b787dd07d4d70a6eb5c08/data/${name}";
+    inherit hash;
+  };
 in
   rustPlatform.buildRustPackage {
     pname = "exetrouter";
@@ -30,7 +35,12 @@ in
     # CLI fixtures require host timezone data; run Rust tests in the dev shell.
     doCheck = false;
     postInstall = ''
-      wrapProgram "$out/bin/exr" --prefix PATH : ${lib.makeBinPath (
+      bank=$out/share/exetrouter/dubias
+      mkdir -p "$bank"
+      ln -s ${dubias "unified_bank.json" "sha256-GWjMQEJ9T2tDfHYwl1/mDljrAQvVOuFeMlvzTqqueJk="} "$bank/unified_bank.json"
+      ln -s ${dubias "shared_detector.bin" "sha256-ORCmBBkU/c7hi1W71+IQodWRZAhzZdgek0AjVJqLCoI="} "$bank/shared_detector.bin"
+      wrapProgram "$out/bin/exrd" --set-default EXR_DUBIAS_DIR "$bank"
+      wrapProgram "$out/bin/exr" --set-default EXR_DUBIAS_DIR "$bank" --prefix PATH : ${lib.makeBinPath (
         [openssh] ++ lib.optionals stdenv.hostPlatform.isLinux [wl-clipboard xclip]
       )}
     '';

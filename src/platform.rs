@@ -651,6 +651,7 @@ mod tests {
             .unwrap(),
             2
         );
+        db.execute_batch(crate::store::DROP_GUARD_COLUMNS).unwrap();
         db.pragma_update(None, "user_version", 16).unwrap();
         crate::init(&db).unwrap();
         verify_credentials(&db, &vault).unwrap();

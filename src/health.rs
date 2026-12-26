@@ -35,7 +35,7 @@ pub(crate) fn catalog_retry(conn: &Connection, id: i64, generation: i64) -> Resu
         )
         .optional()?)
 }
-fn valid(conn: &Connection, id: i64, generation: i64) -> Result<bool> {
+pub(crate) fn valid(conn: &Connection, id: i64, generation: i64) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_accounts WHERE id=?1 AND generation=?2 AND state='active')",params![id,generation],|row|row.get(0))?)
 }
 pub(crate) fn failure(

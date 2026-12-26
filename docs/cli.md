@@ -60,6 +60,7 @@ exr tokens                  # List your tokens
 exr token list --json        # Same list, for scripts
 exr token show tok_...
 exr token fast-mode tok_... off    # on/off/inherit server default
+exr token model-guard tok_... on   # on/off/inherit; verification consumes quota
 exr token disable tok_...        # Reversible; secret remains unchanged
 exr token enable tok_...
 exr tokens rename tok_... "Work laptop"

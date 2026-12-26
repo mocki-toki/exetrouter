@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { Integration, Plugin, Provider } from "@opencode/plugin"
 import { Catalog, persistentVariant, providerID, providerPackage } from "./catalog"
 import { options } from "./options"
@@ -57,6 +58,9 @@ export default Plugin.define({
     const accountRpc = await ctx.rpc.register(Accounts, { get: async ({ sessionID }) => accounts.get(sessionID) })
     await ctx.session.hook("model.request", async (event) => {
       await replayHeaders?.(event)
+      if (event.model.providerID === providerID && event.sessionID) {
+        event.headers["x-exetrouter-session"] = createHash("sha256").update(event.sessionID).digest("hex")
+      }
       accounts.request(event)
       if (event.kind === "primary" && event.model.providerID === providerID) event.headers[observeHeader] = "true"
     })

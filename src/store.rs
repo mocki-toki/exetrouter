@@ -26,8 +26,17 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/020_platform_manual_balance.sql"),
     include_str!("migrations/021_routing_resources.sql"),
     include_str!("migrations/022_platform_poll.sql"),
+    include_str!("migrations/023_model_guard.sql"),
 ];
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
+#[cfg(test)]
+pub(crate) const DROP_GUARD_COLUMNS: &str = "ALTER TABLE access_tokens DROP COLUMN model_guard;
+    DROP INDEX usage_guard_check;
+    DROP INDEX usage_guard_session;
+    ALTER TABLE usage_events DROP COLUMN model_guard_check_id;
+    ALTER TABLE usage_events DROP COLUMN session_digest;
+    ALTER TABLE usage_events DROP COLUMN safety_buffering_enabled;
+    ALTER TABLE usage_events DROP COLUMN safety_buffering_faster_model;";
 const QUEUE_CAPACITY: usize = 32;
 
 /// Version zero includes databases created by the original prototype.
@@ -186,6 +195,45 @@ mod tests {
     }
 
     #[test]
+    fn model_guard_migration_preserves_tokens_and_retained_terminations() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..22] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 22).unwrap();
+        let user = create_user(&conn, "alice").unwrap();
+        let issued = create_token(&conn, &[1; 32], user, "fixture", 90).unwrap();
+        init(&conn).unwrap();
+        assert_eq!(
+            crate::token_info(&conn, user, &issued.token.id)
+                .unwrap()
+                .unwrap()
+                .model_guard,
+            None
+        );
+        conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO terminated_sessions(digest,reason,terminated_at) VALUES(zeroblob(32),'fixture_reason',123);
+            PRAGMA user_version=22;",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        assert!(authenticate(&conn, &[1; 32], &issued.secret)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            conn.query_row(
+                "SELECT reason,terminated_at FROM terminated_sessions WHERE digest=zeroblob(32)",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+            ("fixture_reason".to_owned(), 123)
+        );
+    }
+
+    #[test]
     fn routing_resources_migration_preserves_legacy_policy_and_explicit_selection_on_reupgrade() {
         use crate::platform::{apply_legacy_fallback, Policy, Resources};
         for legacy_fallback in [false, true] {
@@ -204,6 +252,8 @@ mod tests {
             assert!(inherited.codex() && inherited.platform());
             assert_eq!(inherited.shared_platform(), legacy_fallback);
             Resources::Platform.set(&conn).unwrap();
+            conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)
+                .unwrap();
             conn.pragma_update(None, "user_version", 20).unwrap();
             init(&conn).unwrap();
             apply_legacy_fallback(&conn, !legacy_fallback).unwrap();
@@ -382,6 +432,8 @@ mod tests {
         .unwrap();
         // The reviewed offline rollback retains additive tables, then migration
         // 013 can run again without losing backend ownership or cooldown.
+        conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)
+            .unwrap();
         conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
         conn.pragma_update(None, "user_version", 12).unwrap();
         init(&conn).unwrap();
@@ -442,6 +494,7 @@ mod tests {
         let state = conn.query_row("SELECT hex(encrypted_credentials),generation,cooldown_until,cooldown_source,cooldown_order FROM oauth_accounts", [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?))).unwrap();
         assert_eq!(state, ("1234".into(), 7, 2000, "upstream_reset".into(), 0));
         let tx = conn.transaction().unwrap();
+        tx.execute_batch(crate::store::DROP_GUARD_COLUMNS).unwrap();
         tx.execute_batch(
             "DROP TABLE account_routing_metadata; DROP TABLE automatic_reset_attempts; ALTER TABLE oauth_accounts DROP COLUMN cooldown_order; ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled; PRAGMA user_version=10;",
         )
@@ -471,6 +524,8 @@ mod tests {
         init(&conn).unwrap();
         conn.execute("INSERT INTO automatic_reset_attempts(cycle_digest,credit_digest,account_id,attempted_at,quota_snapshot,status) VALUES(zeroblob(32),zeroblob(32),1,0,'[]','unknown')",[]).unwrap();
         // Reviewed rollback keeps the additive tables; re-upgrade must not erase the guard.
+        conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)
+            .unwrap();
         conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
         conn.pragma_update(None, "user_version", 11).unwrap();
         init(&conn).unwrap();
