@@ -39,10 +39,10 @@ impl Session {
             return Err(Failure::Unknown);
         }
         let mut route = Route::new(payload, 0, 0)?;
-        let profile = route.profile();
+        let model = route.model.clone();
         let routes = state
             .db
-            .call(move |conn| observations::exclusions(conn, profile, id, now()))
+            .call(move |conn| observations::exclusions(conn, &model, id, now()))
             .await
             .map_err(|_| Failure::Unknown)?;
         if !routes.due.is_empty() {
@@ -59,7 +59,7 @@ impl Session {
                         upstream_session: String::new(),
                         platform: PlatformAdmission::Ordinary,
                     });
-                    let _ = schedule(state, route, profile, member, true).await;
+                    let _ = schedule(state, route, member, true).await;
                 }
             }
         }
@@ -77,7 +77,6 @@ impl Session {
     ) -> std::result::Result<(), Failure> {
         let Some(id) = self.id else { return Ok(()) };
         let route = Route::new(payload, account.info.id, account.info.generation)?;
-        let profile = route.profile();
         let member = Arc::new(Member {
             options: ProbeOptions::new(identity, payload)?,
             id,
@@ -86,7 +85,7 @@ impl Session {
             upstream_session: upstream_session.into(),
             platform,
         });
-        let result = schedule(state, route, profile, member.clone(), false).await;
+        let result = schedule(state, route, member.clone(), false).await;
         if self.dead() {
             return Err(Failure::Terminated);
         }
@@ -102,7 +101,6 @@ impl Session {
 async fn schedule(
     state: &Arc<AppState>,
     route: Route,
-    profile: SessionId,
     member: Arc<Member>,
     recovery: bool,
 ) -> std::result::Result<Flight, Failure> {
@@ -124,7 +122,6 @@ async fn schedule(
                 observations::admit(
                     conn,
                     &key,
-                    profile,
                     (!recovery).then_some(id),
                     &app.guard.policy,
                     now(),

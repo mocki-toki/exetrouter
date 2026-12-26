@@ -66,7 +66,7 @@ fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> 
     let (spent, capacity) = spending(conn, parent, policy, now)?;
     let budget = capacity * policy.weekly_budget_percent / 100.0;
     let reserved:i64=conn.query_row("SELECT (SELECT count(*) FROM model_guard_observations WHERE account_id=?1 AND checking_until>?2)
-        +(SELECT count(*) FROM model_guard_sessions s JOIN model_guard_observations o USING(profile,resource_id)
+        +(SELECT count(*) FROM model_guard_sessions s JOIN model_guard_observations o USING(incident_id)
         WHERE o.account_id=?1 AND s.verdict='pending' AND s.expires_at>?2)",params![parent,now],|r|r.get(0))?;
     Ok(spent + (reserved + 1) as f64 * 0.12 <= budget)
 }
@@ -83,10 +83,10 @@ pub(crate) fn annotate(
     if policy.models.is_empty() {
         return Ok(());
     }
-    let mut stmt=conn.prepare("SELECT o.account_id,o.resource_id,o.generation,o.model,o.incident,o.checking_until,o.expires_at,
+    let mut stmt=conn.prepare("SELECT o.account_id,o.resource_id,o.generation,o.model,o.incident_id,o.checking_until,o.expires_at,
         c.predicted_model,c.confidence,c.started_at,c.finished_at,c.verdict
-        FROM model_guard_observations o JOIN model_guard_checks c ON c.id=coalesce(o.incident,o.request_order)
-        WHERE o.incident IS NOT NULL OR o.checking_until>?1 OR o.expires_at>?1 ORDER BY o.model,o.resource_id")?;
+        FROM model_guard_observations o JOIN model_guard_checks c ON c.id=coalesce(o.incident_id,o.check_id)
+        WHERE o.incident_id IS NOT NULL OR o.checking_until>?1 OR o.expires_at>?1 ORDER BY o.model,o.resource_id")?;
     let mut counts=conn.prepare("WITH latest AS (
         SELECT session_digest,max(id) id FROM model_guard_checks WHERE parent_check_id=?1 AND trigger='investigation' AND applied=1 GROUP BY session_digest)
         SELECT count(*),count(*) FILTER(WHERE verdict='verified'),count(*) FILTER(WHERE verdict='downgrade'),count(*) FILTER(WHERE verdict='unknown')
@@ -165,15 +165,14 @@ pub(crate) struct Exclusions {
 
 pub(crate) fn exclusions(
     conn: &Connection,
-    profile: Digest,
+    model: &str,
     digest: Digest,
     now: i64,
 ) -> Result<Exclusions> {
     let mut stmt=conn.prepare("SELECT o.resource_id,o.generation,o.expires_at,o.checking_until,s.digest IS NOT NULL
-        FROM model_guard_observations o LEFT JOIN model_guard_sessions s ON s.profile=o.profile AND s.resource_id=o.resource_id
-        AND s.observation_order=o.incident AND s.digest=?2
-        WHERE o.profile=?1 AND o.incident IS NOT NULL")?;
-    let mut rows = stmt.query(params![profile, digest])?;
+        FROM model_guard_observations o LEFT JOIN model_guard_sessions s ON s.incident_id=o.incident_id AND s.digest=?2
+        WHERE o.model=?1 AND o.incident_id IS NOT NULL")?;
+    let mut rows = stmt.query(params![model, digest])?;
     let mut result = Exclusions::default();
     while let Some(r) = rows.next()? {
         let id = r.get(0)?;
@@ -193,7 +192,6 @@ pub(crate) fn exclusions(
 pub(crate) fn admit(
     conn: &mut Connection,
     route: &Route,
-    profile: Digest,
     digest: Option<Digest>,
     policy: &ModelGuard,
     now: i64,
@@ -208,12 +206,12 @@ pub(crate) fn admit(
             return Ok(Admission::Blocked);
         }
     }
-    let old=tx.query_row("SELECT request_order,incident,verdict,expires_at,checking_until FROM model_guard_observations
-        WHERE profile=?1 AND resource_id=?2 AND generation=?3",params![profile,id,generation],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?))).optional()?;
+    let old=tx.query_row("SELECT check_id,incident_id,verdict,expires_at,checking_until FROM model_guard_observations
+        WHERE model=?1 AND resource_id=?2 AND generation=?3",params![route.model,id,generation],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?))).optional()?;
     let incident = old.as_ref().and_then(|v| v.1);
     if let Some((order, _, verdict, expiry, checking)) = old {
         if let (Some(incident), Some(d)) = (incident, digest) {
-            let session=tx.query_row("SELECT verdict,expires_at FROM model_guard_sessions WHERE profile=?1 AND resource_id=?2 AND digest=?3 AND observation_order=?4",params![profile,id,d,incident],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?;
+            let session=tx.query_row("SELECT verdict,expires_at FROM model_guard_sessions WHERE incident_id=?1 AND digest=?2",params![incident,d],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?;
             if let Some((status, until)) = session {
                 if until <= now {
                     return Ok(Admission::Investigate(incident));
@@ -245,11 +243,11 @@ pub(crate) fn admit(
     if !affordable(&tx, parent, policy, now)? {
         return Ok(Admission::Blocked);
     }
-    tx.execute("DELETE FROM model_guard_observations WHERE incident IS NULL AND expires_at<?1 AND checking_until<=?2",params![now-600,now])?;
+    tx.execute("DELETE FROM model_guard_observations WHERE incident_id IS NULL AND expires_at<?1 AND checking_until<=?2",params![now-600,now])?;
     if incident.is_none() {
         tx.execute(
-            "DELETE FROM model_guard_observations WHERE profile=?1 AND resource_id=?2",
-            params![profile, id],
+            "DELETE FROM model_guard_observations WHERE model=?1 AND resource_id=?2",
+            params![route.model, id],
         )?;
         if tx.query_row("SELECT count(*) FROM model_guard_observations", [], |r| {
             r.get::<_, usize>(0)
@@ -259,14 +257,14 @@ pub(crate) fn admit(
         }
     }
     let order = crate::health::next(&tx)?;
-    tx.execute("INSERT INTO model_guard_checks(id,account_id,resource_id,generation,model,profile,parent_check_id,trigger,started_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?7 IS NOT NULL THEN 'recovery'
-        WHEN EXISTS(SELECT 1 FROM model_guard_checks WHERE resource_id=?3 AND generation=?4 AND profile=?6)
-        THEN 'periodic' ELSE 'initial' END,?8)",params![order,parent,id,generation,route.model,profile,incident,now])?;
-    tx.execute("INSERT INTO model_guard_observations(account_id,resource_id,generation,model,profile,verdict,observed_at,expires_at,checking_until,request_order)
-        VALUES(?1,?2,?3,?4,?5,'unknown',?6,?6,?7,?8)
-        ON CONFLICT(profile,resource_id) DO UPDATE SET checking_until=excluded.checking_until,request_order=excluded.request_order",
-        params![parent,id,generation,route.model,profile,now,now+LEASE,order])?;
+    tx.execute("INSERT INTO model_guard_checks(id,account_id,resource_id,generation,model,parent_check_id,trigger,started_at)
+        VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN ?6 IS NOT NULL THEN 'recovery'
+        WHEN EXISTS(SELECT 1 FROM model_guard_checks WHERE resource_id=?3 AND generation=?4 AND model=?5)
+        THEN 'periodic' ELSE 'initial' END,?7)",params![order,parent,id,generation,route.model,incident,now])?;
+    tx.execute("INSERT INTO model_guard_observations(account_id,resource_id,generation,model,verdict,expires_at,checking_until,check_id)
+        VALUES(?1,?2,?3,?4,'unknown',?5,?6,?7)
+        ON CONFLICT(model,resource_id) DO UPDATE SET checking_until=excluded.checking_until,check_id=excluded.check_id",
+        params![parent,id,generation,route.model,now,now+LEASE,order])?;
     tx.commit()?;
     Ok(if incident.is_some() {
         Admission::Recover(order)
@@ -287,14 +285,14 @@ pub(crate) fn finish(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let score = score.into();
     let verdict = score.verdict;
-    let old=tx.query_row("SELECT profile,incident FROM model_guard_observations WHERE request_order=?1 AND resource_id=?2 AND generation=?3 AND checking_until>?4",
-        params![order,route.resource,route.generation,now],|r|Ok((r.get::<_,Digest>(0)?,r.get::<_,Option<i64>>(1)?))).optional()?;
+    let old=tx.query_row("SELECT incident_id FROM model_guard_observations WHERE check_id=?1 AND resource_id=?2 AND generation=?3 AND checking_until>?4 AND model=?5",
+        params![order,route.resource,route.generation,now,route.model],|r|r.get::<_,Option<i64>>(0)).optional()?;
     let valid = old.is_some() && current(&tx, route.resource, route.generation)?;
     if !complete(&tx, order, &score, valid, now)? || !valid {
         tx.commit()?;
         return Ok(false);
     }
-    let (profile, previous) = old.expect("validated observation");
+    let previous = old.flatten();
     let (name, ttl, incident) = match verdict {
         Verdict::Verified => ("verified", policy.verification_interval_seconds, None),
         Verdict::Downgrade => (
@@ -307,15 +305,17 @@ pub(crate) fn finish(
         }
         Verdict::Unknown => ("unknown", 30, None),
     };
-    tx.execute("UPDATE model_guard_observations SET verdict=?1,observed_at=?2,expires_at=?2+?3,incident=?4,checking_until=0 WHERE request_order=?5",params![name,now,ttl,incident,order])?;
-    if incident.is_none() {
+    // Remove incident membership before releasing its referenced key.
+    if let (Some(id), None) = (previous, incident) {
         tx.execute(
-            "DELETE FROM model_guard_sessions WHERE profile=?1 AND resource_id=?2",
-            params![profile, route.resource],
+            "DELETE FROM model_guard_sessions WHERE incident_id=?1",
+            [id],
         )?;
-    } else if previous.is_none() {
+    }
+    tx.execute("UPDATE model_guard_observations SET verdict=?1,expires_at=?2,incident_id=?3,checking_until=0 WHERE check_id=?4",params![name,now+i64::from(ttl),incident,order])?;
+    if incident == Some(order) {
         for d in members {
-            tx.execute("INSERT INTO model_guard_sessions(digest,profile,resource_id,observation_order,verdict,observed_at,expires_at) VALUES(?1,?2,?3,?4,'pending',?5,?5)",params![d,profile,route.resource,order,now])?;
+            tx.execute("INSERT INTO model_guard_sessions(incident_id,digest,verdict,expires_at) VALUES(?1,?2,'pending',?3)",params![order,d,now])?;
         }
     }
     tx.commit()?;
@@ -330,7 +330,7 @@ pub(crate) fn claim(
     now: i64,
 ) -> Result<Option<i64>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let info=tx.query_row("SELECT account_id,resource_id,generation FROM model_guard_observations WHERE incident=?1",[incident],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let info=tx.query_row("SELECT account_id,resource_id,generation FROM model_guard_observations WHERE incident_id=?1",[incident],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let Some((parent, id, generation)) = info else {
         return Ok(None);
     };
@@ -341,10 +341,10 @@ pub(crate) fn claim(
         return Ok(None);
     }
     let ticket = crate::health::next(&tx)?;
-    if tx.execute("UPDATE model_guard_sessions SET request_order=?1,verdict='pending',expires_at=?2 WHERE observation_order=?3 AND digest=?4 AND expires_at<=?5",params![ticket,now+LEASE,incident,d,now])?!=1{return Ok(None);}
-    if tx.execute("INSERT INTO model_guard_checks(id,account_id,resource_id,generation,model,profile,session_digest,parent_check_id,trigger,started_at)
-        SELECT ?1,account_id,resource_id,generation,model,profile,?2,id,'investigation',?3
+    if tx.execute("INSERT INTO model_guard_checks(id,account_id,resource_id,generation,model,session_digest,parent_check_id,trigger,started_at)
+        SELECT ?1,account_id,resource_id,generation,model,?2,id,'investigation',?3
         FROM model_guard_checks WHERE id=?4 AND applied=1 AND verdict='downgrade'",params![ticket,d,now,incident])?!=1 {return Ok(None);}
+    if tx.execute("UPDATE model_guard_sessions SET check_id=?1,verdict='pending',expires_at=?2 WHERE incident_id=?3 AND digest=?4 AND expires_at<=?5",params![ticket,now+LEASE,incident,d,now])?!=1{return Ok(None);}
     tx.commit()?;
     Ok(Some(ticket))
 }
@@ -358,8 +358,8 @@ pub(crate) fn resolve(
     now: i64,
 ) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let info=tx.query_row("SELECT o.resource_id,o.generation FROM model_guard_sessions s JOIN model_guard_observations o USING(profile,resource_id)
-        WHERE s.digest=?1 AND s.request_order=?2 AND s.observation_order=o.incident AND s.expires_at>?3",params![d,ticket,now],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let info=tx.query_row("SELECT o.resource_id,o.generation FROM model_guard_sessions s JOIN model_guard_observations o USING(incident_id)
+        WHERE s.digest=?1 AND s.check_id=?2 AND s.expires_at>?3",params![d,ticket,now],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let score = score.into();
     let verdict = score.verdict;
     let valid = match info {
@@ -379,7 +379,7 @@ pub(crate) fn resolve(
         } else {
             ("unknown", 30)
         };
-        tx.execute("UPDATE model_guard_sessions SET verdict=?1,observed_at=?2,expires_at=?2+?3,request_order=NULL WHERE request_order=?4",params![status,now,ttl,ticket])?;
+        tx.execute("UPDATE model_guard_sessions SET verdict=?1,expires_at=?2,check_id=NULL WHERE check_id=?3",params![status,now+i64::from(ttl),ticket])?;
     }
     tx.commit()?;
     Ok(verdict == Verdict::Downgrade)
@@ -389,7 +389,6 @@ pub(crate) fn resolve(
 mod tests {
     use super::*;
     use Admission::*;
-    const PROFILE: Digest = [1; 32];
     const CHAT: Digest = [2; 32];
     fn fixture() -> (Connection, Route, ModelGuard) {
         let db = Connection::open_in_memory().unwrap();
@@ -421,7 +420,7 @@ mod tests {
             annotate(db, &p, &mut rows, now).unwrap();
             serde_json::to_value(rows.remove(0).model_guard).unwrap()
         };
-        let Monitor(order) = admit(&mut db, &r, PROFILE, Some(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(&mut db, &r, Some(CHAT), &p, 100).unwrap() else {
             panic!()
         };
         assert_eq!(snapshot(&db, 100)["models"][0]["status"], "checking");
@@ -448,7 +447,7 @@ mod tests {
         assert_eq!(m["terminated"], 1);
         assert_eq!(m["verified"], 1);
         assert_eq!(m["investigated"], 2);
-        let Recover(retry) = admit(&mut db, &r, PROFILE, None, &p, 1001).unwrap() else {
+        let Recover(retry) = admit(&mut db, &r, None, &p, 1001).unwrap() else {
             panic!()
         };
         assert_eq!(snapshot(&db, 1001)["models"][0]["status"], "recovering");
@@ -461,29 +460,23 @@ mod tests {
     #[test]
     fn only_a_current_session_result_can_terminate() {
         let (mut db, r, p) = fixture();
-        let Monitor(order) = admit(&mut db, &r, PROFILE, Some(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(&mut db, &r, Some(CHAT), &p, 100).unwrap() else {
             panic!()
         };
         assert!(finish(&mut db, &r, order, Verdict::Downgrade, &[CHAT], &p, 101).unwrap());
         assert!(!terminated(&db, CHAT).unwrap());
-        assert_eq!(exclusions(&db, PROFILE, [3; 32], 102).unwrap().avoid, [1]);
-        assert!(exclusions(&db, [4; 32], CHAT, 102)
+        assert_eq!(exclusions(&db, &r.model, [3; 32], 102).unwrap().avoid, [1]);
+        assert!(exclusions(&db, "other", CHAT, 102)
             .unwrap()
             .avoid
             .is_empty());
         let first = claim(&mut db, order, CHAT, &p, 102).unwrap().unwrap();
-        assert_eq!(
-            admit(&mut db, &r, PROFILE, Some(CHAT), &p, 103).unwrap(),
-            Blocked
-        );
+        assert_eq!(admit(&mut db, &r, Some(CHAT), &p, 103).unwrap(), Blocked);
         assert!(claim(&mut db, order, CHAT, &p, 103).unwrap().is_none());
         assert!(!resolve(&mut db, first, CHAT, Verdict::Unknown, &p, 104).unwrap());
+        assert_eq!(admit(&mut db, &r, Some(CHAT), &p, 133).unwrap(), Blocked);
         assert_eq!(
-            admit(&mut db, &r, PROFILE, Some(CHAT), &p, 133).unwrap(),
-            Blocked
-        );
-        assert_eq!(
-            admit(&mut db, &r, PROFILE, Some(CHAT), &p, 134).unwrap(),
+            admit(&mut db, &r, Some(CHAT), &p, 134).unwrap(),
             Investigate(order)
         );
         let next = claim(&mut db, order, CHAT, &p, 134).unwrap().unwrap();
@@ -506,7 +499,7 @@ mod tests {
             )
             .unwrap());
         assert!(!terminated(&db, CHAT).unwrap());
-        assert!(exclusions(&db, PROFILE, [3; 32], 136)
+        assert!(exclusions(&db, &r.model, [3; 32], 136)
             .unwrap()
             .avoid
             .is_empty());
@@ -514,51 +507,48 @@ mod tests {
     #[test]
     fn quarantine_requires_positive_recovery_and_fences_old_investigations() {
         let (mut db, r, p) = fixture();
-        let Monitor(order) = admit(&mut db, &r, PROFILE, Some(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(&mut db, &r, Some(CHAT), &p, 100).unwrap() else {
             panic!()
         };
         finish(&mut db, &r, order, Verdict::Downgrade, &[CHAT], &p, 101).unwrap();
-        assert_eq!(
-            admit(&mut db, &r, PROFILE, None, &p, 1000).unwrap(),
-            Blocked
-        );
-        let Recover(retry) = admit(&mut db, &r, PROFILE, None, &p, 1001).unwrap() else {
+        assert_eq!(admit(&mut db, &r, None, &p, 1000).unwrap(), Blocked);
+        let Recover(retry) = admit(&mut db, &r, None, &p, 1001).unwrap() else {
             panic!()
         };
         finish(&mut db, &r, retry, Verdict::Unknown, &[], &p, 1002).unwrap();
-        let excluded = exclusions(&db, PROFILE, [3; 32], 1902).unwrap();
+        let excluded = exclusions(&db, &r.model, [3; 32], 1902).unwrap();
         assert_eq!(excluded.avoid, [1]);
         assert_eq!(excluded.due, [1]);
         let ticket = claim(&mut db, order, CHAT, &p, 1902).unwrap().unwrap();
-        let Recover(retry) = admit(&mut db, &r, PROFILE, None, &p, 1902).unwrap() else {
+        let Recover(retry) = admit(&mut db, &r, None, &p, 1902).unwrap() else {
             panic!()
         };
         finish(&mut db, &r, retry, Verdict::Verified, &[], &p, 1903).unwrap();
         assert!(!resolve(&mut db, ticket, CHAT, Verdict::Downgrade, &p, 1904).unwrap());
         assert_eq!(
-            admit(&mut db, &r, PROFILE, Some(CHAT), &p, 1904).unwrap(),
+            admit(&mut db, &r, Some(CHAT), &p, 1904).unwrap(),
             Allow(retry)
         );
     }
     #[test]
     fn only_time_not_usage_count_expires_verified_checks() {
         let (mut db, r, p) = fixture();
-        let Monitor(order) = admit(&mut db, &r, PROFILE, Some(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(&mut db, &r, Some(CHAT), &p, 100).unwrap() else {
             panic!()
         };
         finish(&mut db, &r, order, Verdict::Verified, &[], &p, 101).unwrap();
         for _ in 0..50 {
             assert_eq!(
-                admit(&mut db, &r, PROFILE, Some(CHAT), &p, 3700).unwrap(),
+                admit(&mut db, &r, Some(CHAT), &p, 3700).unwrap(),
                 Allow(order)
             );
         }
-        let Monitor(next) = admit(&mut db, &r, PROFILE, Some(CHAT), &p, 3701).unwrap() else {
+        let Monitor(next) = admit(&mut db, &r, Some(CHAT), &p, 3701).unwrap() else {
             panic!()
         };
         finish(&mut db, &r, next, Verdict::Verified, &[], &p, 3702).unwrap();
         assert_eq!(
-            admit(&mut db, &r, PROFILE, Some(CHAT), &p, 3703).unwrap(),
+            admit(&mut db, &r, Some(CHAT), &p, 3703).unwrap(),
             Allow(next)
         );
     }
@@ -566,15 +556,19 @@ mod tests {
     fn budget_reserves_concurrent_rounds_and_releases_abandoned_leases() {
         let (mut db, r, mut p) = fixture();
         p.weekly_capacity_usd = Some(6.5);
-        let Monitor(old) = admit(&mut db, &r, PROFILE, Some(CHAT), &p, 100).unwrap() else {
+        let other = Route {
+            model: "other".into(),
+            ..r.clone()
+        };
+        let Monitor(old) = admit(&mut db, &r, Some(CHAT), &p, 100).unwrap() else {
             panic!()
         };
         assert_eq!(
-            admit(&mut db, &r, [3; 32], Some(CHAT), &p, 101).unwrap(),
+            admit(&mut db, &other, Some(CHAT), &p, 101).unwrap(),
             Blocked
         );
         assert!(matches!(
-            admit(&mut db, &r, [3; 32], Some(CHAT), &p, 100 + LEASE).unwrap(),
+            admit(&mut db, &other, Some(CHAT), &p, 100 + LEASE).unwrap(),
             Monitor(_)
         ));
         assert!(!finish(

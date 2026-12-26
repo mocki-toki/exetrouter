@@ -1,7 +1,7 @@
 //! Admission for opt-in tokens. Only synthetic requests reach the detector.
 use super::*;
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::{
     collections::HashMap,
     sync::{Mutex, Weak},
@@ -56,9 +56,6 @@ impl Route {
             resource,
             generation,
         })
-    }
-    fn profile(&self) -> [u8; 32] {
-        Sha256::digest(self.model.as_bytes()).into()
     }
 }
 

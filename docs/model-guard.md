@@ -217,6 +217,13 @@ and does not schedule probes.
 
 ## Comparing account and session checks
 
+`model_guard_observations` holds one current row per `(model, resource_id)`.
+The credential generation must match before the router uses that row.
+`check_id` points to the latest account check; during quarantine `incident_id`
+continues to identify the original downgrade even as recovery checks run.
+`model_guard_sessions` stores temporary state keyed by `(incident_id, digest)`.
+Successful recovery removes that state without deleting history or terminations.
+
 `model_guard_checks` retains one row per round across restarts, recovery and
 route deletion. `initial` and `periodic` checks use an isolated session.
 `investigation` and `recovery` rows point to the original account downgrade

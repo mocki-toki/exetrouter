@@ -1416,7 +1416,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
     // Quarantine expiry alone does not clear it. A guarded selection schedules recovery.
     f.db.call(|conn| {
         conn.execute(
-            "UPDATE model_guard_observations SET expires_at=0 WHERE incident IS NOT NULL",
+            "UPDATE model_guard_observations SET expires_at=0 WHERE incident_id IS NOT NULL",
             [],
         )?;
         Ok(())
