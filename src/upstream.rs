@@ -1694,13 +1694,16 @@ pub(crate) fn account_enabled(conn: &rusqlite::Connection, owner: i64) -> Result
     } else {
         owner
     };
-    // Explicit deactivation permits transfer; an authentication failure does not.
-    let disabled = conn.query_row(
-        "SELECT state='disabled' FROM oauth_accounts WHERE id=?1",
+    // A client-held proof can outlive its Codex account. Treat a retired
+    // owner like deactivation for full-context transfer, never like an
+    // authentication failure (reauth_required must still fail closed).
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM oauth_accounts a
+         LEFT JOIN account_policy p ON p.account_id=a.id
+         WHERE a.id=?1 AND a.state!='disabled' AND COALESCE(p.enabled,1)=1)",
         [id],
         |row| row.get::<_, bool>(0),
-    )?;
-    Ok(!disabled && crate::account_preferences::effective(conn, id)?.enabled)
+    )?)
 }
 
 fn wait_error(wait: Option<(i64, bool)>) -> SelectError {

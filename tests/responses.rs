@@ -7879,6 +7879,21 @@ async fn deactivate_first_account(fixture: &Fixture, mode: &'static str) {
                 "oauth" => {
                     assert!(oauth::disable(conn, 1)?);
                 }
+                "retired" => {
+                    // Retire the source while preserving its historical usage
+                    // and the client's already-issued context proofs.
+                    conn.execute_batch(
+                        "UPDATE usage_events SET account_id=NULL WHERE account_id=1;
+                        DELETE FROM oauth_models WHERE account_id=1;
+                        DELETE FROM oauth_quota_windows WHERE account_id=1;
+                        DELETE FROM oauth_health WHERE account_id=1;
+                        DELETE FROM context_bindings WHERE account_id=1;",
+                    )?;
+                    assert_eq!(
+                        conn.execute("DELETE FROM oauth_accounts WHERE id=1", [])?,
+                        1
+                    );
+                }
                 _ => unreachable!(),
             }
             Ok(())
@@ -7889,7 +7904,7 @@ async fn deactivate_first_account(fixture: &Fixture, mode: &'static str) {
 
 #[tokio::test]
 async fn deactivation_transfers_http_forks_compaction_and_reopened_context() {
-    for mode in ["operator", "oauth"] {
+    for mode in ["operator", "oauth", "retired"] {
         let mut fixture = Fixture::start(false).await;
         *fixture.mock.mode.lock().unwrap() = "turn_state".into();
         let initial = fixture.compact(json!({"model":"gpt-test","input":[{"role":"user","content":"synthetic checkpoint"}]})).await;
@@ -7983,7 +7998,7 @@ async fn deactivation_transfers_http_forks_compaction_and_reopened_context() {
 
 #[tokio::test]
 async fn deactivation_recovers_encrypted_tools_and_retires_turn_state_on_bound_ws() {
-    for mode in ["operator", "oauth"] {
+    for mode in ["operator", "oauth", "retired"] {
         let fixture = Fixture::start(false).await;
         *fixture.mock.mode.lock().unwrap() = "turn_state".into();
         fixture.mock.tools.store(true, Ordering::SeqCst);
