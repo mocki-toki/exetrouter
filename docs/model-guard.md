@@ -78,7 +78,9 @@ The server checks both hashes and loads the detector once, lazily. Missing or
 corrupt data fails closed; restart after repair. No customer input, credentials
 or inference outputs are sent to Dubias. Only synthetic challenges are sent
 to the selected upstream resource. Usage events have `api_surface=model_guard`
-and belong to **System · Model guard**. This system-managed user is created
+and belong to **System · Model guard** (ID `-1`). Negative IDs are reserved
+for system identities, zero is invalid and regular users have positive IDs.
+This system-managed user is created
 on the first probe. It cannot sign in or receive API tokens or SSH keys.
 In both the TUI and Rune dashboard choose **Usage → User** to chart its
 requests, tokens and API-equivalent cost. Probes count toward model and

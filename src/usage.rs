@@ -108,9 +108,9 @@ pub struct RequestRecord {
     pub client_transport: &'static str,
 }
 
-// SQLite assigns positive IDs to ordinary users. Neither this display name
+// Negative IDs are system-managed; zero is invalid. Neither this display name
 // nor the ledger-only token ID can be issued by the public auth API.
-pub(crate) const GUARD_USER: i64 = 0;
+pub(crate) const GUARD_USER: i64 = -1;
 pub(crate) const GUARD_TOKEN: &str = "system:model_guard";
 const GUARD_NAME: &str = "System · Model guard";
 
@@ -289,7 +289,7 @@ pub(crate) fn clients_by_account(
              MAX(e.at_utc) AS last_request_at,SUM(e.status IN ('accepted','sent')) AS in_flight
            FROM usage_events e JOIN access_tokens t ON t.id=e.token_id AND t.user_id=e.user_id
            JOIN oauth_accounts a ON a.id=e.account_id AND a.state='active'
-           WHERE e.user_id<>0 AND e.at_utc<=?2 AND (e.at_utc>?3 OR e.status IN ('accepted','sent'))
+           WHERE e.user_id>0 AND e.at_utc<=?2 AND (e.at_utc>?3 OR e.status IN ('accepted','sent'))
            GROUP BY e.account_id,e.token_id
          ), ranked AS (
            SELECT *,COUNT(*) OVER (PARTITION BY account_id) AS total,
@@ -680,16 +680,27 @@ mod tests {
 
     #[test]
     fn model_guard_usage_has_a_non_login_series_and_no_personal_token_activity() {
-        let db = Connection::open_in_memory().unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
         init(&db).unwrap();
-        let user = create_user(&db, "alice").unwrap();
-        let token = create_token(&db, &[1; 32], user, "work", 1).unwrap();
         ensure_guard_owner(&db).unwrap();
-        assert!(create_token(&db, &[1; 32], GUARD_USER, "invalid", 1).is_err());
-        assert!(crate::register_ssh_key(&db, GUARD_USER, "unused")
-            .unwrap_err()
-            .to_string()
-            .contains("system-managed"));
+        assert_eq!(GUARD_USER, -1);
+        let user = create_user(&db, "alice").unwrap();
+        assert_eq!(user, 1);
+        let token = create_token(&db, &[1; 32], user, "work", 1).unwrap();
+        for reserved in [0, GUARD_USER, -2] {
+            assert!(create_token(&db, &[1; 32], reserved, "invalid", 1).is_err());
+            assert!(crate::register_ssh_key(&db, reserved, "unused")
+                .unwrap_err()
+                .to_string()
+                .contains("system-managed"));
+            assert!(crate::control(
+                &mut db,
+                &[1; 32],
+                reserved,
+                crate::ControlRequest::TokenList
+            )
+            .is_err());
+        }
         assert!(create_user(&db, GUARD_NAME).is_err());
         db.execute("INSERT INTO oauth_accounts(account_id,state,encrypted_credentials,expires_at,created_at) VALUES('fixture','active',X'00',99999,0)",[]).unwrap();
         let end = 1_700_000_000;

@@ -77,7 +77,7 @@ fn check_root(root: &Path) -> Result<()> {
 }
 
 fn owner(conn: &rusqlite::Connection, initialize: bool) -> Result<i64> {
-    let count: i64 = conn.query_row("SELECT COUNT(*) FROM users WHERE id<>0", [], |r| r.get(0))?;
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM users WHERE id>0", [], |r| r.get(0))?;
     if count == 0 && initialize {
         return crate::create_user(conn, "standalone");
     }
@@ -85,7 +85,7 @@ fn owner(conn: &rusqlite::Connection, initialize: bool) -> Result<i64> {
         return Err("Standalone requires its own single-owner state directory".into());
     }
     let (id, name): (i64, String) =
-        conn.query_row("SELECT id,name FROM users WHERE id<>0", [], |r| {
+        conn.query_row("SELECT id,name FROM users WHERE id>0", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
     if name != "standalone" {

@@ -75,7 +75,7 @@ pub fn control(
     user_id: i64,
     req: ControlRequest,
 ) -> Result<serde_json::Value> {
-    if user_id == crate::usage::GUARD_USER {
+    if user_id <= 0 {
         return Err("system-managed user".into());
     }
     let value = match req {

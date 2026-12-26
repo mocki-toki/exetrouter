@@ -46,7 +46,7 @@ pub fn parse_ssh_public_key(input: &str) -> Result<(String, String)> {
 }
 
 pub fn register_ssh_key(conn: &Connection, user_id: i64, input: &str) -> Result<SshIdentity> {
-    if user_id == crate::usage::GUARD_USER {
+    if user_id <= 0 {
         return Err("system-managed user".into());
     }
     let (public_key, fingerprint) = parse_ssh_public_key(input)?;
@@ -66,7 +66,7 @@ pub fn register_ssh_key(conn: &Connection, user_id: i64, input: &str) -> Result<
 }
 
 pub fn list_ssh_keys(conn: &Connection) -> Result<Vec<SshIdentity>> {
-    let mut stmt=conn.prepare("SELECT id,user_id,fingerprint,public_key,created_at,revoked_at FROM ssh_identities ORDER BY created_at,id")?;
+    let mut stmt=conn.prepare("SELECT id,user_id,fingerprint,public_key,created_at,revoked_at FROM ssh_identities WHERE user_id>0 ORDER BY created_at,id")?;
     let rows = stmt
         .query_map([], |r| {
             Ok(SshIdentity {
@@ -84,7 +84,7 @@ pub fn list_ssh_keys(conn: &Connection) -> Result<Vec<SshIdentity>> {
 
 pub fn revoke_ssh_key(conn: &Connection, id: &str) -> Result<bool> {
     Ok(conn.execute(
-        "UPDATE ssh_identities SET revoked_at=?1 WHERE id=?2 AND revoked_at IS NULL",
+        "UPDATE ssh_identities SET revoked_at=?1 WHERE id=?2 AND user_id>0 AND revoked_at IS NULL",
         params![Utc::now().timestamp(), id],
     )? == 1)
 }
@@ -92,7 +92,7 @@ pub fn revoke_ssh_key(conn: &Connection, id: &str) -> Result<bool> {
 pub fn resolve_ssh_identity(conn: &Connection, id: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
-            "SELECT user_id FROM ssh_identities WHERE id=?1 AND revoked_at IS NULL AND user_id<>0",
+            "SELECT user_id FROM ssh_identities WHERE id=?1 AND revoked_at IS NULL AND user_id>0",
             [id],
             |r| r.get(0),
         )
@@ -130,8 +130,9 @@ pub fn create_user(conn: &Connection, name: &str) -> Result<i64> {
     {
         return Err("user name must be 1–64 ASCII letters, digits, '_' or '-'".into());
     }
+    // If only system users exist, SQLite's default max(rowid)+1 could be zero.
     conn.execute(
-        "INSERT INTO users(name, created_at) VALUES(?1, ?2)",
+        "INSERT INTO users(id,name,created_at) SELECT coalesce(max(id),0)+1,?1,?2 FROM users WHERE id>0",
         params![name, Utc::now().timestamp()],
     )?;
     Ok(conn.last_insert_rowid())
@@ -160,7 +161,7 @@ pub fn create_token(
     name: &str,
     days: i64,
 ) -> Result<IssuedToken> {
-    if user_id == crate::usage::GUARD_USER {
+    if user_id <= 0 {
         return Err("system-managed user".into());
     }
     validate_token_name(name)?;
@@ -206,7 +207,7 @@ pub fn create_token(
 
 pub fn token_info(conn: &Connection, user_id: i64, id: &str) -> Result<Option<TokenInfo>> {
     Ok(conn.query_row(
-        "SELECT id,user_id,name,created_at,expires_at,last_used_at,revoked_at,fast_mode,disabled,model_guard FROM access_tokens WHERE id=?1 AND user_id=?2",
+        "SELECT id,user_id,name,created_at,expires_at,last_used_at,revoked_at,fast_mode,disabled,model_guard FROM access_tokens WHERE id=?1 AND user_id=?2 AND user_id>0",
         params![id, user_id],
         |r| Ok(TokenInfo { id: r.get(0)?, user_id: r.get(1)?, name: r.get(2)?, created_at: r.get(3)?, expires_at: r.get(4)?, last_used_at: r.get(5)?, revoked_at: r.get(6)?, fast_mode: r.get(7)?, disabled: r.get(8)?, model_guard:r.get(9)? }),
     ).optional()?)
@@ -214,7 +215,7 @@ pub fn token_info(conn: &Connection, user_id: i64, id: &str) -> Result<Option<To
 
 pub fn list_tokens(conn: &Connection, user_id: i64) -> Result<Vec<TokenInfo>> {
     let mut stmt = conn.prepare(
-        "SELECT id FROM access_tokens WHERE user_id=?1 AND revoked_at IS NULL ORDER BY created_at DESC,id DESC",
+        "SELECT id FROM access_tokens WHERE user_id=?1 AND user_id>0 AND revoked_at IS NULL ORDER BY created_at DESC,id DESC",
     )?;
     let ids = stmt
         .query_map([user_id], |r| r.get::<_, String>(0))?
@@ -226,7 +227,7 @@ pub fn list_tokens(conn: &Connection, user_id: i64) -> Result<Vec<TokenInfo>> {
 
 pub fn revoke_token(conn: &Connection, user_id: i64, id: &str) -> Result<bool> {
     Ok(conn.execute(
-        "UPDATE access_tokens SET revoked_at=?1 WHERE id=?2 AND user_id=?3 AND revoked_at IS NULL",
+        "UPDATE access_tokens SET revoked_at=?1 WHERE id=?2 AND user_id=?3 AND user_id>0 AND revoked_at IS NULL",
         params![Utc::now().timestamp(), id, user_id],
     )? == 1)
 }
@@ -274,7 +275,7 @@ fn rotate_at(
 }
 
 pub fn token_fast_mode(conn: &Connection, user_id: i64, id: &str) -> Result<Option<bool>> {
-    Ok(conn.query_row("SELECT fast_mode FROM access_tokens WHERE id=?1 AND user_id=?2 AND revoked_at IS NULL AND disabled=0 AND expires_at>?3", params![id,user_id,Utc::now().timestamp()], |r| r.get(0))?)
+    Ok(conn.query_row("SELECT fast_mode FROM access_tokens WHERE id=?1 AND user_id=?2 AND user_id>0 AND revoked_at IS NULL AND disabled=0 AND expires_at>?3", params![id,user_id,Utc::now().timestamp()], |r| r.get(0))?)
 }
 
 pub fn authenticate(conn: &Connection, key: &[u8], bearer: &str) -> Result<Option<(i64, String)>> {
@@ -299,7 +300,7 @@ fn authenticate_at(
         return Ok(None);
     }
     let found = conn.query_row(
-        "SELECT user_id,digest FROM access_tokens WHERE id=?1 AND revoked_at IS NULL AND disabled=0 AND expires_at>?2 AND user_id<>0",
+        "SELECT user_id,digest FROM access_tokens WHERE id=?1 AND revoked_at IS NULL AND disabled=0 AND expires_at>?2 AND user_id>0",
         params![id, now], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
     ).optional()?;
     let Some((user_id, stored_digest)) = found else {
