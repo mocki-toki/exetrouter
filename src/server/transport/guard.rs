@@ -177,7 +177,6 @@ pub(super) struct Session {
     pub(super) id: Option<SessionId>,
     signal: Arc<CancellationToken>,
     membership: Option<(Flight, Arc<Member>)>,
-    pub(super) affinity: Option<String>,
 }
 
 impl Session {

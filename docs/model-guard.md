@@ -82,11 +82,11 @@ and are attributed to the token that initiated the shared check.
 
 ## Account monitoring
 
-New guarded HTTP and WebSocket conversations requesting the same model share
-a pool affinity hint across reasoning efforts, service tiers and Lite settings.
-Verification and quarantine also span those settings. This favors
-one account within the eligible economic tier without sharing prompt caches,
-changing pinned ownership or overriding normal capacity and failover rules.
+Guarded HTTP and WebSocket conversations use normal pool routing, including
+per-conversation cache preferences, economic tiers, capacity and pinned context.
+There is no shared model guard affinity. New conversations exclude quarantined
+routes for the requested model, including during failover. Verification and
+quarantine span reasoning efforts, service tiers and Lite settings.
 
 On first use or the next guarded request after expiry, the router starts one
 background round per resource, credential generation and model. The account

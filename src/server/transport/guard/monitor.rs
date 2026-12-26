@@ -28,10 +28,11 @@ fn now() -> i64 {
 
 impl Session {
     pub(in crate::server::transport) async fn exclusions(
-        &mut self,
+        &self,
         state: &Arc<AppState>,
         identity: &Identity,
         payload: &Value,
+        preference: Option<&str>,
     ) -> std::result::Result<Vec<i64>, Failure> {
         let Some(id) = self.id else { return Ok(vec![]) };
         if !observations::available().await {
@@ -39,7 +40,6 @@ impl Session {
         }
         let mut route = Route::new(payload, 0, 0)?;
         let profile = route.profile();
-        self.affinity = Some(format!("model-guard:{}", route.model));
         let routes = state
             .db
             .call(move |conn| observations::exclusions(conn, profile, id, now()))
@@ -47,10 +47,7 @@ impl Session {
             .map_err(|_| Failure::Unknown)?;
         if !routes.due.is_empty() {
             let upstream = state.upstream.as_ref().ok_or(Failure::Unknown)?;
-            if let Ok(selected) = upstream
-                .select_cached(&route.model, self.affinity.as_deref())
-                .await
-            {
+            if let Ok(selected) = upstream.select_cached(&route.model, preference).await {
                 if routes.due.contains(&selected.info.id) {
                     route.resource = selected.info.id;
                     route.generation = selected.info.generation;

@@ -1910,7 +1910,11 @@ pub(super) async fn http(
     if let Err(err) = verify_replay_owner(&upstream, replay, owner).await {
         return err.response();
     }
-    let avoid = match guard.exclusions(&state, &identity, &payload).await {
+    let preference = cache.preferred.then_some(cache.session.as_str());
+    let avoid = match guard
+        .exclusions(&state, &identity, &payload, preference)
+        .await
+    {
         Ok(ids) => ids,
         Err(e) => return e.response(),
     };
@@ -1918,16 +1922,7 @@ pub(super) async fn http(
     let selected = backoff
         .check(state.stopped.clone(), || {
             select_context_account(
-                &upstream,
-                &model,
-                guard
-                    .affinity
-                    .as_deref()
-                    .or(cache.preferred.then_some(cache.session.as_str())),
-                owner,
-                &payload,
-                replay,
-                &avoid,
+                &upstream, &model, preference, owner, &payload, replay, &avoid,
             )
         })
         .await;
@@ -3826,7 +3821,11 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             .await;
             break 'frames;
         }
-        let avoid = match guard.exclusions(&state, &identity, &payload).await {
+        let preference = cache.preferred.then_some(cache.session.as_str());
+        let avoid = match guard
+            .exclusions(&state, &identity, &payload, preference)
+            .await
+        {
             Ok(ids) => ids,
             Err(e) => {
                 e.close(&mut client).await;
@@ -4238,16 +4237,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 let selected = match backoff
                     .ws_check(&mut client, &mut client_seen, stopped.clone(), || {
                         select_context_account(
-                            &upstream,
-                            &model,
-                            guard
-                                .affinity
-                                .as_deref()
-                                .or(cache.preferred.then_some(cache.session.as_str())),
-                            context,
-                            &payload,
-                            replay,
-                            &avoid,
+                            &upstream, &model, preference, context, &payload, replay, &avoid,
                         )
                     })
                     .await

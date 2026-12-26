@@ -1220,7 +1220,7 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .await
         .expect(sql);
     }
-    let second = f.add_account(&[model], false).await;
+    // One eligible account so these concurrent conversations share a check.
     {
         let mut headers = f.mock.quota_headers.lock().unwrap();
         headers.insert("x-codex-safety-buffering-enabled", "true".parse().unwrap());
@@ -1375,6 +1375,8 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         "session_terminated"
     );
     assert_eq!(f.post(other.clone()).await.status(), 200);
+    let second = f.add_account(&[model], false).await;
+    assert_ne!(original, second);
     // A different effort must not bypass quarantine.
     other["prompt_cache_key"] = json!("session-c");
     other["reasoning"] = json!({"effort":"high"});
@@ -1397,9 +1399,20 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .unwrap();
     assert_eq!(terminal(&mut socket).await["type"], "response.completed");
     socket.close(None).await.unwrap();
-    let alternate = if original == second { 1 } else { second };
+    let alternate = second;
     let routed=f.db.call(move|conn|Ok(conn.query_row("SELECT count(*) FROM (SELECT account_id FROM usage_events ORDER BY id DESC LIMIT 5) WHERE account_id=?1",[alternate],|r|r.get::<_,usize>(0))?)).await.unwrap();
     assert_eq!(routed, 5);
+    other.as_object_mut().unwrap().remove("type");
+    // Every fresh conversation must avoid the quarantined account, even those
+    // whose normal cache preference would land there.
+    for i in 0..16 {
+        other["prompt_cache_key"] = json!(format!("spread-{i}"));
+        assert_eq!(f.post(other.clone()).await.status(), 200);
+    }
+    f.db.call(move|conn|{
+        assert_eq!(conn.query_row("SELECT count(*) FROM (SELECT account_id FROM usage_events ORDER BY id DESC LIMIT 16) WHERE account_id=?1",[second],|r|r.get::<_,usize>(0))?,16);
+        Ok(())
+    }).await.unwrap();
     // Quarantine expiry alone does not clear it. A guarded selection schedules recovery.
     f.db.call(|conn| {
         conn.execute(
@@ -1415,8 +1428,23 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .lock()
         .unwrap()
         .extend(samples[0].clone());
-    other.as_object_mut().unwrap().remove("type");
-    assert_eq!(f.post(other.clone()).await.status(), 200);
+    for i in 0..16 {
+        other["prompt_cache_key"] = json!(format!("spread-{i}"));
+        assert_eq!(f.post(other.clone()).await.status(), 200);
+        if f.db
+            .call(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM model_guard_checks WHERE trigger='recovery')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+        {
+            break;
+        }
+    }
     wait_for(
         &f,
         "SELECT count(*)=2 FROM model_guard_observations WHERE verdict='verified'",
@@ -1435,12 +1463,15 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         assert_eq!(conn.query_row("SELECT count(*) FROM model_guard_checks c WHERE (SELECT count(*) FROM usage_events u WHERE u.model_guard_check_id=c.id AND u.api_surface='model_guard' AND u.session_digest IS c.session_digest)<>3",[],|r|r.get::<_,usize>(0))?,0);
         Ok(())
     }).await.unwrap();
-    // A fresh conversation at a new effort reuses the recovered account check.
-    other["prompt_cache_key"] = json!("session-d");
+    // The same cache keys now distribute over both eligible accounts, with
+    // no extra model checks for the new effort.
     other["reasoning"] = json!({"effort":"low"});
-    assert_eq!(f.post(other).await.status(), 200);
+    for i in 0..16 {
+        other["prompt_cache_key"] = json!(format!("spread-{i}"));
+        assert_eq!(f.post(other.clone()).await.status(), 200);
+    }
     f.db.call(move |conn| {
-        assert_eq!(conn.query_row("SELECT account_id FROM usage_events WHERE api_surface<>'model_guard' ORDER BY id DESC LIMIT 1",[],|r|r.get::<_,i64>(0))?, original);
+        assert_eq!(conn.query_row("SELECT count(DISTINCT account_id) FROM (SELECT account_id FROM usage_events WHERE api_surface<>'model_guard' ORDER BY id DESC LIMIT 16)",[],|r|r.get::<_,usize>(0))?,2);
         assert_eq!(conn.query_row("SELECT count(*) FROM model_guard_checks",[],|r|r.get::<_,usize>(0))?,6);
         Ok(())
     }).await.unwrap();
