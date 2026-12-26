@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { execFileSync, spawn } from "node:child_process"
 import { once } from "node:events"
 import { mkdtemp, mkdir, writeFile, rm, readFile } from "node:fs/promises"
@@ -47,6 +48,7 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
   const requests: Array<{
     input: unknown, model: string, prompt_cache_key: string, ticket: string | undefined, chat: string | undefined,
     reasoning: unknown, tools: unknown, store: boolean, session: string | undefined,
+    sessionHint: string | undefined, affinity: string | undefined,
   }> = []
   const exchanges: Array<{ chat: string, model: string, checkpoint: string, rebuild: boolean }> = []
   const syntheticProof = `exrctx1.${"x".repeat(86)}.synthetic-checkpoint`
@@ -69,6 +71,7 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
         input: body.input, model: body.model, prompt_cache_key: body.prompt_cache_key, ticket: req.headers["x-exetrouter-replay-ticket"]?.toString(),
         chat: req.headers["x-exetrouter-replay-chat"]?.toString(),
         session: req.headers["x-exetrouter-session"]?.toString(),
+        sessionHint: req.headers["x-session-id"]?.toString(), affinity: req.headers["x-session-affinity"]?.toString(),
         reasoning: body.reasoning, tools: body.tools, store: body.store,
       })
       const id = `resp_${requests.length}`
@@ -327,6 +330,7 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
     assert.equal(requests.length, requestCount + 1)
     assert.equal(exchanges.at(-1)?.rebuild, true)
     assert.equal(requests.at(-1)?.ticket, syntheticTicket)
+    assert.equal(requests.at(-1)?.session, exchanges.at(-1)?.chat)
     assert.match(JSON.stringify(requests.at(-1)?.input), /Original fork text/)
     assert.doesNotMatch(JSON.stringify(requests.at(-1)?.input), /synthetic-checkpoint/)
     if (kind === "compaction") {
@@ -350,6 +354,22 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
     assert.deepEqual((persistent.reasoning as { experimental: unknown }).experimental, { persistent: { deadline: "24h" } })
     assert.ok(Array.isArray(persistent.tools) && persistent.tools.some((tool) => tool.type === "clock"))
   }
+  const fork = await client.session.fork({ sessionID: template.id })
+  await client.session.prompt({ sessionID: fork.id, text: "Synthetic fork" })
+  await client.experimental.session.wait({ sessionID: fork.id }, { signal: AbortSignal.timeout(15_000) })
+  assert.notEqual(fork.id, template.id)
+  const forkRequest = requests.at(-1)!
+  assert.match(JSON.stringify(forkRequest.input), /Synthetic fork/)
+  assert.equal(forkRequest.session, createHash("sha256").update(fork.id).digest("hex"))
+  assert.notEqual(forkRequest.session, requests[3].session)
+  // OpenCode 2.5.1 shares cache affinity across a real fork, unlike imported sessions.
+  if (/\bv?2\.5\.1\b/.test(version)) {
+    assert.equal(forkRequest.prompt_cache_key, template.id)
+    assert.equal(forkRequest.sessionHint, template.id)
+    assert.ok(forkRequest.affinity)
+    assert.equal(forkRequest.affinity, requests[3].affinity)
+  }
+  await client.session.switchModel({ sessionID: template.id, model: previousModel })
   denyGuard = true
   const beforeDenial = requests.length
   await client.session.prompt({ sessionID: template.id, text: "Synthetic guarded turn" })
@@ -357,4 +377,7 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
   assert.equal(requests.length, beforeDenial + 1, "model integrity refusals must not retry")
   assert.equal(requests.at(-1)?.session, requests[3].session)
   assert.notEqual(requests[3].session, requests[0].session)
+  assert.equal(requests.at(-1)?.model, previousModel.id)
+  assert.equal(requests.at(-1)?.prompt_cache_key, template.id)
+  assert.equal(requests[3].prompt_cache_key, template.id)
 })

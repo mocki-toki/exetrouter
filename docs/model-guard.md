@@ -18,15 +18,15 @@ waits for verification; allow time for three model calls. No idle probes run.
 ## Server configuration
 
 The optional `model_guard` map in the saved `exrd` JSON configuration replaces
-the following defaults. Keys are requested model IDs; `expected` and `downgrades`
-are exact [Dubias](https://github.com/Ikaleio/dubias) reference IDs. Restart the
+the following defaults. Each key is both the requested model ID and its expected
+[Dubias](https://github.com/Ikaleio/dubias) fingerprint ID. List other exact
+reference IDs under `downgrades`. Restart the
 server after changing the map. Standalone uses the defaults.
 
 ```json
 {
   "model_guard": {
     "gpt-6.3-astra": {
-      "expected": "gpt-6.3-astra",
       "downgrades": ["gpt-5.6-luna", "gpt-6-luna"]
     }
   }
@@ -87,8 +87,19 @@ undetected and already delivered output cannot be recalled.
 - Refusals use HTTP 403, `retryable:false`, or an error frame and WS close
   1008. Interrupted Responses SSE streams receive `response.failed`.
 
-Send a unique, stable `x-exetrouter-session` per conversation. Otherwise the
-server uses thread, session or explicit prompt cache hints, in that order.
+Send a unique, stable `x-exetrouter-session` per conversation. The OpenCode
+plugin sends the SHA-256 digest of the actual session ID, matching the `chat`
+field used for checkpoint replay. It stays stable through model switches,
+compaction and restart. A fork gets its own digest.
+
+This distinction matters even when cache keys look like session IDs. In
+OpenCode 2.5.1, `session.fork` shares the parent's `prompt_cache_key`,
+`x-session-id` and `x-session-affinity`. Using these for enforcement would
+terminate the parent and its forks together. The dedicated header lets them
+share cache affinity while keeping termination independent.
+
+Without the header, the server uses thread, session or explicit prompt cache
+hints, in that order.
 Do not share hints between conversations. A socket retains its binding across
 incremental frames. Missing identity returns `model_guard_session_required`.
 Identities are client supplied: a new ID starts a new session. The database

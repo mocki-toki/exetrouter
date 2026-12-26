@@ -403,9 +403,9 @@ fn detector() -> Option<&'static lmfpd::Detector> {
     .as_ref()
 }
 
-fn classify(rule: &ModelRule, prediction: &str, p: f64) -> Verdict {
+fn classify(model: &str, rule: &ModelRule, prediction: &str, p: f64) -> Verdict {
     match prediction {
-        id if id == rule.expected && p >= 0.95 => Verdict::Verified,
+        id if id == model && p >= 0.95 => Verdict::Verified,
         id if rule.downgrades.iter().any(|d| d == id) && p >= 0.99 => Verdict::Downgrade,
         _ => Verdict::Unknown,
     }
@@ -441,10 +441,15 @@ async fn round(
     {
         return None;
     }
-    if !analysis.results.iter().any(|r| r.model == rule.expected) {
+    if !analysis.results.iter().any(|r| r.model == route.model) {
         return None;
     }
-    Some(classify(rule, &analysis.prediction, analysis.probability?))
+    Some(classify(
+        &route.model,
+        rule,
+        &analysis.prediction,
+        analysis.probability?,
+    ))
 }
 
 // RequestLog::begin can commit even when the requesting socket closes while
@@ -600,16 +605,15 @@ mod tests {
 
     #[test]
     fn policy_only_accepts_configured_high_confidence_matches() {
-        let config: crate::server_config::Config = serde_json::from_value(
-            json!({"model_guard":{"custom":{"expected":"target","downgrades":["reduced"]}}}),
-        )
-        .unwrap();
-        let rule = &config.model_guard.0["custom"];
-        assert_eq!(classify(rule, "target", 0.95), Verdict::Verified);
-        assert_eq!(classify(rule, "target", 0.94), Verdict::Unknown);
-        assert_eq!(classify(rule, "reduced", 0.989), Verdict::Unknown);
-        assert_eq!(classify(rule, "reduced", 0.99), Verdict::Downgrade);
-        assert_eq!(classify(rule, "other", 1.0), Verdict::Unknown);
+        let config: crate::server_config::Config =
+            serde_json::from_value(json!({"model_guard":{"target":{"downgrades":["reduced"]}}}))
+                .unwrap();
+        let (model, rule) = config.model_guard.0.first_key_value().unwrap();
+        assert_eq!(classify(model, rule, "target", 0.95), Verdict::Verified);
+        assert_eq!(classify(model, rule, "target", 0.94), Verdict::Unknown);
+        assert_eq!(classify(model, rule, "reduced", 0.989), Verdict::Unknown);
+        assert_eq!(classify(model, rule, "reduced", 0.99), Verdict::Downgrade);
+        assert_eq!(classify(model, rule, "other", 1.0), Verdict::Unknown);
     }
 
     #[test]

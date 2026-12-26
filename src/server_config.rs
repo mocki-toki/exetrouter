@@ -6,7 +6,6 @@ use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRule {
-    pub expected: String,
     pub downgrades: Vec<String>,
 }
 
@@ -16,12 +15,10 @@ pub struct ModelGuard(pub std::collections::BTreeMap<String, ModelRule>);
 
 impl Default for ModelGuard {
     fn default() -> Self {
-        let model = "gpt-6.3-astra";
         Self(
             [(
-                model.into(),
+                "gpt-6.3-astra".into(),
                 ModelRule {
-                    expected: model.into(),
                     downgrades: vec!["gpt-5.6-luna".into(), "gpt-6-luna".into()],
                 },
             )]
@@ -93,8 +90,7 @@ pub fn load(path: &std::path::Path, required: bool) -> Result<Config> {
     }
     for (model, rule) in &config.model_guard.0 {
         if model.is_empty()
-            || rule.expected.is_empty()
-            || rule.downgrades.contains(&rule.expected)
+            || rule.downgrades.contains(model)
             || rule.downgrades.iter().any(String::is_empty)
         {
             return Err("invalid model guard mapping".into());
