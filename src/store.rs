@@ -204,7 +204,7 @@ mod tests {
             None
         );
         conn.execute_batch(
-            "INSERT INTO terminated_sessions(digest,terminated_at) VALUES(zeroblob(32),123);
+            "INSERT INTO terminated_sessions(digest,reason,terminated_at) VALUES(zeroblob(32),'fixture_reason',123);
             ALTER TABLE access_tokens DROP COLUMN model_guard; PRAGMA user_version=22;",
         )
         .unwrap();
@@ -214,12 +214,12 @@ mod tests {
             .is_some());
         assert_eq!(
             conn.query_row(
-                "SELECT terminated_at FROM terminated_sessions WHERE digest=zeroblob(32)",
+                "SELECT reason,terminated_at FROM terminated_sessions WHERE digest=zeroblob(32)",
                 [],
-                |row| row.get::<_, i64>(0)
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             )
             .unwrap(),
-            123
+            ("fixture_reason".to_owned(), 123)
         );
     }
 

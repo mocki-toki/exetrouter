@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::server_config::{ModelGuard, ModelRule};
 type SessionId = [u8; 32];
+const MODEL_FALLBACK_DETECTED: &str = "model_fallback_detected";
 type Flight = Arc<tokio::sync::Mutex<Option<Sample>>>;
 
 #[derive(Default)]
@@ -115,7 +116,7 @@ impl Failure {
                 "The requested model could not be verified.",
             ),
             Self::Downgrade => (
-                "model_fallback_detected",
+                MODEL_FALLBACK_DETECTED,
                 "Model downgrade detected. Session terminated. Start a new session.",
             ),
             Self::Terminated => (
@@ -178,7 +179,7 @@ pub(in crate::server) async fn enabled(state: &AppState, user: i64, token: &str)
 
 fn digest(key: &[u8], user: i64, hint: &str) -> SessionId {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
-    mac.update(b"exetrouter-model-guard-v1\0");
+    mac.update(b"exetrouter-session-v1\0");
     mac.update(&user.to_be_bytes());
     mac.update(hint.as_bytes());
     mac.finalize().into_bytes().into()
@@ -276,8 +277,9 @@ impl Session {
                 self.signal.cancel();
                 db.call(move |conn| {
                     conn.execute(
-                        "INSERT OR IGNORE INTO terminated_sessions(digest,terminated_at) VALUES(?1,unixepoch())",
-                        [id],
+                        "INSERT INTO terminated_sessions(digest,reason,terminated_at) VALUES(?1,?2,unixepoch())
+                         ON CONFLICT(digest) DO NOTHING",
+                        rusqlite::params![id, MODEL_FALLBACK_DETECTED],
                     )?;
                     Ok(())
                 })
@@ -710,13 +712,13 @@ mod tests {
         );
         assert_eq!(
             db.call(move |conn| Ok(conn.query_row(
-                "SELECT count(*) FROM terminated_sessions WHERE digest=?1",
+                "SELECT reason FROM terminated_sessions WHERE digest=?1",
                 [id],
-                |r| r.get::<_, usize>(0)
+                |r| r.get::<_, String>(0)
             )?))
             .await
             .unwrap(),
-            1
+            "model_fallback_detected"
         );
     }
 }

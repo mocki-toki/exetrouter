@@ -115,8 +115,9 @@ hints, in that order.
 Do not share hints between conversations. A socket retains its binding across
 incremental frames. Missing identity returns `model_guard_session_required`.
 Identities are client supplied: a new ID starts a new session. The database
-stores only a keyed digest of the user and conversation ID plus termination
-time. All guarded tokens of that user share the denial for that conversation,
+stores a keyed digest of the user and conversation ID, a machine-readable
+reason (`model_fallback_detected`) and the termination time. The first reason
+and timestamp are retained. All guarded tokens of that user share the denial,
 including rotated credentials. Turning verification off bypasses enforcement
 without deleting the record. Other conversations and users are independent.
 
