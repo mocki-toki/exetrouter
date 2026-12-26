@@ -316,7 +316,7 @@ mod tests {
                 .unwrap(),
             (SNAPSHOT_BUCKETS + 32) * 2
         );
-        conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
+        conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN model_guard; ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();
         crate::init(&conn).unwrap();
         assert_eq!(snapshot(&conn, 1, at).unwrap().points.len(), 2016);

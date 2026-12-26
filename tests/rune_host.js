@@ -517,7 +517,7 @@ services.Process = {
                 value.status = "revoked";
             } else if (request.input.action === "token_model_guard") {
                 assert(request.input.confirmed && request.input.id === fixtures.token[0].id);
-                fixtures.token[0].model_guard = request.input.enabled;
+                fixtures.token[0].model_guard = request.input.enabled ?? null;
             } else if (request.input.action === "token_fast_mode") {
                 let input = request.input;
                 assert(input.confirmed === true && input.id === fixtures.token[0].id);

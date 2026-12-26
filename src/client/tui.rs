@@ -340,7 +340,7 @@ enum SearchKind {
 enum Modal {
     ModelGuard {
         id: String,
-        enabled: bool,
+        enabled: Option<bool>,
     },
     Usage {
         scroll: u16,
@@ -828,8 +828,12 @@ fn token_lines(state: &State, _width: u16) -> Vec<Line<'static>> {
             )),
             Span::styled(format!(" {status} "), Style::default().fg(fg).bg(bg)),
         ];
-        if token["model_guard"] == true {
-            header.push(Span::raw(" Model guard: On "));
+        if let Some(on) = token["model_guard"].as_bool() {
+            header.push(Span::raw(if on {
+                " Model guard: On "
+            } else {
+                " Model guard: Off "
+            }));
         }
         if let Some(allow) = token["fast_mode"].as_bool() {
             header.push(Span::raw(" "));
@@ -1083,19 +1087,8 @@ fn action_menu(state: &State, _connection: &Connection) -> (String, Vec<(String,
                         ),
                     );
                     entries.insert(4, ("Fast mode".into(), KeyCode::Char('f')));
-                    if token["model_guard"].is_boolean() {
-                        entries.insert(
-                            5,
-                            (
-                                if token["model_guard"] == true {
-                                    "Disable model guard"
-                                } else {
-                                    "Enable model guard"
-                                }
-                                .into(),
-                                KeyCode::Char('g'),
-                            ),
-                        );
+                    if token.get("model_guard").is_some() {
+                        entries.insert(5, ("Model guard".into(), KeyCode::Char('g')));
                     }
                 }
             }
@@ -1667,7 +1660,7 @@ fn render_hits(
         hits.clear();
         let (title,text) = match modal {
             Modal::Usage { .. } => ("Usage breakdown", usage_breakdown(state)),
-            Modal::ModelGuard{id,enabled} => ("Change token policy",format!("Token: {id}\n{}",if *enabled {"Enable model guard? Checks consume quota. Unverified requests are blocked; downgrades terminate sessions."} else {"Disable model guard?"})),
+            Modal::ModelGuard{id,enabled} => ("Change token policy",format!("Token: {id}\nModel guard: {}\nWhen enabled, checks consume quota. Unverified requests are blocked; downgrades terminate sessions. Confirm this change?",match enabled {Some(true)=>"On",Some(false)=>"Off",None=>"inherit server default"})),
             Modal::TokenPolicy { id, enabled, fast } => ("Change token policy", format!("Token: {id}\n{}\nThe existing secret is unchanged. Confirm this change?", if let Some(enabled)=enabled { if *enabled {"Enable token"} else {"Disable token"} } else { match fast {Some(Some(true))=>"Fast: Allow",Some(Some(false))=>"Fast: Block",_=>"Fast: inherit server default"} })),
             Modal::Search { kind, input } => match kind {
                 SearchKind::Models => ("Search models", format!("{}\n\nNames, IDs and capabilities", input.value)),
@@ -3359,8 +3352,13 @@ pub(super) async fn run(original: &Session, config_path: &std::path::Path) -> Re
                     }
                 }
                 KeyCode::Char('g') if state.tab == TOKENS => {
-                    if let Some(row)=selected_token(&state).filter(|row|token_policy_available(row)) {
-                        if let (Some(id),Some(on))=(row["id"].as_str(),row["model_guard"].as_bool()){state.modal=Some(Modal::ModelGuard{id:id.into(),enabled:!on});}
+                    if selected_token(&state).is_some_and(|row|token_policy_available(row) && row.get("model_guard").is_some()) {
+                        state.modal=Some(Modal::Actions{title:"Model guard".into(),entries:vec![("Default".into(),KeyCode::Char('I')),("On".into(),KeyCode::Char('Y')),("Off".into(),KeyCode::Char('N'))],selected:0});
+                    }
+                }
+                KeyCode::Char(c @ ('I'|'Y'|'N')) if state.tab == TOKENS => {
+                    if let Some(id)=selected_token(&state).filter(|row|token_policy_available(row) && row.get("model_guard").is_some()).and_then(|row|row["id"].as_str()) {
+                        state.modal=Some(Modal::ModelGuard{id:id.into(),enabled:match c {'Y'=>Some(true),'N'=>Some(false),_=>None}});
                     }
                 }
                 KeyCode::Char('f') if state.tab == TOKENS => {

@@ -324,7 +324,7 @@ fn desktop_clipboard_unavailable_refuses_issuance_before_any_remote_request() {
 #[test]
 fn cli_model_guard_changes_only_named_token_and_rejects_bad_modes() {
     let client = Client::configured();
-    for mode in ["on", "off"] {
+    for mode in ["on", "off", "inherit"] {
         assert!(client
             .run(&["token", "model-guard", "tok_test", mode])
             .status
@@ -340,9 +340,9 @@ fn cli_model_guard_changes_only_named_token_and_rejects_bad_modes() {
         .filter(|s| s.contains("token_model_guard"))
         .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(changes.len(), 2);
-    for (change, on) in changes.iter().zip([true, false]) {
-        assert_eq!(change["enabled"], on);
+    assert_eq!(changes.len(), 3);
+    for (change, on) in changes.iter().zip([Some(true), Some(false), None]) {
+        assert_eq!(change["enabled"], serde_json::json!(on));
         assert_eq!(change["id"], "tok_test");
     }
     assert!(!client.dir.path().join("clipboard").exists());
@@ -1022,7 +1022,9 @@ fn dashboard_token_enable_and_fast_changes_require_confirmation_without_issuing_
     for (shortcut, action) in [
         (b"d".as_slice(), "token_set_enabled"),
         (b"fB".as_slice(), "token_fast_mode"),
-        (b"g".as_slice(), "token_model_guard"),
+        (b"gY".as_slice(), "token_model_guard"),
+        (b"gN".as_slice(), "token_model_guard"),
+        (b"gI".as_slice(), "token_model_guard"),
     ] {
         let client = Client::configured();
         let mut dashboard = Dashboard::start(client.command());

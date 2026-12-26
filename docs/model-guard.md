@@ -1,21 +1,29 @@
 # Model guard
 
-Verification is **off by default** for existing and new tokens. In the Tokens tab
-of `exr` or the OpenCode Rune dashboard, select a token and choose Enable or
-Disable model guard. Use matching server, CLI and plugin builds. Alternatively:
+Existing and new tokens inherit the server setting, **off by default**. In the
+Tokens tab of `exr` or the OpenCode Rune dashboard, choose **Model guard →
+Default / On / Off**. Default clears the override. Use matching server, CLI and
+plugin builds. Alternatively:
 
 ```sh
 exr token model-guard TOKEN_ID on
 exr token show TOKEN_ID
 exr token model-guard TOKEN_ID off
+exr token model-guard TOKEN_ID inherit
 ```
 
-Rotation preserves the policy and session lineage. The server checks policy
+Rotation copies the override. The server checks policy
 on each request, including the next frame of an open WebSocket. Enabling this
 costs upstream quota, including billable usage on Platform. A cold request
 waits for verification; allow time for three model calls. No idle probes run.
 
 ## Server configuration
+
+Set `"model_guard_default": true` in the saved configuration to enable verification
+for inheriting tokens. `exrd serve --model-guard-default true|false` overrides
+the saved default. Standalone defaults to off. Explicit token overrides take
+precedence in both modes. `exr token show TOKEN_ID --json` reports the override
+as `model_guard` (`true`, `false` or `null` for inherit).
 
 The optional `model_guard` map in the saved `exrd` JSON configuration replaces
 the following defaults. Each key is both the requested model ID and its expected
@@ -25,6 +33,7 @@ server after changing the map. Standalone uses the defaults.
 
 ```json
 {
+  "model_guard_default": false,
   "model_guard": {
     "gpt-6.3-astra": {
       "downgrades": ["gpt-5.6-luna", "gpt-6-luna"]
@@ -103,20 +112,26 @@ hints, in that order.
 Do not share hints between conversations. A socket retains its binding across
 incremental frames. Missing identity returns `model_guard_session_required`.
 Identities are client supplied: a new ID starts a new session. The database
-stores only a keyed digest scoped to user and token lineage plus termination
-time, not conversation content. Other tokens and sessions are independent.
+stores only a keyed digest of the user and conversation ID plus termination
+time. All guarded tokens of that user share the denial for that conversation,
+including rotated credentials. Turning verification off bypasses enforcement
+without deleting the record. Other conversations and users are independent.
 
 ## Schema 23 and rollback
 
 Stop writers, take and verify a private snapshot with the old binary and
 retain the original binaries, keys and configuration. Upgrade all writers
-together. Migration 023 adds two tables without rewriting tokens. Verify
+together. Migration 023 adds nullable `access_tokens.model_guard` and the
+`terminated_sessions` table. Existing tokens inherit the server setting. Verify
 `PRAGMA user_version` (23), integrity and foreign keys before reopening traffic.
 For rollback before accepting writes, restore the verified pre-upgrade snapshot
 and matching binaries and configuration. After new writes, do not restore a
-stale snapshot: stop writers and review a schema downgrade offline. A schema
-22 binary ignores both additive tables and cannot enforce guard policy; keep
-guarded tokens out of service. Remove the new config entry before reverting.
+stale snapshot: stop writers and review a schema downgrade offline. Back up
+schema 23 and record the token overrides before dropping the `model_guard`
+column. Retain `terminated_sessions` for re-upgrade. Verify integrity and foreign
+keys before setting `user_version=22`. Remove both configuration entries.
+Schema 22 cannot enforce guard policy; keep affected tokens out of service.
+Reapply overrides on re-upgrade before reopening traffic.
 
 ## Optional offline integration test
 

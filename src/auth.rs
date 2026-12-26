@@ -191,7 +191,7 @@ pub fn create_token(
             last_used_at: None,
             revoked_at: None,
             fast_mode: None,
-            model_guard: false,
+            model_guard: None,
             disabled: false,
         },
         secret,
@@ -200,7 +200,7 @@ pub fn create_token(
 
 pub fn token_info(conn: &Connection, user_id: i64, id: &str) -> Result<Option<TokenInfo>> {
     Ok(conn.query_row(
-        "SELECT id,user_id,name,created_at,expires_at,last_used_at,revoked_at,fast_mode,disabled,coalesce((SELECT enabled FROM token_model_guard WHERE token_id=id),0) FROM access_tokens WHERE id=?1 AND user_id=?2",
+        "SELECT id,user_id,name,created_at,expires_at,last_used_at,revoked_at,fast_mode,disabled,model_guard FROM access_tokens WHERE id=?1 AND user_id=?2",
         params![id, user_id],
         |r| Ok(TokenInfo { id: r.get(0)?, user_id: r.get(1)?, name: r.get(2)?, created_at: r.get(3)?, expires_at: r.get(4)?, last_used_at: r.get(5)?, revoked_at: r.get(6)?, fast_mode: r.get(7)?, disabled: r.get(8)?, model_guard:r.get(9)? }),
     ).optional()?)
@@ -248,12 +248,13 @@ fn rotate_at(
     }
     let issued = create_token(&tx, key, user_id, &old.name, 90)?;
     tx.execute(
-        "UPDATE access_tokens SET fast_mode=?1,disabled=?2 WHERE id=?3",
-        params![old.fast_mode, old.disabled, issued.token.id],
-    )?;
-    tx.execute(
-        "INSERT INTO token_model_guard(token_id,enabled,lineage) SELECT ?1,enabled,lineage FROM token_model_guard WHERE token_id=?2",
-        params![issued.token.id, id],
+        "UPDATE access_tokens SET fast_mode=?1,disabled=?2,model_guard=?3 WHERE id=?4",
+        params![
+            old.fast_mode,
+            old.disabled,
+            old.model_guard,
+            issued.token.id
+        ],
     )?;
     tx.execute(
         "UPDATE access_tokens SET revoked_at=?1 WHERE id=?2 AND user_id=?3",
@@ -375,10 +376,10 @@ mod tests {
         let first = create_token(&db, &[1; 32], alice, "guarded", 90)
             .unwrap()
             .token;
-        assert!(!first.model_guard);
+        assert_eq!(first.model_guard, None);
         let change = crate::ControlRequest::TokenModelGuard {
             id: first.id.clone(),
-            enabled: true,
+            enabled: Some(true),
         };
         assert!(crate::control(&mut db, &[1; 32], bob, change.clone()).is_err());
         crate::control(&mut db, &[1; 32], alice, change).unwrap();
@@ -388,15 +389,26 @@ mod tests {
         let last = rotate_token(&mut db, &[1; 32], alice, &next.id)
             .unwrap()
             .token;
-        assert!(last.model_guard);
-        let lineage: String = db
-            .query_row(
-                "SELECT lineage FROM token_model_guard WHERE token_id=?1",
-                [last.id],
-                |r| r.get(0),
+        assert_eq!(last.model_guard, Some(true));
+        for enabled in [Some(false), None] {
+            crate::control(
+                &mut db,
+                &[1; 32],
+                alice,
+                crate::ControlRequest::TokenModelGuard {
+                    id: last.id.clone(),
+                    enabled,
+                },
             )
             .unwrap();
-        assert_eq!(lineage, first.id);
+            assert_eq!(
+                token_info(&db, alice, &last.id)
+                    .unwrap()
+                    .unwrap()
+                    .model_guard,
+                enabled
+            );
+        }
     }
     #[test]
     fn fast_override_is_scoped_inherited_and_preserved_on_rotation() {

@@ -187,6 +187,43 @@ mod tests {
     }
 
     #[test]
+    fn model_guard_migration_preserves_tokens_and_retained_terminations() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..22] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 22).unwrap();
+        let user = create_user(&conn, "alice").unwrap();
+        let issued = create_token(&conn, &[1; 32], user, "fixture", 90).unwrap();
+        init(&conn).unwrap();
+        assert_eq!(
+            crate::token_info(&conn, user, &issued.token.id)
+                .unwrap()
+                .unwrap()
+                .model_guard,
+            None
+        );
+        conn.execute_batch(
+            "INSERT INTO terminated_sessions(digest,terminated_at) VALUES(zeroblob(32),123);
+            ALTER TABLE access_tokens DROP COLUMN model_guard; PRAGMA user_version=22;",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        assert!(authenticate(&conn, &[1; 32], &issued.secret)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            conn.query_row(
+                "SELECT terminated_at FROM terminated_sessions WHERE digest=zeroblob(32)",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            123
+        );
+    }
+
+    #[test]
     fn routing_resources_migration_preserves_legacy_policy_and_explicit_selection_on_reupgrade() {
         use crate::platform::{apply_legacy_fallback, Policy, Resources};
         for legacy_fallback in [false, true] {
@@ -205,6 +242,8 @@ mod tests {
             assert!(inherited.codex() && inherited.platform());
             assert_eq!(inherited.shared_platform(), legacy_fallback);
             Resources::Platform.set(&conn).unwrap();
+            conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN model_guard;")
+                .unwrap();
             conn.pragma_update(None, "user_version", 20).unwrap();
             init(&conn).unwrap();
             apply_legacy_fallback(&conn, !legacy_fallback).unwrap();
@@ -383,7 +422,7 @@ mod tests {
         .unwrap();
         // The reviewed offline rollback retains additive tables, then migration
         // 013 can run again without losing backend ownership or cooldown.
-        conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
+        conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN model_guard; ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
         conn.pragma_update(None, "user_version", 12).unwrap();
         init(&conn).unwrap();
         assert!(authenticate(&conn, &[1; 32], &token.secret)
@@ -444,7 +483,7 @@ mod tests {
         assert_eq!(state, ("1234".into(), 7, 2000, "upstream_reset".into(), 0));
         let tx = conn.transaction().unwrap();
         tx.execute_batch(
-            "DROP TABLE account_routing_metadata; DROP TABLE automatic_reset_attempts; ALTER TABLE oauth_accounts DROP COLUMN cooldown_order; ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled; PRAGMA user_version=10;",
+            "DROP TABLE account_routing_metadata; DROP TABLE automatic_reset_attempts; ALTER TABLE oauth_accounts DROP COLUMN cooldown_order; ALTER TABLE access_tokens DROP COLUMN model_guard; ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled; PRAGMA user_version=10;",
         )
         .unwrap();
         tx.commit().unwrap();
@@ -472,7 +511,7 @@ mod tests {
         init(&conn).unwrap();
         conn.execute("INSERT INTO automatic_reset_attempts(cycle_digest,credit_digest,account_id,attempted_at,quota_snapshot,status) VALUES(zeroblob(32),zeroblob(32),1,0,'[]','unknown')",[]).unwrap();
         // Reviewed rollback keeps the additive tables; re-upgrade must not erase the guard.
-        conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
+        conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN model_guard; ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
         conn.pragma_update(None, "user_version", 11).unwrap();
         init(&conn).unwrap();
         assert_eq!(

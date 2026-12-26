@@ -16,6 +16,15 @@ pub(super) fn safe(s: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
+fn guard_label(token: &Value) -> &'static str {
+    match token.get("model_guard") {
+        Some(Value::Bool(true)) => "on",
+        Some(Value::Bool(false)) => "off",
+        Some(Value::Null) => "inherit",
+        _ => "unavailable",
+    }
+}
+
 fn field(v: &Value, key: &str) -> String {
     match &v[key] {
         Value::String(s) => safe(s),
@@ -225,11 +234,11 @@ pub(super) fn response(kind: &str, v: &Value) -> String {
             format!("Available models\n\n{}\nExport metadata: exr models --json --format <codex-json|opencode-v1-json|opencode-v2-json>", table(&["MODEL","NAME","CONTEXT","CAPABILITIES","ROUTE"], &rows))
         }
         "tokens" => {
-            let rows = v.as_array().into_iter().flatten().map(|t| vec![field(t,"id"),field(t,"name"), token_status(t),token_dates(t),match t["fast_mode"].as_bool(){Some(true)=>"Fast: Allow".into(),Some(false)=>"Fast: Block".into(),None=>String::new()},field(t,"model_guard")]).collect::<Vec<_>>();
+            let rows = v.as_array().into_iter().flatten().map(|t| vec![field(t,"id"),field(t,"name"), token_status(t),token_dates(t),match t["fast_mode"].as_bool(){Some(true)=>"Fast: Allow".into(),Some(false)=>"Fast: Block".into(),None=>String::new()},guard_label(t).into()]).collect::<Vec<_>>();
             format!("Your API tokens\n\n{}",table(&["ID","NAME","STATUS","DATES","FAST OVERRIDE","MODEL GUARD"], &rows))
         }
-        "token" => format!("Token       {}\nName        {}\nStatus      {}\nModel guard {}\n{}{}\n",field(v,"id"),field(v,"name"),token_status(v),field(v,"model_guard"),match v["fast_mode"].as_bool() {Some(true)=>"Fast: Allow\n",Some(false)=>"Fast: Block\n",None=>""},token_dates(v)),
-        "model_guard" => format!("Token model guard: {}.\n",if v["model_guard"]==true {"on"} else {"off"}),
+        "token" => format!("Token       {}\nName        {}\nStatus      {}\nModel guard {}\n{}{}\n",field(v,"id"),field(v,"name"),token_status(v),guard_label(v),match v["fast_mode"].as_bool() {Some(true)=>"Fast: Allow\n",Some(false)=>"Fast: Block\n",None=>""},token_dates(v)),
+        "model_guard" => format!("Token model guard: {}.\n",guard_label(v)),
         "revoke" => if v["revoked"].as_bool()==Some(true) { "Token revoked.\n".into() } else { "Token was already revoked or does not exist.\n".into() },
         "fast_mode" => format!("Token Fast mode: {}.\n", match v["fast_mode"].as_bool() {Some(true)=>"on",Some(false)=>"off",None=>"inherit"}),
         "token_enabled" => format!("Token {}.\n",if v["enabled"]==true {"enabled"} else {"disabled"}),

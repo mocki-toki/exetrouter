@@ -152,6 +152,7 @@ impl Session {
             generations_per_user: 8,
             websockets_per_user: 8,
             fast_mode: false,
+            model_guard_default: false,
             model_guard: Default::default(),
         };
         let serve_db = db.clone();
@@ -233,6 +234,7 @@ impl Session {
             generations_per_user: 8,
             websockets_per_user: 8,
             fast_mode: false,
+            model_guard_default: false,
             model_guard: Default::default(),
         };
         self.server = tokio::spawn(server::serve(

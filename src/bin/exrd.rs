@@ -84,6 +84,9 @@ enum Command {
         /// Allow client-requested Fast mode by default (tokens may override).
         #[arg(long, action = clap::ArgAction::Set)]
         fast_mode: Option<bool>,
+        /// Verify models by default for tokens without an override.
+        #[arg(long, action = clap::ArgAction::Set)]
+        model_guard_default: Option<bool>,
         /// Set routing resources: codex, platform, or codex,platform.
         #[arg(long, value_enum, value_delimiter = ',', value_name = "RESOURCE")]
         routing_resources: Vec<exetrouter::platform::Resource>,
@@ -390,6 +393,7 @@ async fn run() -> Result<()> {
         listen,
         gateway_uid,
         fast_mode,
+        model_guard_default,
         routing_resources: _,
         platform_codex_fallback,
         allow_container_listen,
@@ -467,6 +471,7 @@ async fn run() -> Result<()> {
                 generations_per_user: usize::from(generations_per_user),
                 websockets_per_user: usize::from(websockets_per_user),
                 fast_mode: fast_mode.unwrap_or(false),
+                model_guard_default: model_guard_default.unwrap_or(saved.model_guard_default),
                 model_guard: saved.model_guard,
             },
             shutdown,

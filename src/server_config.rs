@@ -39,6 +39,8 @@ pub struct Config {
     #[serde(default)]
     pub fast_mode: bool,
     #[serde(default)]
+    pub model_guard_default: bool,
+    #[serde(default)]
     pub model_guard: ModelGuard,
     #[serde(default)]
     pub routing_resources: Option<crate::platform::Resources>,

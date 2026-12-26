@@ -233,6 +233,7 @@ impl Fixture {
             generations_per_user: limit,
             websockets_per_user: limit,
             fast_mode,
+            model_guard_default: false,
             model_guard: Default::default(),
         };
         let server = tokio::spawn(server::serve(serve_db, vec![1; 32], config, async {
@@ -293,6 +294,9 @@ impl Fixture {
             .unwrap()
     }
     async fn restart(&mut self) {
+        self.restart_with_guard(false).await;
+    }
+    async fn restart_with_guard(&mut self, model_guard_default: bool) {
         self.stop.take().unwrap().send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), &mut self.server)
             .await
@@ -321,6 +325,7 @@ impl Fixture {
             generations_per_user: 8,
             websockets_per_user: 8,
             fast_mode: false,
+            model_guard_default,
             model_guard: Default::default(),
         };
         self.server = tokio::spawn(server::serve(self.db.clone(), vec![1; 32], config, async {
@@ -1011,6 +1016,29 @@ async fn codex_responses_ignores_output_limit_through_a_stateless_tool_cycle() {
 }
 
 #[tokio::test]
+async fn model_guard_inherits_server_policy_and_can_override_it_off() {
+    let mut f = Fixture::start(false).await;
+    f.restart_with_guard(true).await;
+    assert_eq!(f.post(request()).await.status(), 403);
+    for (enabled, status) in [(Some(false), 200), (None, 403)] {
+        let id = f.token_id.clone();
+        f.db.call(move |conn| {
+            exetrouter::control(
+                conn,
+                &[1; 32],
+                1,
+                exetrouter::ControlRequest::TokenModelGuard { id, enabled },
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(f.post(request()).await.status(), status);
+    }
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    f.stop().await;
+}
+
+#[tokio::test]
 async fn model_guard_requires_identity_and_fails_closed_on_existing_ws() {
     let f = Fixture::start(false).await;
     let mut ws = f.ws().await;
@@ -1020,7 +1048,10 @@ async fn model_guard_requires_identity_and_fails_closed_on_existing_ws() {
             conn,
             &[1; 32],
             1,
-            exetrouter::ControlRequest::TokenModelGuard { id, enabled: true },
+            exetrouter::ControlRequest::TokenModelGuard {
+                id,
+                enabled: Some(true),
+            },
         )
     })
     .await
@@ -1062,7 +1093,10 @@ async fn model_guard_unavailable_or_invalid_samples_never_forward_user_input() {
             conn,
             &[1; 32],
             1,
-            exetrouter::ControlRequest::TokenModelGuard { id, enabled: true },
+            exetrouter::ControlRequest::TokenModelGuard {
+                id,
+                enabled: Some(true),
+            },
         )
     })
     .await
@@ -1107,7 +1141,10 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
             conn,
             &[1; 32],
             1,
-            exetrouter::ControlRequest::TokenModelGuard { id, enabled: true },
+            exetrouter::ControlRequest::TokenModelGuard {
+                id,
+                enabled: Some(true),
+            },
         )
     })
     .await
@@ -1183,7 +1220,13 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
     assert!(event.to_text().unwrap().contains("session_terminated"));
     assert_eq!(f.rows().await.len(), 10);
     assert_eq!(f.post(other).await.status(), 200);
-    f.restart().await;
+    // An independent credential inheriting the guard must see the same denial.
+    f.secret = f
+        .db
+        .call(|conn| Ok(exetrouter::create_token(conn, &[1; 32], 1, "second-device", 1)?.secret))
+        .await
+        .unwrap();
+    f.restart_with_guard(true).await;
     body["model"] = json!("another-model");
     assert_eq!(
         f.post(body).await.json::<Value>().await.unwrap()["error"]["code"],

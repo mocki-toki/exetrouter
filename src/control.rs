@@ -12,7 +12,7 @@ pub enum ControlRequest {
     TokenList,
     TokenModelGuard {
         id: String,
-        enabled: bool,
+        enabled: Option<bool>,
     },
     TokenRename {
         id: String,
@@ -85,7 +85,9 @@ pub fn control(
         )?)?,
         ControlRequest::TokenList => serde_json::to_value(list_tokens(conn, user_id)?)?,
         ControlRequest::TokenModelGuard { id, enabled } => {
-            if conn.execute("INSERT INTO token_model_guard(token_id,enabled,lineage) SELECT id,?1,id FROM access_tokens WHERE id=?2 AND user_id=?3 AND revoked_at IS NULL AND expires_at>?4 ON CONFLICT(token_id) DO UPDATE SET enabled=excluded.enabled",rusqlite::params![enabled,id,user_id,chrono::Utc::now().timestamp()])? != 1 {return Err("token not found or inactive".into());}
+            if conn.execute("UPDATE access_tokens SET model_guard=?1 WHERE id=?2 AND user_id=?3 AND revoked_at IS NULL AND expires_at>?4", rusqlite::params![enabled,id,user_id,chrono::Utc::now().timestamp()])? != 1 {
+                return Err("token not found or inactive".into());
+            }
             serde_json::json!({"updated":true,"model_guard":enabled})
         }
         ControlRequest::TokenRename { id, name } => {

@@ -44,7 +44,7 @@ enum Action {
     },
     TokenModelGuard {
         id: String,
-        enabled: bool,
+        enabled: Option<bool>,
         confirmed: bool,
     },
     TokenFastMode {

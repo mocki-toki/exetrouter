@@ -51,6 +51,7 @@ pub struct ServeConfig {
     pub generations_per_user: usize,
     pub websockets_per_user: usize,
     pub fast_mode: bool,
+    pub model_guard_default: bool,
     pub model_guard: crate::server_config::ModelGuard,
 }
 
@@ -77,6 +78,7 @@ struct AppState {
     generation_slots: limits::Slots,
     websocket_slots: limits::Slots,
     fast_mode: bool,
+    model_guard_default: bool,
     upstream: Option<Arc<crate::upstream::Upstream>>,
     jobs: TaskTracker,
     stopped: watch::Receiver<bool>,
@@ -198,6 +200,7 @@ pub async fn serve(
         ),
         websocket_slots: limits::Slots::new(config.websockets_per_user),
         fast_mode: config.fast_mode,
+        model_guard_default: config.model_guard_default,
         upstream: config.upstream,
         jobs: jobs.clone(),
         stopped: stopped.clone(),
@@ -308,6 +311,7 @@ pub(crate) async fn local_api(
         generation_slots: limits::Slots::new(DEFAULT_PER_USER_LIMIT),
         websocket_slots: limits::Slots::new(DEFAULT_PER_USER_LIMIT),
         fast_mode: false,
+        model_guard_default: false,
         upstream: Some(upstream.clone()),
         jobs: jobs.clone(),
         stopped: stopped.clone(),
@@ -641,11 +645,10 @@ async fn authorize(
                     | "/v1/alpha/search"
                     | "/v1/embeddings"
             ) {
-                let id = token_id.clone();
-                match state.db.call(move|conn|Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM token_model_guard WHERE token_id=?1 AND enabled=1)",[id],|row|row.get::<_,bool>(0))?)).await {
-                    Ok(false)=>{},
-                    Ok(true)=>return transport::guard::Failure::Unsupported.response(),
-                    Err(_)=>return transport::guard::Failure::Unknown.response(),
+                match transport::guard::enabled(&state, user_id, &token_id).await {
+                    Ok(false) => {}
+                    Ok(true) => return transport::guard::Failure::Unsupported.response(),
+                    Err(_) => return transport::guard::Failure::Unknown.response(),
                 }
             }
             let cache_hint = [
@@ -941,6 +944,7 @@ mod tests {
             generation_slots: limits::Slots::new(1),
             websocket_slots: limits::Slots::new(1),
             fast_mode: false,
+            model_guard_default: false,
             upstream: None,
             jobs: TaskTracker::new(),
             stopped: watch::channel(false).1,

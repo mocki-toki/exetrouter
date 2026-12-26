@@ -12,10 +12,14 @@ function promptFor(input, name) {
             ];
         case "token_rename":
             return ["Rename token", "Change the encrypted label without changing its secret.", "Save name"];
-        case "token_model_guard":
-            return input.enabled
-                ? ["Enable model guard?", `${name}: checks consume quota. Unverified requests are blocked; downgrades terminate sessions.`, "Enable"]
-                : ["Disable model guard?", `${name}: stop checking model identity.`, "Disable"];
+        case "token_model_guard": {
+            const mode = input.enabled == null ? "inherit server default" : input.enabled ? "on" : "off";
+            return [
+                "Change model guard?",
+                `${name}: ${mode}. When enabled, checks consume quota. Unverified requests are blocked; downgrades terminate sessions.`,
+                "Save",
+            ];
+        }
         case "token_fast_mode": {
             const mode = input.enabled == null ? "default" : input.enabled ? "allow" : "block";
             return [

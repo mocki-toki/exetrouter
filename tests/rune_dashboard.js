@@ -1358,14 +1358,15 @@ async function checkFastMode(previous, choice, enabled, current) {
 await checkFastMode(null, "fast-allow", true, "Fast: Allow");
 await checkFastMode("Fast: Allow", "fast-block", false, "Fast: Block");
 await checkFastMode("Fast: Block", "fast-default", null, null);
-fixtures.token[0].model_guard = false;
+fixtures.token[0].model_guard = null;
 await click("Refresh router snapshot");
-for (const enabled of [true, false]) {
-    await tokenMenu("guard");
-    await click(enabled ? "Enable" : "Disable");
+for (const [choice, enabled] of [["guard-on", true], ["guard-off", false], ["guard-default", undefined]]) {
+    await tokenMenu(choice);
+    await click("Save");
     const change = mutations[mutations.length - 1];
     assert(change.action === "token_model_guard" && change.enabled === enabled);
-    assert(!!find(listRows(render())[0], "Model guard: On") === enabled);
+    assert(!!find(listRows(render())[0], "Model guard: On") === (enabled === true));
+    assert(!!find(listRows(render())[0], "Model guard: Off") === (enabled === false));
 }
 async function checkTokenChange(actionId, expected, oldRow, newRow) {
     let start = mutations.length;

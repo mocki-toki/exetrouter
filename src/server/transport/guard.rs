@@ -160,12 +160,26 @@ impl Failure {
     }
 }
 
-fn digest(key: &[u8], user: i64, lineage: &str, hint: &str) -> SessionId {
+pub(in crate::server) async fn enabled(state: &AppState, user: i64, token: &str) -> Result<bool> {
+    let token = token.to_owned();
+    let default = state.model_guard_default;
+    state
+        .db
+        .call(move |conn| {
+            Ok(conn.query_row(
+                "SELECT coalesce(model_guard,?3) FROM access_tokens WHERE user_id=?1 AND id=?2
+             AND disabled=0 AND revoked_at IS NULL AND expires_at>unixepoch()",
+                rusqlite::params![user, token, default],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+}
+
+fn digest(key: &[u8], user: i64, hint: &str) -> SessionId {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
     mac.update(b"exetrouter-model-guard-v1\0");
     mac.update(&user.to_be_bytes());
-    mac.update(lineage.as_bytes());
-    mac.update(&[0]);
     mac.update(hint.as_bytes());
     mac.finalize().into_bytes().into()
 }
@@ -185,17 +199,13 @@ impl Session {
         model: &str,
         previous: Option<&Self>,
     ) -> std::result::Result<Self, Failure> {
-        let (user, token) = (identity.user_id, identity.token_id.clone());
-        let lineage:Option<String>=state.db.call(move |conn| {
-            Ok(conn.query_row(
-                "SELECT g.lineage FROM access_tokens t LEFT JOIN token_model_guard g ON g.token_id=t.id AND g.enabled=1
-                 WHERE t.user_id=?1 AND t.id=?2 AND t.disabled=0 AND t.revoked_at IS NULL AND t.expires_at>unixepoch()",
-                rusqlite::params![user,token], |row| row.get(0),
-            )?)
-        }).await.map_err(|_| Failure::Unknown)?;
-        let Some(lineage) = lineage else {
+        let user = identity.user_id;
+        if !enabled(state, user, &identity.token_id)
+            .await
+            .map_err(|_| Failure::Unknown)?
+        {
             return Ok(Self::default());
-        };
+        }
         let hint = identity
             .guard_hint
             .as_deref()
@@ -215,7 +225,7 @@ impl Session {
             Some(h)
                 if !h.trim().is_empty() && h.len() <= 256 && !h.chars().any(char::is_control) =>
             {
-                digest(&state.key, user, &lineage, h)
+                digest(&state.key, user, h)
             }
             None => bound.ok_or(Failure::Missing)?,
             _ => return Err(Failure::Missing),
@@ -266,7 +276,7 @@ impl Session {
                 self.signal.cancel();
                 db.call(move |conn| {
                     conn.execute(
-                        "INSERT OR IGNORE INTO terminated_sessions VALUES(?1,unixepoch())",
+                        "INSERT OR IGNORE INTO terminated_sessions(digest,terminated_at) VALUES(?1,unixepoch())",
                         [id],
                     )?;
                     Ok(())
@@ -674,14 +684,14 @@ mod tests {
             .await
             .unwrap();
         let registry = Registry::default();
-        let id = digest(&[1; 32], 1, "lineage", "chat");
+        let id = digest(&[1; 32], 1, "chat");
         let session = Session {
             id: Some(id),
             signal: registry.signal(id),
             observed: None,
         };
         let sibling = registry.signal(id);
-        let other = registry.signal(digest(&[1; 32], 1, "other", "chat"));
+        let other = registry.signal(digest(&[1; 32], 2, "chat"));
         assert_eq!(
             session.decide(&db, Verdict::Unknown).await,
             Err(Failure::Unknown)

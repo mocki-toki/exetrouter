@@ -52,7 +52,7 @@ pub struct TokenInfo {
     /// None inherits the global server policy.
     pub fast_mode: Option<bool>,
     #[serde(default)]
-    pub model_guard: bool,
+    pub model_guard: Option<bool>,
     pub disabled: bool,
 }
 

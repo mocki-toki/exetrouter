@@ -725,6 +725,7 @@ impl Api {
             generations_per_user: 8,
             websockets_per_user: 8,
             fast_mode: false,
+            model_guard_default: false,
             model_guard: Default::default(),
         };
         let (stop, stopped) = tokio::sync::oneshot::channel();
