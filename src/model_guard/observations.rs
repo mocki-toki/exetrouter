@@ -311,9 +311,6 @@ mod tests {
                 model: "target".into(),
                 resource: 1,
                 generation: 0,
-                tier: None,
-                effort: None,
-                lite: false,
             },
             ModelGuard::default(),
         )

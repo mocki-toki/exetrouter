@@ -84,12 +84,14 @@ and are attributed to the token that initiated the shared check.
 
 New guarded HTTP and WebSocket conversations requesting the same model share
 a pool affinity hint across reasoning efforts, service tiers and Lite settings.
-Verification and quarantine still distinguish those settings. This favors
+Verification and quarantine also span those settings. This favors
 one account within the eligible economic tier without sharing prompt caches,
 changing pinned ownership or overriding normal capacity and failover rules.
 
 On first use or the next guarded request after expiry, the router starts one
-background round for the chosen resource, credential generation and profile.
+background round per resource, credential generation and model. The account
+probe uses the triggering request’s effort, tier and Lite settings; routing
+differences specific to another setting may therefore go undetected.
 It sends three independent synthetic challenges with fresh session, thread and
 cache identities. They use their own generation slots, no conversation history,
 no tools or continuation state and `store: false`. Other guarded requests can
@@ -108,14 +110,14 @@ reasons, use cases or raw headers are stored.
 
 A calibrated triple needs at least 95% confidence for the expected fingerprint
 or 99% for a configured downgrade. Missing detector files block admission.
-Inconclusive routine checks block further use of that profile for 30 seconds;
+Inconclusive routine checks block further use of that model on the resource for 30 seconds;
 the next request can trigger another round. Stale results after credential
 changes, replacement probes or expired worker leases cannot authorize traffic
 or terminate a conversation.
 
 ## Quarantine and session investigation
 
-A confirmed **account** downgrade quarantines just that resource and profile.
+A confirmed **account** downgrade quarantines that model on the affected resource.
 New guarded sessions avoid it. Pinned requests cannot bypass context ownership.
 The router records pending investigations for active guarded conversations and
 those admitted during the check, including the triggering conversation if its
@@ -123,8 +125,8 @@ request has already finished. Additional turns on the affected route are blocked
 while a session is under investigation. Already running streams can continue
 until a session downgrade is confirmed.
 
-Each investigation repeats the triple with the conversation's scoped upstream
-session headers, fresh thread and prompt cache keys and no customer context.
+Each investigation repeats the triple with the conversation's own effort, tier,
+Lite setting and scoped upstream session headers, fresh thread and prompt cache keys and no customer context.
 The upstream session header is distinct from the router's termination digest.
 
 - Verified sessions can continue on that route until their verification expires.

@@ -13,9 +13,6 @@ pub(crate) struct Route {
     pub model: String,
     pub resource: i64,
     pub generation: i64,
-    pub tier: Option<String>,
-    pub effort: Option<String>,
-    pub lite: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

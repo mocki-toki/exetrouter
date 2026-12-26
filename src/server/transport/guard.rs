@@ -22,13 +22,14 @@ pub(in crate::server) struct Registry {
     routes: Mutex<HashMap<Route, Flight>>,
 }
 
-impl Route {
-    fn new(
-        identity: &Identity,
-        payload: &Value,
-        resource: i64,
-        generation: i64,
-    ) -> std::result::Result<Self, Failure> {
+// Probe inputs belong to the triggering request, not the shared route key.
+struct ProbeOptions {
+    tier: Option<String>,
+    effort: Option<String>,
+    lite: bool,
+}
+impl ProbeOptions {
+    fn new(identity: &Identity, payload: &Value) -> std::result::Result<Self, Failure> {
         let option = |value: &Value| match value {
             Value::Null => Ok(None),
             Value::String(s)
@@ -39,30 +40,25 @@ impl Route {
             _ => Err(Failure::Unknown),
         };
         Ok(Self {
+            tier: option(&payload["service_tier"])?,
+            effort: option(&payload["reasoning"]["effort"])?,
+            lite: lite_mode(identity).map_err(|_| Failure::Unknown)?,
+        })
+    }
+}
+impl Route {
+    fn new(payload: &Value, resource: i64, generation: i64) -> std::result::Result<Self, Failure> {
+        Ok(Self {
             model: payload["model"]
                 .as_str()
                 .ok_or(Failure::Unknown)?
                 .to_owned(),
             resource,
             generation,
-            tier: option(&payload["service_tier"])?,
-            effort: option(&payload["reasoning"]["effort"])?,
-            lite: lite_mode(identity).map_err(|_| Failure::Unknown)?,
         })
     }
-    fn profile(&self, policy: &ModelGuard) -> std::result::Result<[u8; 32], Failure> {
-        let rule = policy.models.get(&self.model).ok_or(Failure::Unsupported)?;
-        // Change the version when changing detector data or classification thresholds.
-        let bytes = serde_json::to_vec(&(
-            "dubias-v1",
-            &self.model,
-            rule,
-            &self.tier,
-            &self.effort,
-            self.lite,
-        ))
-        .map_err(|_| Failure::Unknown)?;
-        Ok(Sha256::digest(bytes).into())
+    fn profile(&self) -> [u8; 32] {
+        Sha256::digest(self.model.as_bytes()).into()
     }
 }
 
@@ -325,10 +321,10 @@ async fn probe(
 ) -> Option<lmfpd::Output> {
     let upstream = state.upstream.as_ref()?;
     let mut body = json!({"model":route.model,"instructions":"","input":[{"role":"user","content":[{"type":"input_text","text":challenge.prompt}]}],"store":false,"stream":true});
-    if let Some(tier) = &route.tier {
+    if let Some(tier) = &member.options.tier {
         body["service_tier"] = json!(tier);
     }
-    if let Some(effort) = &route.effort {
+    if let Some(effort) = &member.options.effort {
         body["reasoning"] = json!({"effort":effort});
     }
     let random = RequestId::new();
@@ -356,7 +352,7 @@ async fn probe(
             )),
             crate::upstream::InferenceHeaders {
                 turn_state: None,
-                responses_lite: route.lite,
+                responses_lite: member.options.lite,
             },
         )
         .ok()?;

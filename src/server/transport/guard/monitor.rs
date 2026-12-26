@@ -14,6 +14,7 @@ pub(super) struct Watch {
 
 // Never retain a bearer, request body, raw cache key or upstream credential.
 pub(super) struct Member {
+    pub(super) options: ProbeOptions,
     pub(super) id: SessionId,
     pub(super) user: i64,
     pub(super) token: String,
@@ -36,9 +37,8 @@ impl Session {
         if !observations::available().await {
             return Err(Failure::Unknown);
         }
-        let mut route = Route::new(identity, payload, 0, 0)?;
-        let profile = route.profile(&state.guard.policy)?;
-        // Share scheduling by model, but keep verdicts and quarantine profile-specific.
+        let mut route = Route::new(payload, 0, 0)?;
+        let profile = route.profile();
         self.affinity = Some(format!("model-guard:{}", route.model));
         let routes = state
             .db
@@ -55,6 +55,7 @@ impl Session {
                     route.resource = selected.info.id;
                     route.generation = selected.info.generation;
                     let member = Arc::new(Member {
+                        options: ProbeOptions::new(identity, payload)?,
                         id,
                         user: identity.user_id,
                         token: identity.token_id.clone(),
@@ -78,9 +79,10 @@ impl Session {
         upstream_session: &str,
     ) -> std::result::Result<(), Failure> {
         let Some(id) = self.id else { return Ok(()) };
-        let route = Route::new(identity, payload, account.info.id, account.info.generation)?;
-        let profile = route.profile(&state.guard.policy)?;
+        let route = Route::new(payload, account.info.id, account.info.generation)?;
+        let profile = route.profile();
         let member = Arc::new(Member {
+            options: ProbeOptions::new(identity, payload)?,
             id,
             user: identity.user_id,
             token: identity.token_id.clone(),
