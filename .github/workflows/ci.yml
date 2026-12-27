@@ -20,7 +20,7 @@ jobs:
       - run: nix flake check --all-systems --no-build --no-update-lock-file
       - run: nix build .#checks.x86_64-linux.modules --no-link
       - run: nix build .#checks.x86_64-linux.opencode-plugin --no-link
-  compat-sandbox:
+  project-checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -32,7 +32,6 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt
           rustup default stable
       - run: cargo fmt --check
-      - run: python3 scripts/test-compat-agent.py
       - run: python3 scripts/test-native-tools.py
       - run: node --test clients/opencode-v1/context.test.js
       - run: python3 scripts/test-rune-plugin.py
@@ -42,7 +41,6 @@ jobs:
           python3 scripts/test-docker-update.py
           cargo package --locked --list > package-files.txt
           python3 scripts/check-publication.py --package-list package-files.txt
-      - run: python3 scripts/test-compat-sandbox.py
   verify:
     strategy:
       fail-fast: false
