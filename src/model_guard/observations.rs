@@ -47,16 +47,13 @@ fn spending(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Re
         |r| r.get(0),
     )?;
     // Unknown tiers keep the existing baseline probe budget, not an inferred quota.
-    let capacity = match policy.weekly_capacity_usd {
-        Some(capacity) => capacity,
-        None => {
-            policy.plus_weekly_capacity_usd
-                * crate::weekly_capacity::multiplier(conn, parent)?.unwrap_or(1.0)
-        }
+    let capacity_units = match policy.weekly_capacity_usd {
+        Some(legacy_usd) => legacy_usd / policy.plus_weekly_capacity_usd,
+        None => crate::weekly_capacity::multiplier(conn, parent)?.unwrap_or(1.0),
     };
     // Each synthetic prompt is short. Never apply the long-context rate to the
     // sum of an entire week's prompts. Prefer finalized Platform ledger prices.
-    let spent: f64 = conn.query_row(
+    let spent_usd: f64 = conn.query_row(
         "SELECT total(coalesce(c.usd_nanos,
         coalesce(e.input_tokens,200)*p.short_input + coalesce(e.output_tokens,1000)*p.short_output,
         40000000))/1000000000.0 FROM usage_events e
@@ -66,7 +63,7 @@ fn spending(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Re
         params![parent, start],
         |r| r.get(0),
     )?;
-    Ok((spent, capacity))
+    Ok((spent_usd / policy.plus_weekly_capacity_usd, capacity_units))
 }
 fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Result<bool> {
     let (spent, capacity) = spending(conn, parent, policy, now)?;
@@ -74,7 +71,8 @@ fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> 
     let reserved:i64=conn.query_row("SELECT (SELECT count(*) FROM model_guard_observations WHERE account_id=?1 AND checking_until>?2)
         +(SELECT count(*) FROM model_guard_sessions s JOIN model_guard_observations o USING(incident_id)
         WHERE o.account_id=?1 AND s.verdict='pending' AND s.expires_at>?2)",params![parent,now],|r|r.get(0))?;
-    Ok(spent + (reserved + 1) as f64 * 0.12 <= budget)
+    let reservation = (reserved + 1) as f64 * 0.12 / policy.plus_weekly_capacity_usd;
+    Ok(spent + reservation <= budget)
 }
 
 #[cfg(test)]
@@ -91,10 +89,10 @@ fn probe_capacity_uses_shared_multiplier_unless_fixed_budget_is_configured() -> 
         plus_weekly_capacity_usd: 80.0,
         ..Default::default()
     };
-    assert_eq!(spending(&conn, 1, &policy, 1)?.1, 1600.0);
-    assert_eq!(spending(&conn, 2, &policy, 1)?.1, 80.0);
+    assert_eq!(spending(&conn, 1, &policy, 1)?.1, 20.0);
+    assert_eq!(spending(&conn, 2, &policy, 1)?.1, 1.0);
     policy.weekly_capacity_usd = Some(125.0);
-    assert_eq!(spending(&conn, 1, &policy, 1)?.1, 125.0);
+    assert_eq!(spending(&conn, 1, &policy, 1)?.1, 125.0 / 80.0);
     Ok(())
 }
 

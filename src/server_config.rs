@@ -17,7 +17,10 @@ pub struct ModelGuard {
     pub verification_interval_seconds: u32,
     pub quarantine_seconds: u32,
     pub weekly_budget_percent: f64,
+    /// Deprecated fixed-dollar override. Kept for existing configurations.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub weekly_capacity_usd: Option<f64>,
+    /// Converts ledger prices to Plus-equivalent capacity units.
     pub plus_weekly_capacity_usd: f64,
     pub models: std::collections::BTreeMap<String, ModelRule>,
 }
