@@ -30,6 +30,39 @@ for (const label of [
 ]) {
     assert(find(render(), label), label);
 }
+function meterGrid(node) {
+    if (node.props?.cols && find(node, "5-hour")) return node;
+    for (const child of node.children || []) {
+        const grid = meterGrid(child);
+        if (grid) return grid;
+    }
+}
+function checkCenteredPercent(node, text, size) {
+    const [ring, overlay] = node.children;
+    assert(node.props.w === size && node.props.h === size && ring.props.size === size && ring.kind === "progressCircle");
+    assert(overlay.props.center && ["top", "bottom", "left", "right"].every((side) => overlay.props.pin[side] === 0));
+    const value = assert(find(overlay, text));
+    assert(value.props.noWrap && value.props.tabular && value.props.color === ring.props.progress);
+}
+for (const [width, columns] of [[330, 1], [407, 1], [408, 2], [480, 2], [600, 3], [720, 3]]) {
+    registrations.width = width;
+    const grid = assert(meterGrid(render()));
+    assert(grid.props.cols === columns && grid.children.length === 3);
+    for (const [label, remaining, tone] of [
+        ["5-hour", 13, "status-danger"],
+        ["Weekly", 34, "status-warning"],
+        ["Platform API", 98, "status-success"],
+    ]) {
+        const ring = assert(find(grid, `${label} quota remaining: ${remaining}%`));
+        assert(ring.kind === "progressCircle" && ring.props.percentage === remaining);
+        assert(ring.props.appearance === "compact" && ring.props.progress === tone);
+        const meter = assert(grid.children.find((child) => find(child, label)));
+        checkCenteredPercent(meter.children[0], `${remaining}%`, 36);
+        assert(!find(meter.children[1], `${remaining}%`) && !find(meter, "left"));
+    }
+}
+registrations.width = 520;
+console.log("PASS Rune Overview: native quota rings preserve percentages and colors across one to three columns");
 assert(
     registrations.ComposerPill.show({ sessionId: session.id, directory: session.directory }).label ===
         "5-hour 13% · Weekly 34%",
@@ -92,12 +125,35 @@ fixtures.doctor = doctor;
 const firstWindow = doctor.server.quota_accounts[0].quota.windows[0];
 const originalRemaining = firstWindow.remaining_percent;
 const originalBudget = platform.budget;
-platform.budget = { initial_usd_nanos: 200e9, remaining_usd_nanos: 90e9, stale: false, through_utc: 1798761600, reset_at: 1801440000 };
+const quotaFixture = doctor.server.quota_accounts[0].quota;
+quotaFixture.chatgpt_credits = { balance: 12.5, has_credits: true, unlimited: false, observed_at: NOW };
+firstWindow.remaining_percent = 100;
 await click("Refresh router snapshot");
-assert(pill(session).label === "Platform API 45%" && find(render(), "Est. $90 / $200"));
+assert(find(render(), "ChatGPT Credits: 12.5") && find(render(), "2 resets"));
+assert(find(render(), "5-hour quota remaining: 100%").props.percentage === 100);
+checkCenteredPercent(meterGrid(render()).children[0].children[0], "100%", 36);
+quotaFixture.chatgpt_credits.observed_at -= 60;
+firstWindow.remaining_percent = 16.2;
+await click("Refresh router snapshot");
+assert(find(render(), "ChatGPT Credits: 12.5 · historical"));
+assert(find(render(), "5-hour quota remaining: 16.2%").props.percentage === 16.2);
+checkCenteredPercent(meterGrid(render()).children[0].children[0], "16.2%", 36);
+delete quotaFixture.chatgpt_credits;
+firstWindow.remaining_percent = originalRemaining;
+console.log("PASS Rune Overview: ChatGPT credit balance is separate from percentages, reset inventory and API funds");
+platform.budget = { initial_usd_nanos: 200e9, remaining_usd_nanos: 32.46e9, stale: false, through_utc: 1798761600, reset_at: 1801440000 };
+await click("Refresh router snapshot");
+assert(pill(session).label === "Platform API 16%" && find(render(), "$32.46 / $200"));
+assert(find(render(), "Platform API quota remaining: 16%").props.percentage === 16.23);
+checkCenteredPercent(meterGrid(render()).children[2].children[0], "16%", 36);
+console.log("PASS Rune Overview: Platform rounds the displayed percentage only, preserving the arc and dollar amounts");
+platform.budget.remaining_usd_nanos = 90e9;
+await click("Refresh router snapshot");
+assert(pill(session).label === "Platform API 45%" && find(render(), "$90 / $200"));
 platform.budget.stale = true;
 await click("Refresh router snapshot");
-assert(pill(session).label === "Platform API 45% · delayed");
+assert(pill(session).label === "Platform API 45%" && pill(session).title.includes("historical costs"));
+assert(find(render(), "$90 / $200"));
 platform.budget.remaining_usd_nanos = null;
 await click("Refresh router snapshot");
 assert(pill(session).label === "Platform API Unknown");
@@ -107,6 +163,8 @@ firstWindow.remaining_percent = 0;
 platform.budget.remaining_usd_nanos = 0;
 await click("Refresh router snapshot");
 assert(find(render(), "5-hour quota remaining: 0%") && find(render(), "Platform API quota remaining: 0%"));
+assert(find(render(), "Platform API quota remaining: 0%").props.percentage === 0);
+checkCenteredPercent(meterGrid(render()).children[2].children[0], "0%", 36);
 assert(pill(session).label === "Platform API 0%");
 firstWindow.remaining_percent = originalRemaining;
 platform.budget.remaining_usd_nanos = platformRemaining;
@@ -137,7 +195,7 @@ function inspectHistory(key = "End") {
     inspector.props.onKey({ keyName: key });
     return assert(findKey(render(), "chart-tooltip"), "No inspection tooltip");
 }
-assert(find(inspectHistory(), "88% left"));
+assert(find(inspectHistory(), "88%"));
 assert(requests[requests.length - 1].includes("7d"), "Limit history must default to seven days");
 let historyWarning = "Could not load limit history. Check your exr profile and connection.";
 function checkHistoryCursor(expected) {
@@ -149,7 +207,7 @@ function checkHistoryCursor(expected) {
 historyUnavailable = true;
 await click("Previous limit history interval");
 checkHistoryCursor(historyEnd - 7 * 86400);
-assert(find(render(), historyWarning) && !find(render(), "88% left"));
+assert(find(render(), historyWarning) && !find(render(), "88%"));
 await click("Previous limit history interval");
 checkHistoryCursor(historyEnd - 14 * 86400);
 await click("Next limit history interval");
@@ -158,7 +216,7 @@ historyUnavailable = false;
 await click("Next limit history interval");
 checkHistoryCursor(null);
 assert(find(render(), "Next limit history interval").props.disabled && !find(render(), historyWarning));
-assert(find(inspectHistory(), "88% left"));
+assert(find(inspectHistory(), "88%"));
 console.log(
     "PASS Rune Overview: failed quota-history pages advance by seven days; Next returns to latest and clears the warning",
 );
@@ -195,22 +253,25 @@ console.log("PASS Rune Overview: subscription price, billing day, unknown fields
 let originalPlatform = accountFixture.platform;
 accountFixture.platform = {
     refresh_error: "fixture refresh detail",
-    budget: { initial_usd_nanos: 10e9, remaining_usd_nanos: 7.5e9, stale: true },
+    budget: { initial_usd_nanos: 10e9, remaining_usd_nanos: 7.47e9, stale: true },
     costs: { spent_usd_nanos: 9000000000 },
     key: { state: "expired" },
 };
 await reloadHistory();
-const platformHelp = "Organization costs through Unknown · resets Unknown";
+const platformHelp = "Historical estimate · costs through Unknown · resets Unknown";
 const historicalMeter = assert(find(registrations.Dialog.render(view), platformHelp));
-assert(historicalMeter.props.help === platformHelp && find(historicalMeter, "Delayed · $7.50 / $10"));
-assert(find(historicalMeter, "Platform API quota remaining: 75% · historical"));
+assert(historicalMeter.props.help === platformHelp && find(historicalMeter, "$7.47 / $10"));
+const delayedRing = assert(find(historicalMeter, "Platform API quota remaining: 75% · historical"));
+assert(delayedRing.props.progress === "text-muted");
+checkCenteredPercent(historicalMeter.children[0], "75%", 42);
 assert(!find(render(), "Platform refresh failed"));
 assert(!find(render(), "fixture refresh detail"));
 assert(!find(render(), "Organization costs: $9 · Through Unknown"));
 assert(!find(render(), "Key: expired · Expires Unknown"));
 accountFixture.platform.budget.remaining_usd_nanos = null;
 await reloadHistory();
-assert(find(render(), "Platform API quota remaining: Unknown · historical") && find(render(), "Delayed · — / $10"));
+assert(find(render(), "Platform API quota remaining: Unknown · historical") && find(render(), "— / $10"));
+assert(find(render(), "Platform API quota remaining: Unknown · historical").kind !== "progressCircle");
 accountFixture.platform = originalPlatform;
 await click("Refresh router snapshot");
 const refreshedMeter = registrations.Dialog.render(view);
@@ -344,8 +405,8 @@ console.log(
     "PASS Rune Overview: Priority distinguishes fresh, expired and aged routing; cooldown identifies its source",
 );
 await reloadHistory();
-let snapshotRow = "23% left",
-    fetchedRow = "88% left";
+let snapshotRow = "23%",
+    fetchedRow = "88%";
 assert(
     find(inspectHistory(), snapshotRow) && !find(render(), fetchedRow),
     "Newer snapshot must win at equal interval end",
@@ -374,7 +435,7 @@ fetchedHistory.platform_budget = {
     cycle_start: historyStart,
     initial_usd_nanos: cycleBudget.initial_usd_nanos,
     through_bucket: historyStart,
-    points: [{ hour: historyStart, remaining_percent: 60 }],
+    points: [{ hour: historyStart, remaining_percent: 59.7 }],
 };
 async function checkPlatformHistory(from, to, step, expectBalance) {
     [savedHistory.from_utc, savedHistory.to_utc, savedHistory.interval_seconds] = [from, to, step];
@@ -383,8 +444,8 @@ async function checkPlatformHistory(from, to, step, expectBalance) {
     inspector.props.onKey({ keyName: "Home" });
     if (from < historyStart) findKey(render(), "chart-inspector").props.onKey({ keyName: "ArrowRight" });
     const tooltip = assert(findKey(render(), "chart-tooltip"));
-    assert(find(tooltip, "23% left"), "Snapshot must win before testing Platform history");
-    assert(!!find(tooltip, "60% left") === expectBalance, `Unexpected Platform history at ${from}..${to} step ${step}`);
+    assert(find(tooltip, "23%"), "Snapshot must win before testing Platform history");
+    assert(!!find(tooltip, "60%") === expectBalance, `Unexpected Platform history at ${from}..${to} step ${step}`);
     assert(lastSvg.includes("#d2b47d") === expectBalance);
 }
 let historyTo = fetchedHistory.to_utc;

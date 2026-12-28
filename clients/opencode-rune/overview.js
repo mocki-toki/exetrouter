@@ -37,8 +37,8 @@ function indicator(state, observation, now) {
     const title = `ExetRouter · ${account.label} · last confirmed account used by this chat`;
     if (observation.resource === "platform") {
         const amount = cached || (account.platformRefreshFailed && !account.budget?.stale) ? null : platform(account).amount;
-        const delay = amount != null && account.budget?.stale ? " · delayed" : "";
-        return { label: `Platform API ${percent(amount, 0)}${delay}`, icon: "server", title: `${title} via Platform API` };
+        const note = amount != null && account.budget?.stale ? " · historical costs" : "";
+        return { label: `Platform API ${percent(amount, 0)}`, icon: "server", title: `${title} via Platform API${note}` };
     }
     const all = windows(account);
     const parts = [all.find((w) => w.window_minutes < 10080), all.find((w) => w.window_minutes === 10080)]
@@ -64,36 +64,43 @@ function meter(data, detail) {
               : amount <= 50
                 ? "status-warning"
                 : "status-success";
-    const text = percent(amount);
-    const inner = ui.col({ w: "full", gap: 8, help }, [
-        (detail ? ui.col : ui.row)(
-            { w: "full", align: detail ? "start" : "center", gap: detail ? 12 : 8, justify: "between" },
-            [
-                caption(label, { color: "text-chrome" }),
-                ui.row({ gap: 3, align: "center" }, [
-                    figure(text, { size: detail ? 20 : 12, lineHeight: detail ? 24 : 16, weight: 530, color: tone }),
-                    amount != null && caption("left"),
+    const text = percent(amount, data.percentDigits);
+    const size = detail ? 42 : 36;
+    const accessible = `${label} quota remaining: ${text}${historical ? " · historical" : ""}`;
+    const inner = ui.row({ w: "full", gap: 8, align: "center", help }, [
+        ui.box({ w: size, h: size, center: true }, [
+            amount == null
+                ? caption("—", { label: accessible })
+                : ui.progressCircle({
+                      appearance: "compact",
+                      percentage: amount,
+                      size,
+                      strokeWidth: 1,
+                      track: "surface-4",
+                      progress: tone,
+                      role: "img",
+                      label: accessible,
+                  }),
+            amount != null &&
+                ui.box({ pin: { top: 0, right: 0, bottom: 0, left: 0 }, center: true }, [
+                    figure(text, {
+                        size: (detail ? 12 : 10) - Math.max(0, text.length - 3),
+                        weight: 530,
+                        color: tone,
+                        wrap: false,
+                        noWrap: true,
+                    }),
                 ]),
-            ],
-        ),
-        ui.row(
-            {
-                w: "full",
-                h: 4,
-                radius: 2,
-                clip: true,
-                fill: "surface-3",
-                role: "img",
-                label: `${label} quota remaining: ${text}${historical ? " · historical" : ""}`,
-            },
-            [amount > 0 && ui.box({ h: 4, w: `${amount}%`, radius: 2, fill: tone })],
-        ),
-        ui.row({ w: "full", gap: 4, wrap: true, justify: "between" }, [
-            caption(description),
-            eta && caption(eta, { tabular: true, label: `Estimated time to limit: ${eta.slice(1)}` }),
+        ]),
+        ui.col({ ...grow, gap: 2 }, [
+            caption(label, { color: "text-chrome", weight: 530 }),
+            ui.row({ w: "full", gap: 4, wrap: true, justify: "between" }, [
+                caption(description),
+                eta && caption(eta, { tabular: true, label: `Estimated time to limit: ${eta.slice(1)}` }),
+            ]),
         ]),
     ]);
-    return detail ? ui.col({ ...panel, pad: 16 }, [inner]) : inner;
+    return detail ? ui.col({ ...panel, pad: 12 }, [inner]) : inner;
 }
 function quota(env, account, w, state, detail) {
     const at = w.estimated_limit_at;
@@ -117,12 +124,14 @@ function quota(env, account, w, state, detail) {
 }
 function funds(env, account, state, detail) {
     const b = account.budget;
+    const historical = state.stale || account.platformRefreshFailed;
     return meter(
         {
             ...platform(account),
-            historical: state.stale || account.platformRefreshFailed,
+            percentDigits: 0,
+            historical,
             help: b
-                ? `Organization costs through ${b.through_utc ? env.date(b.through_utc) : "Unknown"} · resets ${b.reset_at ? env.date(b.reset_at) : "Unknown"}`
+                ? `${historical ? "Historical estimate" : "Estimated balance"} · costs through ${b.through_utc ? env.date(b.through_utc) : "Unknown"} · resets ${b.reset_at ? env.date(b.reset_at) : "Unknown"}`
                 : "Platform budget unavailable",
         },
         detail,
@@ -160,6 +169,26 @@ function tags(account, state, now) {
     if (price) items.push(caption(price));
     return items.length ? ui.row({ w: "full", align: "center", wrap: true, gap: 8 }, items) : null;
 }
+function chatgptBalance(env, account, state, detail = false) {
+    const c = account.chatgptCredits;
+    if (!c || (!detail && !c.unlimited && !c.has_credits && !c.balance)) return null;
+    const amount = c.unlimited
+        ? "unlimited"
+        : Number.isFinite(c.balance)
+          ? String(c.balance)
+          : c.has_credits
+            ? "available"
+            : "unavailable";
+    const note = state.stale || account.refreshFailed || !fresh(c.observed_at, env.now)
+        ? " · historical"
+        : c.spend_blocked
+          ? " · spending limit reached"
+          : "";
+    return caption(`ChatGPT Credits: ${amount}${note}`, {
+        tabular: true,
+        help: `Shared promotional and purchased credits · observed ${env.date(c.observed_at)}`,
+    });
+}
 function footer(env, account, state) {
     const credits = account.credits ?? {};
     const count = credits.available_count;
@@ -188,6 +217,7 @@ function footer(env, account, state) {
                 caption(label + expires + age, { color, shrink: true, minW: 0 }),
             ],
         ),
+        chatgptBalance(env, account, state),
         clients?.count != null &&
             ui.row(
                 { gap: 4, align: "center", help: active ? "Recently active API tokens" : "Historical client activity" },
@@ -199,10 +229,20 @@ function footer(env, account, state) {
     ]);
 }
 
+function meterColumns(width) {
+    // Inside the card padding, allow 168 points per meter and 8 between meters.
+    return Math.max(1, Math.floor((width - 32 + 8) / (168 + 8)));
+}
 function accountCard(env, account, state, open) {
     const name = value(account.label);
     const limits = windows(account);
     const paused = Number.isFinite(account.cooldown);
+    const meters = limits.length
+        ? limits.map((w) => quota(env, account, w, state, false))
+        : [caption(`Limits not reported · ${value(account.quotaStatus)}`)];
+    // Keep an independent Platform estimate outside the Codex pause overlay.
+    if (account.platform && !paused) meters.push(funds(env, account, state, false));
+    const columns = Math.min(meters.length, meterColumns(env.width));
     const contents = [
         ui.row({ w: "full", gap: 16, align: "start" }, [
             ui.col({ ...grow, gap: 6 }, [heading(name, { help: name, w: "full" }), tags(account, state, env.now)]),
@@ -213,17 +253,7 @@ function accountCard(env, account, state, open) {
             }),
         ]),
         ui.col({ w: "full" }, [
-            ui.col(
-                {
-                    w: "full",
-                    gap: 16,
-                    opacity: paused ? 0.12 : 1,
-                    cols: Math.max(1, Math.min(limits.length, Math.floor((env.width - 16) / 240))),
-                },
-                limits.length
-                    ? limits.map((w) => quota(env, account, w, state, false))
-                    : [caption(`Limits not reported · ${value(account.quotaStatus)}`)],
-            ),
+            ui.col({ w: "full", gap: 8, opacity: paused ? 0.12 : 1, cols: columns }, meters),
             paused &&
                 ui.box({ pin: { top: 0, bottom: 0, left: 0, right: 0 }, center: true }, [
                     figure(`Paused until ${env.date(account.cooldown)}`, {
@@ -233,7 +263,7 @@ function accountCard(env, account, state, open) {
                     }),
                 ]),
         ]),
-        account.platform && funds(env, account, state, false),
+        account.platform && paused && funds(env, account, state, false),
         footer(env, account, state),
     ];
     if (account.refreshFailed)
@@ -248,7 +278,7 @@ function accountCard(env, account, state, open) {
     if (account.activation && account.activation !== "completed")
         events.push(caption(`Weekly activation: ${account.activation} · gpt-5.6-sol`));
     if (events.length) contents.push(ui.col({ w: "full", gap: 8, mt: -8 }, events));
-    return ui.col({ ...panel, pad: 16, gap: 16 }, contents);
+    return ui.col({ ...panel, pad: 16, gap: 12 }, contents);
 }
 
 function overview(env, state, open) {
@@ -296,7 +326,7 @@ function overview(env, state, open) {
                   count: report.accounts.length,
                   gap: 8,
                   w: "full",
-                  estimatedRowHeight: 242,
+                  estimatedRowHeight: meterColumns(env.width) === 1 ? 190 : 146,
                   version: env.version,
                   scrollY: false,
                   renderRow: (index) => accountCard(env, report.accounts[index], state, open),
@@ -395,6 +425,7 @@ function timeline(account, history, period) {
             points: [...line.samples.values()].sort((a, b) => a.at - b.at),
             samples: line.samples,
             stepped: false,
+            percentDigits: 1,
         }));
     const balance = account.budget,
         h = history.platform_budget;
@@ -416,7 +447,8 @@ function timeline(account, history, period) {
             samples.set(at, sample);
             if (changes.has(at) || at === through) points.push(sample);
         }
-        if (samples.size) series.push({ name: "Platform API", color: "#d2b47d", samples, points, stepped: true });
+        if (samples.size)
+            series.push({ name: "Platform API", color: "#d2b47d", samples, points, stepped: true, percentDigits: 0 });
     }
     return {
         title: "Limit history in percent remaining",
@@ -524,7 +556,9 @@ function accountDialog(ctx, client, snapshot, revision, environment, redraw) {
             } else {
                 const meters = windows(a).map((w) => quota(env, a, w, state, true));
                 if (a.platform) meters.push(funds(env, a, state, true));
-                if (meters.length) items.push(ui.col({ w: "full", gap: 12, cols: Math.min(2, meters.length) }, meters));
+                if (meters.length) items.push(ui.col({ w: "full", gap: 8, cols: Math.min(2, meters.length) }, meters));
+                const balance = chatgptBalance(env, a, state, true);
+                if (balance) items.push(balance);
                 const end = history?.to_utc ?? a.history?.to_utc ?? Math.floor(env.now / 600) * 600 + 600;
                 items.push(
                     ui.col({ w: "full", gap: 8 }, [

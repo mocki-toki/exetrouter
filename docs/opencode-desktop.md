@@ -65,8 +65,11 @@ managed profile.
 
 ### Dashboard behavior
 
-- **Overview:** router status, account quota, Platform estimates, reset credits,
-  forecasts and recent clients. The account chevron opens limit history and
+- **Overview:** compact rings show the remaining percentage in the center.
+  The reset time or estimated Platform balance and budget appear beside the ring.
+  An empty ring means zero; unknown values have no ring. The dashboard shows
+  ChatGPT Credits separately from reset counts, forecasts and recent clients.
+  The account chevron opens limit history and
   subscription details. A failed remote report retains the previous observation
   marked stale. An unavailable Platform estimate is shown as unknown.
 - **Usage:** filter by period and group, select a metric, and page through prior

@@ -107,6 +107,7 @@ const libraries = {
             "iconButton",
             "image",
             "loader",
+            "progressCircle",
             "row",
             "settingsList",
             "settingsRow",

@@ -105,7 +105,7 @@ function platform(account) {
     return {
         label: "Platform API",
         amount: platformPercent(remaining, initial),
-        description: (account.budget ? (account.budget.stale ? "Delayed · " : "Est. ") : "") + platformFundsText(remaining, initial),
+        description: platformFundsText(remaining, initial),
     };
 }
 

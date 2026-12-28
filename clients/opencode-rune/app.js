@@ -78,6 +78,7 @@ module.exports = plugin.defineApp((ctx) => {
                         key: row.observation_key,
                         windows: quota.windows || [],
                         quotaStatus: quota.status,
+                        chatgptCredits: quota.chatgpt_credits,
                         cooldown: quota.cooldown_until,
                         cooldownSource: quota.cooldown_source,
                         history: row.quota_history,
