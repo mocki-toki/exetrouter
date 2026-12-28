@@ -39,15 +39,21 @@ fn current(conn: &Connection, id: i64, generation: i64) -> Result<bool> {
 // Price completed probes from the existing usage ledger. Reserve a triple for
 // every outstanding round, even across a restart. Missing counters never cost zero.
 fn spending(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Result<(f64, f64)> {
-    let (plan, start): (f64, i64) = conn.query_row(
+    let start: i64 = conn.query_row(
         "SELECT
-        coalesce((SELECT plan_usd FROM account_subscriptions WHERE account_id=?1),20),
         coalesce((SELECT max(reset_at)-604800 FROM oauth_quota_windows WHERE account_id=?1
           AND window_minutes=10080 AND reset_at>?2 AND reset_at<=?2+604800),?2-604800)",
         params![parent, now],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
     )?;
-    let capacity = policy.weekly_capacity_usd.unwrap_or(plan * 5.0);
+    // Unknown tiers keep the existing baseline probe budget, not an inferred quota.
+    let capacity = match policy.weekly_capacity_usd {
+        Some(capacity) => capacity,
+        None => {
+            policy.plus_weekly_capacity_usd
+                * crate::weekly_capacity::multiplier(conn, parent)?.unwrap_or(1.0)
+        }
+    };
     // Each synthetic prompt is short. Never apply the long-context rate to the
     // sum of an entire week's prompts. Prefer finalized Platform ledger prices.
     let spent: f64 = conn.query_row(
@@ -69,6 +75,27 @@ fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> 
         +(SELECT count(*) FROM model_guard_sessions s JOIN model_guard_observations o USING(incident_id)
         WHERE o.account_id=?1 AND s.verdict='pending' AND s.expires_at>?2)",params![parent,now],|r|r.get(0))?;
     Ok(spent + (reserved + 1) as f64 * 0.12 <= budget)
+}
+
+#[cfg(test)]
+#[test]
+fn probe_capacity_uses_shared_multiplier_unless_fixed_budget_is_configured() -> Result<()> {
+    let mut conn = Connection::open_in_memory()?;
+    crate::store::init(&conn)?;
+    crate::weekly_capacity::Policy {
+        account_multipliers: [(1, 20.0)].into(),
+        ..Default::default()
+    }
+    .install(&mut conn)?;
+    let mut policy = ModelGuard {
+        plus_weekly_capacity_usd: 80.0,
+        ..Default::default()
+    };
+    assert_eq!(spending(&conn, 1, &policy, 1)?.1, 1600.0);
+    assert_eq!(spending(&conn, 2, &policy, 1)?.1, 80.0);
+    policy.weekly_capacity_usd = Some(125.0);
+    assert_eq!(spending(&conn, 1, &policy, 1)?.1, 125.0);
+    Ok(())
 }
 
 // Only current observations are displayed. An incident outlives its cooldown:

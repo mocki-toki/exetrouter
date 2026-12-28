@@ -243,6 +243,7 @@ mod tests {
             conn.execute("INSERT INTO oauth_accounts(id,account_id,state,encrypted_credentials,expires_at,catalog_updated_at,created_at) VALUES(?1,?2,'active',X'00',?3,?4,0)",params![id,format!("synthetic-{id}"),now+3600,now]).unwrap();
             conn.execute("INSERT INTO oauth_models(account_id,model,display_name) VALUES(?1,'synthetic','Synthetic')",[id]).unwrap();
             crate::routing::save(&conn, id, 0, 0, now, Some(true), None).unwrap();
+            conn.execute("INSERT INTO account_subscriptions(account_id,billing_day,plan_usd) VALUES(?1,1,?2)", params![id, if id == 1 { 100 } else { 200 }]).unwrap();
             conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(?1,'secondary',?2,10080,?3,?4,0)",params![id,used,now+days*86400,now]).unwrap();
         }
         conn.execute(
@@ -278,7 +279,7 @@ mod tests {
         let share = value["quota_accounts"][1]["routing"]["target_share_percent"]
             .as_f64()
             .unwrap();
-        assert!((share - 200.0 / 3.0).abs() < 0.01);
+        assert!((share - 80.0).abs() < 0.01);
         set_policy(&mut conn, 2, Some(false), None, None).unwrap();
         let value = snapshot(&conn);
         assert_eq!(value["quota_accounts"][0]["routing"]["best"], true);

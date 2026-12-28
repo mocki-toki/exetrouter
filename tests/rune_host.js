@@ -349,6 +349,7 @@ let fixtures = {
                 {
                     id: 1,
                     label: "Synthetic account",
+                    weekly_capacity_multiplier: 1,
                     observation_key: "synthetic-key",
                     subscription: { plan_usd: 100 },
                     reset_credits: { available_count: 2, observed_at: NOW },

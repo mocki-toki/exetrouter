@@ -52,6 +52,7 @@ server after changing the map. Example `exrd` configuration:
     "quarantine_seconds": 900,
     "weekly_budget_percent": 2,
     "weekly_capacity_usd": null,
+    "plus_weekly_capacity_usd": 100,
     "models": {
       "gpt-6.3-astra": {
         "downgrades": ["gpt-5.6-luna", "gpt-6-luna"]
@@ -187,9 +188,10 @@ Reusing session headers does not guarantee identical routing or cache isolation.
 account, including investigations, recovery and linked Platform probes. Zero
 disables new rounds. The router uses the recorded weekly reset boundary, or a
 rolling seven days if unavailable. `weekly_capacity_usd` sets the assumed value
-of a full weekly window. If omitted, the fallback estimate is five times the
-account's configured monthly plan price (assume a $20 plan if unknown). This
-is a calibration heuristic, **not** an upstream quota conversion or guarantee.
+of a full weekly window. If omitted, the router scales `plus_weekly_capacity_usd`
+(default $100) by the configured [weekly capacity multiplier](account-pool.md#weekly-capacity).
+An unknown tier retains the baseline probe budget. This is a calibration
+heuristic, **not** an upstream quota conversion or guarantee.
 
 Before starting a round the router reserves an estimated $0.12 for three
 challenges and counts other outstanding rounds. It prices recorded probe usage

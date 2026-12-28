@@ -9213,6 +9213,7 @@ async fn configure_weekly_pacing(fixture: &Fixture) {
         fixture.db.call(move|conn| {
             let now=chrono::Utc::now().timestamp();
             conn.execute("UPDATE account_routing_metadata SET short_window=1 WHERE account_id=?1",[account])?;
+            conn.execute("INSERT OR IGNORE INTO account_subscriptions(account_id,billing_day,plan_usd) VALUES(?1,1,?2)",rusqlite::params![account, if account == 1 { 100 } else { 200 }])?;
             conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(?1,'secondary',?2,10080,?3,?4,0) ON CONFLICT(account_id,kind) DO UPDATE SET used_percent=excluded.used_percent,window_minutes=excluded.window_minutes,reset_at=excluded.reset_at,observed_at=excluded.observed_at",rusqlite::params![account,used,now+days*86400,now])?;
             Ok(())
         }).await.unwrap();
@@ -9234,7 +9235,7 @@ async fn weekly_pacing_distributes_new_sessions_and_urgent_short_exhaustion_uses
             .unwrap();
         second += usize::from(selection.info.id == 2);
     }
-    assert!((170..230).contains(&second), "second account: {second}");
+    assert!((215..265).contains(&second), "second account: {second}");
     fixture.db.call(|conn| {
         conn.execute("UPDATE oauth_quota_windows SET reset_at=?1 WHERE account_id=1 AND kind='secondary'",[chrono::Utc::now().timestamp()+23*3600])?;
         Ok(())

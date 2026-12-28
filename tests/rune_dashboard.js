@@ -325,18 +325,19 @@ await click("Refresh router snapshot");
     await click("View Synthetic account details");
     assert(find(registrations.Dialog.render(view), "~17h left"));
     await click("Done");
-    const subscription = accounts[0].subscription;
-    const copySubscription = copy.subscription;
-    accounts[0].subscription = { ...subscription, plan_usd: 200 };
-    for (const other of [{ plan_usd: 20 }, undefined]) {
-        copy.subscription = other;
-        await click("Refresh router snapshot");
-        // (34 × 200 + 66 × 20) / (2 × 200 + 3 × 20) ≈ 17.65 hours.
-        assert(find(weeklyBar(), "36.9%") && find(weeklyBar(), "~18h left"));
-        assert(find(render(), "~17h left") && find(render(), "~22h left"));
-    }
-    accounts[0].subscription = subscription;
-    copy.subscription = copySubscription;
+    accounts[0].weekly_capacity_multiplier = 20;
+    await click("Refresh router snapshot");
+    // Both remaining quota and burn rate use the same reported capacity.
+    assert(find(weeklyBar(), "35.5%") && find(weeklyBar(), "~17h left"));
+    copy.weekly_capacity_multiplier = null;
+    await click("Refresh router snapshot");
+    assert(find(weeklyBar(), "34%") && find(render(), "~22h left"));
+    delete accounts[0].weekly_capacity_multiplier;
+    delete copy.weekly_capacity_multiplier;
+    delete accounts[2].weekly_capacity_multiplier;
+    await click("Refresh router snapshot");
+    assert(weeklyBar().props.help.includes("weighted by plan price"));
+    accounts[0].weekly_capacity_multiplier = copy.weekly_capacity_multiplier = 1;
     copy.quota_forecast[0].current_status = "quota_unchanged";
     await click("Refresh router snapshot");
     assert(find(weeklyBar(), "~2d 2h left"), "Idle weekly capacity remains in the pool");

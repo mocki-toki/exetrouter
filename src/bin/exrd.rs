@@ -433,6 +433,7 @@ async fn run() -> Result<()> {
             }
         };
         let db = Database::open(args.db).await?;
+        db.configure_weekly_capacity(saved.weekly_capacity).await?;
         if let Some(resources) = resource_policy {
             db.call(move |conn| resources.set(conn)).await?;
         } else if let Some(enabled) = platform_codex_fallback {

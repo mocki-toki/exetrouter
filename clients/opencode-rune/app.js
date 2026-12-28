@@ -87,6 +87,7 @@ module.exports = plugin.defineApp((ctx) => {
                         preference: row.preference,
                         refreshFailed: typeof row.refresh_error === "string",
                         subscription: row.subscription,
+                        weeklyCapacity: row.weekly_capacity_multiplier,
                         guard: row.model_guard,
                         credits: row.reset_credits,
                         routing: row.routing,

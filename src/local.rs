@@ -127,20 +127,40 @@ pub(crate) async fn reset_upstream(root: &Path) -> Result<Upstream> {
 }
 
 impl Local {
+    #[cfg(test)]
     pub async fn open(root: &Path, address: SocketAddr, serve: bool) -> Result<Arc<Self>> {
-        Self::open_with(
+        Self::open_configured(root, address, serve, Default::default()).await
+    }
+    pub(crate) async fn open_configured(
+        root: &Path,
+        address: SocketAddr,
+        serve: bool,
+        capacity: crate::weekly_capacity::Policy,
+    ) -> Result<Arc<Self>> {
+        Self::open_with_capacity(
             root,
             address,
             serve,
             upstream::Config::new(upstream::BACKEND.into(), oauth::ISSUER.into(), false)?,
+            capacity,
         )
         .await
     }
+    #[cfg(test)]
     pub(crate) async fn open_with(
         root: &Path,
         address: SocketAddr,
         serve: bool,
         config: upstream::Config,
+    ) -> Result<Arc<Self>> {
+        Self::open_with_capacity(root, address, serve, config, Default::default()).await
+    }
+    async fn open_with_capacity(
+        root: &Path,
+        address: SocketAddr,
+        serve: bool,
+        config: upstream::Config,
+        capacity: crate::weekly_capacity::Policy,
     ) -> Result<Arc<Self>> {
         if !address.ip().is_loopback() {
             return Err("Standalone API must listen on loopback".into());
@@ -190,11 +210,12 @@ impl Local {
         let issuer = config.issuer.clone();
         let upstream = Arc::new(Upstream::new(db.clone(), oauth_key, config)?);
         let requested_address = address;
-        let address = if attached {
+        let (address, capacity) = if attached {
             let endpoint = root.join("endpoint.json");
             private_file(&endpoint)?;
-            let address: SocketAddr = serde_json::from_slice::<Value>(&fs::read(endpoint)?)
-                .map_err(|_| "Local endpoint metadata unavailable")?["address"]
+            let metadata: Value = serde_json::from_slice(&fs::read(endpoint)?)
+                .map_err(|_| "Local endpoint metadata unavailable")?;
+            let address: SocketAddr = metadata["address"]
                 .as_str()
                 .ok_or("Local endpoint metadata unavailable")?
                 .parse()?;
@@ -206,10 +227,17 @@ impl Local {
             if !address.ip().is_loopback() {
                 return Err("Invalid local API endpoint".into());
             }
-            address
+            let running_capacity = metadata
+                .get("weekly_capacity")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            (address, running_capacity)
         } else {
-            address
+            (address, capacity)
         };
+        db.configure_weekly_capacity(capacity.clone()).await?;
         let (address, shutdown, task, status) = if serve && !attached {
             let runtime = server::local_api(
                 db.clone(),
@@ -227,7 +255,7 @@ impl Local {
                 .mode(0o600)
                 .open(&temp)?;
             file.write_all(
-                json!({"address":runtime.address.to_string()})
+                json!({"address":runtime.address.to_string(),"weekly_capacity":capacity})
                     .to_string()
                     .as_bytes(),
             )?;
@@ -414,13 +442,21 @@ mod tests {
         )
         .unwrap();
         let address = "127.0.0.1:0".parse().unwrap();
-        let owner = Local::open_with(root.path(), address, true, config.clone())
+        let policy = crate::weekly_capacity::Policy {
+            account_multipliers: [(42, 27.0)].into(),
+            ..Default::default()
+        };
+        let owner = Local::open_with_capacity(root.path(), address, true, config.clone(), policy)
             .await
             .unwrap();
         let reader = Local::open_with(root.path(), address, true, config)
             .await
             .unwrap();
         assert!(reader.attached);
+        assert_eq!(
+            reader.db.call(|conn| crate::weekly_capacity::multiplier(conn, 42)).await.unwrap(),
+            Some(27.0)
+        );
         let before = reader.request(ControlRequest::Doctor).await.unwrap();
         let count = before["catalog"]["discovery"]["platform_contracts"]
             .as_u64()

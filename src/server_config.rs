@@ -18,6 +18,7 @@ pub struct ModelGuard {
     pub quarantine_seconds: u32,
     pub weekly_budget_percent: f64,
     pub weekly_capacity_usd: Option<f64>,
+    pub plus_weekly_capacity_usd: f64,
     pub models: std::collections::BTreeMap<String, ModelRule>,
 }
 
@@ -30,6 +31,7 @@ impl Default for ModelGuard {
             quarantine_seconds: 900,
             weekly_budget_percent: 2.0,
             weekly_capacity_usd: None,
+            plus_weekly_capacity_usd: 100.0,
             models: Default::default(),
         }
     }
@@ -48,6 +50,8 @@ pub struct Config {
     pub fast_mode: bool,
     #[serde(default)]
     pub model_guard: ModelGuard,
+    #[serde(default)]
+    pub weekly_capacity: crate::weekly_capacity::Policy,
     #[serde(default)]
     pub routing_resources: Option<crate::platform::Resources>,
     #[serde(default)]
@@ -97,6 +101,7 @@ pub fn load(path: &std::path::Path, required: bool) -> Result<Config> {
         }
     }
     validate_guard(&config.model_guard)?;
+    config.weekly_capacity.validate()?;
     Ok(config)
 }
 
@@ -107,6 +112,8 @@ pub(crate) fn validate_guard(guard: &ModelGuard) -> Result<()> {
     if guard.verification_interval_seconds == 0
         || guard.quarantine_seconds == 0
         || !(0.0..=100.0).contains(&guard.weekly_budget_percent)
+        || !guard.plus_weekly_capacity_usd.is_finite()
+        || guard.plus_weekly_capacity_usd <= 0.0
         || guard
             .weekly_capacity_usd
             .is_some_and(|v| v <= 0.0 || !v.is_finite())

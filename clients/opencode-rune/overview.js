@@ -433,6 +433,8 @@ function summaryBar(label, amount, description, help) {
 }
 
 function poolSummary(env, accounts) {
+    // Older routers do not send capacity. Keep their existing price-weighted view.
+    const reportsCapacity = accounts.some((account) => account.weeklyCapacity !== undefined);
     let weekly = 0,
         weeklyCapacity = 0,
         weeklyAccounts = 0,
@@ -454,10 +456,9 @@ function poolSummary(env, accounts) {
         if (account.refreshFailed) continue;
         const week = account.windows.find((w) => w.window_minutes === 10080 && current(w, env.now));
         const amount = week && remaining(week);
-        if (amount == null) continue;
-        const plan = account.subscription?.plan_usd;
-        // Match the model guard's default capacity estimate, which scales with plan price.
-        const weight = Number.isFinite(plan) && plan > 0 ? plan : 20;
+        const price = account.subscription?.plan_usd;
+        const weight = reportsCapacity ? account.weeklyCapacity : (Number.isFinite(price) && price > 0 ? price : 20);
+        if (amount == null || !Number.isFinite(weight) || weight <= 0) continue;
         weekly += amount * weight;
         weeklyCapacity += weight;
         weeklyAccounts++;
@@ -472,7 +473,9 @@ function poolSummary(env, accounts) {
     if (weeklyAccounts) {
         // Idle accounts contribute their reserve without an ETA.
         let description = weekly === 0 ? "Depleted" : "Pace unavailable";
-        let help = `Weekly quota remaining across ${count(weeklyAccounts)}, weighted by plan price`;
+        let help = reportsCapacity
+            ? `Weekly quota remaining across ${count(weeklyAccounts)} with known capacity, weighted by weekly allowance`
+            : `Weekly quota remaining across ${count(weeklyAccounts)}, weighted by plan price`;
         if (weekly > 0 && pace > 0) {
             const seconds = (weekly / pace) * 3600;
             const resetFirst = env.now + seconds >= nextReset;

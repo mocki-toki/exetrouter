@@ -12,9 +12,30 @@
     else "exr-${name}";
   stateDirectory = name: "${stateHome}/exr${lib.optionalString (name != "default") "-${name}"}";
   standalone = lib.filterAttrs (_: c: c.mode == "standalone") cfg.connections;
+  generatedConfig = c:
+    {mode = c.mode;}
+    // (
+      if c.mode == "standalone"
+      then {
+        state_dir = c.stateDirectory;
+        listen = "${
+          if c.listenAddress == "::1"
+          then "[::1]"
+          else c.listenAddress
+        }:${toString c.listenPort}";
+      }
+      else {
+        inherit (c) host port identity;
+        ssh_user = c.sshUser;
+      }
+    )
+    // lib.optionalAttrs (c.apiUrl != null) {api_url = c.apiUrl;};
+  profileJson = c: builtins.toJSON (c.extraConfig // generatedConfig c);
   script = name: let
     c = cfg.connections.${name};
   in ''
+    # Restart managed services when their generated connection changes.
+    # Profile revision: ${builtins.hashString "sha256" (profileJson c)}
     set -eu
     umask 077
     ${pkgs.coreutils}/bin/mkdir -p -m 700 ${lib.escapeShellArg c.stateDirectory}
@@ -111,31 +132,16 @@ in {
             default = 8787;
             description = "Standalone API port; unique per standalone connection.";
           };
+          extraConfig = mkOption {
+            type = (pkgs.formats.json {}).type;
+            default = {};
+            description = "Additional fields for the generated connection JSON. Do not set secrets or fields managed by the connection module.";
+          };
         };
       }));
     };
   };
-  configs = lib.mapAttrs (_: c:
-    builtins.toJSON (
-      {mode = c.mode;}
-      // (
-        if c.mode == "standalone"
-        then {
-          state_dir = c.stateDirectory;
-          listen = "${
-            if c.listenAddress == "::1"
-            then "[::1]"
-            else c.listenAddress
-          }:${toString c.listenPort}";
-        }
-        else {
-          inherit (c) host port identity;
-          ssh_user = c.sshUser;
-        }
-      )
-      // lib.optionalAttrs (c.apiUrl != null) {api_url = c.apiUrl;}
-    ))
-  cfg.connections;
+  configs = lib.mapAttrs (_: profileJson) cfg.connections;
   services = lib.mapAttrs' (name: _:
     lib.nameValuePair (command name) {
       Type = "exec";
@@ -169,6 +175,10 @@ in {
         {
           assertion = c.apiUrl == null || builtins.match "https?://[^/@?#[:space:]]+(/[^@?#[:space:]]*)?/v1/?" c.apiUrl != null;
           message = "programs.exetrouter: invalid apiUrl for ${name}.";
+        }
+        {
+          assertion = builtins.isAttrs c.extraConfig && !lib.any (key: builtins.hasAttr key c.extraConfig) ["mode" "state_dir" "listen" "host" "port" "identity" "ssh_user" "api_url"];
+          message = "programs.exetrouter: extraConfig for ${name} must be an object and cannot override managed connection fields.";
         }
         {
           assertion = c.mode != "standalone" || c.listenPort > 0;
