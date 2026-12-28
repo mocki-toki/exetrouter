@@ -109,7 +109,11 @@ module.exports = plugin.defineApp((ctx) => {
                     limits: report.limits ?? {},
                     checked: report.checked_at,
                     version: report.version,
-                    weeklyCapacity: report.capabilities?.weekly_capacity === 1,
+                    // Older exr versions forward capabilities but omit unfamiliar fields.
+                    // An explicit null means the server knows the field but not the plan.
+                    weeklyCapacity:
+                        report.capabilities?.weekly_capacity === 1 &&
+                        accounts.some((account) => account.weeklyCapacity !== undefined),
                     status: routingStatus(report),
                 };
                 snapshotRevision = revision;

@@ -70,10 +70,14 @@ managed profile.
   composer's quota indicator, followed by the shorter window when present.
   The reset time or estimated Platform balance and budget appear beside the ring.
   An empty ring means zero; unknown values have no ring. The dashboard shows
-  two bars for enabled accounts with current readings. **Weekly** weights each
+  up to two bars for enabled accounts with current readings. **Weekly** weights each
   account's remaining percentage and [current pace](quota-history.md#history-based-depletion-forecasts)
-  by its [weekly capacity multiplier](account-pool.md#weekly-capacity), excluding unknown capacities. The time below the bar
-  estimates how long the combined reserve would last. **Platform API** shows
+  by its [weekly capacity multiplier](account-pool.md#weekly-capacity). Accounts
+  with unknown capacity keep their individual readings. If none have known
+  capacity, the Weekly bar is hidden. With an older `exr` or server that cannot
+  report multipliers, the dashboard uses monthly plan prices and assumes $20
+  for an unknown price. The time below the bar estimates how long the combined
+  reserve would last. **Platform API** shows
   estimated remaining funds divided by the combined budget.
   Five-hour limits, credits and resets stay on individual cards. ChatGPT Credits
   are estimated at $10 per 250 credits and rounded down to whole dollars. A

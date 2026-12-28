@@ -18,9 +18,14 @@ The standalone owner uses the same implementation and arguments:
 exr account subscription 1 --billing-day 8 --plan-usd 100
 ```
 
-Billing days are 1–31. An omitted field preserves its previous value. An explicit
-API budget override is a nonnegative USD amount with at most two decimals; zero
-is distinct from unknown. Recognized Pro price defaults are $100, $200 and $500. A $20
+Billing days are 1–31. An omitted field preserves its previous value.
+`--plan-usd` selects the [weekly capacity](account-pool.md#weekly-capacity)
+used for new dialog routing, the Rune weekly estimate and Model Guard probe
+budgets. The price does not change the upstream quota or reset schedule.
+
+An explicit API budget override is a nonnegative USD amount with at most two
+decimals; zero is distinct from unknown. Recognized Pro price defaults are
+$100, $200 and $500. A $20
 subscription price does not imply an API allowance. An allowance is configuration,
 not observed remaining credit, and never enables Platform inference by itself.
 

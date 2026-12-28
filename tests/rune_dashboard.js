@@ -336,11 +336,26 @@ await click("Refresh router snapshot");
     accounts[2].weekly_capacity_multiplier = null;
     await click("Refresh router snapshot");
     assert(!find(findKey(render(), "pool-summary"), "Weekly"));
+    const subscription = accounts[0].subscription;
+    const copySubscription = copy.subscription;
+    accounts[0].subscription = { plan_usd: 200 };
+    copy.subscription = { plan_usd: 20 };
+    // A current exr re-encodes an older server's missing multipliers as null.
     delete doctor.server.capabilities.weekly_capacity;
     await click("Refresh router snapshot");
     assert(weeklyBar().props.help.includes("weighted by plan price"));
+    assert(find(weeklyBar(), "36.9%") && find(weeklyBar(), "~18h left"));
+    // An older exr forwards the capability but drops every multiplier field.
     doctor.server.capabilities.weekly_capacity = 1;
+    for (const account of accounts) delete account.weekly_capacity_multiplier;
+    delete copy.subscription;
+    await click("Refresh router snapshot");
+    assert(weeklyBar().props.help.includes("weighted by plan price"));
+    assert(find(weeklyBar(), "36.9%") && find(weeklyBar(), "~18h left"));
+    accounts[0].subscription = subscription;
+    copy.subscription = copySubscription;
     accounts[0].weekly_capacity_multiplier = copy.weekly_capacity_multiplier = 1;
+    accounts[2].weekly_capacity_multiplier = 1;
     copy.quota_forecast[0].current_status = "quota_unchanged";
     await click("Refresh router snapshot");
     assert(find(weeklyBar(), "~2d 2h left"), "Idle weekly capacity remains in the pool");
@@ -362,7 +377,7 @@ await click("Refresh router snapshot");
     delete quotaFixture.chatgpt_credits;
     await click("Refresh router snapshot");
 }
-console.log("PASS Rune pool: plan-weighted Weekly percentage and pace, $20 fallback and separate Platform balance");
+console.log("PASS Rune pool: capacity-weighted Weekly percentage and pace, legacy client/server fallback and separate Platform balance");
 console.log("PASS Rune Overview: exhausted quota and Platform balance display 0%, not Unknown");
 console.log(
     "PASS Rune Doctor: nonzero remote server:null retains the snapshot; stale or failed Platform quota is Unknown",
