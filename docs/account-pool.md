@@ -87,19 +87,25 @@ The built-in Plus-equivalent multipliers are 1 for Plus ($20), 10 for Pro
 100, 20 for Pro 200, and 50 for Pro 500, based on the September tier rollout
 and [October 29 Work and Codex allowance update](https://x.com/thsottiaux/status/2115850175868727621).
 The monthly price identifies the configured tier; it is not the multiplier.
-Override a plan or an individual account in the existing server configuration
+Override a plan in the existing server configuration
 or standalone `exr` connection configuration and restart the corresponding API:
 
 ```json
 {
   "weekly_capacity": {
-    "plan_multipliers": { "200": 20 },
-    "account_multipliers": { "42": 24 }
+    "plans": {
+      "20": { "multiplier": 1, "api_equivalent_usd_per_week": 100 },
+      "200": { "multiplier": 20, "api_equivalent_usd_per_week": 1500 }
+    }
   }
 }
 ```
 
-Account overrides take precedence. An unknown tier has no pacing weight and
+Built-in rows not listed here retain their multipliers. The Plus row always
+has multiplier 1. For probe accounting, a plan without an explicit API value
+uses the Plus API value (default $100) times its multiplier. The explicit
+Pro 200 value in this example affects only probe accounting, not quota weight.
+An unknown tier has no pacing weight and
 is excluded from the dashboard pool percentage and burn rate. Per-account
 percentages, reset eligibility, and Platform API budgets are unchanged.
 In a Nix-managed standalone connection, set the same object under

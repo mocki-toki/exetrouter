@@ -191,11 +191,19 @@ in
   assert rejectsAPI "https://api.example.com/v1?secret=test";
   assert !(named.xdg.configFile ? "exr/config.json");
   assert let
-    configured = hm {programs.exetrouter.connections.default.extraConfig.weekly_capacity.plan_multipliers."200" = 22;};
+    configured = hm {
+      programs.exetrouter.connections.default.extraConfig.weekly_capacity.plans."200" = {
+        multiplier = 20;
+        api_equivalent_usd_per_week = 1500;
+      };
+    };
     profile = builtins.fromJSON configured.xdg.configFile."exr/config.json".text;
   in
-    profile.weekly_capacity.plan_multipliers."200"
-    == 22
+    profile.weekly_capacity.plans."200"
+    == {
+      multiplier = 20;
+      api_equivalent_usd_per_week = 1500;
+    }
     && profile.mode == "standalone"
     && (!isLinux || configured.systemd.user.services.exr.Service.ExecStart != home.systemd.user.services.exr.Service.ExecStart);
   assert rejected {a = connections.remote // {extraConfig.mode = "standalone";};};

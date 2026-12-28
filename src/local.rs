@@ -443,8 +443,10 @@ mod tests {
         .unwrap();
         let address = "127.0.0.1:0".parse().unwrap();
         let policy = crate::weekly_capacity::Policy {
-            account_multipliers: [(42, 27.0)].into(),
-            ..Default::default()
+            plans: [(20, crate::weekly_capacity::Plan {
+                multiplier: 1.0,
+                api_equivalent_usd_per_week: Some(125.0),
+            })].into(),
         };
         let owner = Local::open_with_capacity(root.path(), address, true, config.clone(), policy)
             .await
@@ -454,8 +456,8 @@ mod tests {
             .unwrap();
         assert!(reader.attached);
         assert_eq!(
-            reader.db.call(|conn| crate::weekly_capacity::multiplier(conn, 42)).await.unwrap(),
-            Some(27.0)
+            reader.db.call(|conn| crate::weekly_capacity::probe_capacity_usd(conn, 42)).await.unwrap(),
+            125.0
         );
         let before = reader.request(ControlRequest::Doctor).await.unwrap();
         let count = before["catalog"]["discovery"]["platform_contracts"]

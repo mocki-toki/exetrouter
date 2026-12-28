@@ -51,7 +51,6 @@ server after changing the map. Example `exrd` configuration:
     "verification_interval_seconds": 3600,
     "quarantine_seconds": 900,
     "weekly_budget_percent": 2,
-    "plus_weekly_capacity_usd": 100,
     "models": {
       "gpt-6.3-astra": {
         "downgrades": ["gpt-5.6-luna", "gpt-6-luna"]
@@ -187,14 +186,14 @@ Reusing session headers does not guarantee identical routing or cache isolation.
 [weekly capacity](account-pool.md#weekly-capacity) used for routing and the
 dashboard. It covers investigations, recovery and linked Platform probes. Zero
 disables new rounds. The router uses the recorded weekly reset boundary, or a
-rolling seven days if unavailable. `plus_weekly_capacity_usd` (default $100)
-converts estimated API prices to those capacity units for probe accounting;
-it is a calibration heuristic, **not** an upstream quota conversion or guarantee.
-An unknown tier retains the baseline probe budget.
+rolling seven days if unavailable. It values each plan using that row's
+`api_equivalent_usd_per_week` or, when omitted, the Plus row's API value
+times the plan multiplier. The Plus API value defaults to $100 and is also
+used for unknown tiers. These are probe accounting estimates, not charges.
 
-Existing `weekly_capacity_usd` overrides still work but are deprecated. Use an
-account multiplier override to change capacity, or `weekly_budget_percent` to
-change the share available to Model Guard.
+Existing `weekly_capacity_usd` overrides still work but are deprecated. Set
+`api_equivalent_usd_per_week` on the relevant plan to change its probe
+calibration, or change `weekly_budget_percent` to adjust the budget share.
 
 Before starting a round the router reserves an estimated $0.12 for three
 challenges and counts other outstanding rounds. It prices recorded probe usage

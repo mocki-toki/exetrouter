@@ -46,10 +46,9 @@ fn spending(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Re
         params![parent, now],
         |r| r.get(0),
     )?;
-    // Unknown tiers keep the existing baseline probe budget, not an inferred quota.
-    let capacity_units = match policy.weekly_capacity_usd {
-        Some(legacy_usd) => legacy_usd / policy.plus_weekly_capacity_usd,
-        None => crate::weekly_capacity::multiplier(conn, parent)?.unwrap_or(1.0),
+    let capacity_usd = match policy.weekly_capacity_usd {
+        Some(legacy_usd) => legacy_usd,
+        None => crate::weekly_capacity::probe_capacity_usd(conn, parent)?,
     };
     // Each synthetic prompt is short. Never apply the long-context rate to the
     // sum of an entire week's prompts. Prefer finalized Platform ledger prices.
@@ -63,7 +62,7 @@ fn spending(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Re
         params![parent, start],
         |r| r.get(0),
     )?;
-    Ok((spent_usd / policy.plus_weekly_capacity_usd, capacity_units))
+    Ok((spent_usd, capacity_usd))
 }
 fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Result<bool> {
     let (spent, capacity) = spending(conn, parent, policy, now)?;
@@ -71,7 +70,7 @@ fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> 
     let reserved:i64=conn.query_row("SELECT (SELECT count(*) FROM model_guard_observations WHERE account_id=?1 AND checking_until>?2)
         +(SELECT count(*) FROM model_guard_sessions s JOIN model_guard_observations o USING(incident_id)
         WHERE o.account_id=?1 AND s.verdict='pending' AND s.expires_at>?2)",params![parent,now],|r|r.get(0))?;
-    let reservation = (reserved + 1) as f64 * 0.12 / policy.plus_weekly_capacity_usd;
+    let reservation = (reserved + 1) as f64 * 0.12;
     Ok(spent + reservation <= budget)
 }
 
@@ -80,19 +79,20 @@ fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> 
 fn probe_capacity_uses_shared_multiplier_unless_fixed_budget_is_configured() -> Result<()> {
     let mut conn = Connection::open_in_memory()?;
     crate::store::init(&conn)?;
-    crate::weekly_capacity::Policy {
-        account_multipliers: [(1, 20.0)].into(),
-        ..Default::default()
-    }
-    .install(&mut conn)?;
-    let mut policy = ModelGuard {
-        plus_weekly_capacity_usd: 80.0,
-        ..Default::default()
+    conn.execute("INSERT INTO oauth_accounts(id,account_id,state,encrypted_credentials,expires_at,created_at) VALUES(1,'synthetic','active',X'00',0,0)", [])?;
+    conn.execute("INSERT INTO account_subscriptions(account_id,billing_day,plan_usd) VALUES(1,1,200)", [])?;
+    let capacity = crate::weekly_capacity::Policy {
+        plans: [(200, crate::weekly_capacity::Plan {
+            multiplier: 20.0,
+            api_equivalent_usd_per_week: Some(1500.0),
+        })].into(),
     };
-    assert_eq!(spending(&conn, 1, &policy, 1)?.1, 20.0);
-    assert_eq!(spending(&conn, 2, &policy, 1)?.1, 1.0);
+    capacity.install(&mut conn)?;
+    let mut policy = ModelGuard::default();
+    assert_eq!(spending(&conn, 1, &policy, 1)?.1, 1500.0);
+    assert_eq!(spending(&conn, 2, &policy, 1)?.1, 100.0);
     policy.weekly_capacity_usd = Some(125.0);
-    assert_eq!(spending(&conn, 1, &policy, 1)?.1, 125.0 / 80.0);
+    assert_eq!(spending(&conn, 1, &policy, 1)?.1, 125.0);
     Ok(())
 }
 

@@ -20,8 +20,6 @@ pub struct ModelGuard {
     /// Deprecated fixed-dollar override. Kept for existing configurations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weekly_capacity_usd: Option<f64>,
-    /// Converts ledger prices to Plus-equivalent capacity units.
-    pub plus_weekly_capacity_usd: f64,
     pub models: std::collections::BTreeMap<String, ModelRule>,
 }
 
@@ -34,7 +32,6 @@ impl Default for ModelGuard {
             quarantine_seconds: 900,
             weekly_budget_percent: 2.0,
             weekly_capacity_usd: None,
-            plus_weekly_capacity_usd: 100.0,
             models: Default::default(),
         }
     }
@@ -115,8 +112,6 @@ pub(crate) fn validate_guard(guard: &ModelGuard) -> Result<()> {
     if guard.verification_interval_seconds == 0
         || guard.quarantine_seconds == 0
         || !(0.0..=100.0).contains(&guard.weekly_budget_percent)
-        || !guard.plus_weekly_capacity_usd.is_finite()
-        || guard.plus_weekly_capacity_usd <= 0.0
         || guard
             .weekly_capacity_usd
             .is_some_and(|v| v <= 0.0 || !v.is_finite())
