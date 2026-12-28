@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.1
+
+- Configure simultaneous client WebSockets with `exrd serve --websockets-global` and `--websockets-per-user` (#29). Defaults remain 64 in total and 12 per user. The per-user limit can now exceed 64 if the global limit allows it. Generation limits are unchanged.
+- Both WebSocket limits must be positive, and the per-user limit cannot exceed the global limit. Invalid settings stop startup before `exrd` changes the saved routing policy.
+- Update the Rune dashboard to 0.1.5 from `exetrouter-rune.zip` for a plan-weighted Weekly percentage and time estimate (#30). The dashboard uses the monthly plan price as a capacity estimate and assumes $20 when unknown. Routing and individual quotas are unchanged.
+- The database remains on schema 24. No migration is required from 0.16.0.
+
 ## 0.16.0
 
 - Redesign Rune Overview with weekly forecasts, a separate Platform API summary, estimated credit balances and clearer account availability. Update the Rune dashboard from this release.
