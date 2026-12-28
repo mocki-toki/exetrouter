@@ -12,7 +12,7 @@ SQLite currently uses schema 9. Migrations are transactional; versions 7, 8 and 
 | HTTP handlers / control connections | 128 / 32 |
 | Active generations, global | 64 by default; increases to match a higher configured per-user generation limit, up to 100 |
 | Active generations, per user | 12 by default; configurable 1–100 with `exrd serve --generations-per-user` |
-| Client WebSockets, global / per user | 64 / 12 by default; per-user limit configurable 1–64 with `exrd serve --websockets-per-user` |
+| Client WebSockets, global / per user | 64 / 12 by default; configurable with `exrd serve --websockets-global` and `--websockets-per-user` |
 | Inference HTTP JSON / incoming client WS message or frame | No router-defined byte ceiling; provider limits and host memory still apply |
 | Incoming upstream WS message/frame / individual SSE event | 1 MiB |
 | Outgoing upstream WS | Negotiated permessage-deflate; plain fallback uses 1 MiB continuation frames |

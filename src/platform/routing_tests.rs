@@ -869,6 +869,7 @@ impl Api {
             upstream: Some(upstream),
             generations_per_user: 8,
             websockets_per_user: 8,
+            websockets_global: crate::server::DEFAULT_WEBSOCKETS_GLOBAL,
             fast_mode: false,
             model_guard: Default::default(),
         };

@@ -99,8 +99,12 @@ enum Command {
         allow_same_uid_for_dev: bool,
         #[arg(long, default_value_t = server::DEFAULT_PER_USER_LIMIT as u16, value_parser = clap::value_parser!(u16).range(1..=server::MAX_GENERATIONS_PER_USER as i64))]
         generations_per_user: u16,
-        #[arg(long, default_value_t = server::DEFAULT_PER_USER_LIMIT as u16, value_parser = clap::value_parser!(u16).range(1..=server::MAX_WEBSOCKETS_PER_USER as i64))]
-        websockets_per_user: u16,
+        /// Maximum simultaneous client WebSockets per user.
+        #[arg(long, default_value_t = server::DEFAULT_PER_USER_LIMIT)]
+        websockets_per_user: usize,
+        /// Maximum simultaneous client WebSockets across all users.
+        #[arg(long, default_value_t = server::DEFAULT_WEBSOCKETS_GLOBAL)]
+        websockets_global: usize,
     },
 }
 
@@ -400,6 +404,7 @@ async fn run() -> Result<()> {
         allow_same_uid_for_dev,
         generations_per_user,
         websockets_per_user,
+        websockets_global,
     } = args.command
     {
         let gateway_uid = gateway_uid
@@ -469,7 +474,8 @@ async fn run() -> Result<()> {
                 socket: args.control_socket,
                 upstream: configured,
                 generations_per_user: usize::from(generations_per_user),
-                websockets_per_user: usize::from(websockets_per_user),
+                websockets_per_user,
+                websockets_global,
                 fast_mode: fast_mode.unwrap_or(false),
                 model_guard: exetrouter::server_config::ModelGuard {
                     default: model_guard_default.unwrap_or(saved.model_guard.default),

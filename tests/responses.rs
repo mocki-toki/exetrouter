@@ -235,6 +235,7 @@ impl Fixture {
             upstream: Some(upstream.clone()),
             generations_per_user: limit,
             websockets_per_user: limit,
+            websockets_global: server::DEFAULT_WEBSOCKETS_GLOBAL,
             fast_mode,
             model_guard: guard_policy(false),
         };
@@ -336,6 +337,7 @@ impl Fixture {
             upstream: Some(self.upstream.clone()),
             generations_per_user: 8,
             websockets_per_user: 8,
+            websockets_global: server::DEFAULT_WEBSOCKETS_GLOBAL,
             fast_mode: false,
             model_guard,
         };

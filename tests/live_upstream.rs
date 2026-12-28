@@ -151,6 +151,7 @@ impl Session {
             upstream: Some(upstream.clone()),
             generations_per_user: 8,
             websockets_per_user: 8,
+            websockets_global: server::DEFAULT_WEBSOCKETS_GLOBAL,
             fast_mode: false,
             model_guard: Default::default(),
         };
@@ -232,6 +233,7 @@ impl Session {
             upstream: Some(self.upstream.clone()),
             generations_per_user: 8,
             websockets_per_user: 8,
+            websockets_global: server::DEFAULT_WEBSOCKETS_GLOBAL,
             fast_mode: false,
             model_guard: Default::default(),
         };
