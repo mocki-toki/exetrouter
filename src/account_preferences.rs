@@ -281,19 +281,17 @@ mod tests {
             let mut other_value = value.clone();
             annotate_at(conn, &capacity, &[1; 32], user, &mut value, now).unwrap();
             annotate_at(conn, &capacity, &[1; 32], other, &mut other_value, now).unwrap();
-            for i in 0..2 {
-                assert_ne!(
-                    value["quota_accounts"][i]["observation_key"],
-                    other_value["quota_accounts"][i]["observation_key"]
-                );
-                assert_eq!(value["quota_accounts"][i]["routing"]["scope"], "server");
+            let accounts = value["quota_accounts"].as_array().unwrap();
+            let other_accounts = other_value["quota_accounts"].as_array().unwrap();
+            assert_eq!(accounts.len(), other_accounts.len());
+            for (account, other_account) in accounts.iter().zip(other_accounts) {
+                assert_eq!(account["id"], other_account["id"]);
+                assert_ne!(account["observation_key"], other_account["observation_key"]);
+                assert_eq!(account["routing"]["scope"], "server");
+                assert_eq!(account["routing"], other_account["routing"]);
                 assert_eq!(
-                    value["quota_accounts"][i]["routing"],
-                    other_value["quota_accounts"][i]["routing"]
-                );
-                assert_eq!(
-                    value["quota_accounts"][i]["clients"]["count"],
-                    other_value["quota_accounts"][i]["clients"]["count"]
+                    account["clients"]["count"],
+                    other_account["clients"]["count"]
                 );
             }
             value
