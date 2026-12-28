@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.0
+
+- Enable GPT-6.3 Astra Persistent on supported Codex subscriptions in OpenCode 2.6.7+, including shared models. Update `clients/opencode-desktop` from this tag or regenerate your V2 export. Codex retains its native budget and clock. Direct Platform routes retain hosted timing. Persistent cannot switch between these backends.
+- Remove Ultra from model catalogs and reject explicit Ultra requests before generation. Choose another advertised effort in saved configurations.
+- Prefer included Codex usage, then fresh ChatGPT Credits, then enabled same-model Platform API fallback. ChatGPT Credits may include purchased funds. Review the [schema 23 upgrade and rollback](docs/account-pool.md#schema-23-upgrade-and-rollback).
+- Show ChatGPT credit observations separately from rate-limit resets. Use compact native progress rings in OpenCode Dashboard account cards and details.
+- Include the Platform daily Costs freshness fixes from 0.14.2 and 0.14.3. Keep test ports reserved through server startup.
+
 ## 0.14.3
 
 - Correct the Platform delayed-Costs regression test and keep successful daily coverage current.
