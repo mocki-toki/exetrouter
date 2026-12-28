@@ -135,7 +135,9 @@ def main():
                 except ValueError:
                     continue  # Deliberately malformed URL fixtures.
                 reviewed_funding = name == f"{OPENCODE_PLUGIN}/package-lock.json" and host in LOCKFILE_FUNDING_HOSTS
-                svg_namespace = name in {VSCODE_ICON, VSCODE_CHART_SCRIPT, f"{RUNE_PLUGIN}/chart.js"} and parsed == ("http", "www.w3.org", "/2000/svg", "", "")
+                svg_namespace = name in {
+                    VSCODE_ICON, VSCODE_CHART_SCRIPT, f"{RUNE_PLUGIN}/chart.js", f"{RUNE_PLUGIN}/overview.js",
+                } and parsed == ("http", "www.w3.org", "/2000/svg", "", "")
                 if not allowed_host(host) and not (reviewed_funding or svg_namespace):
                     errors.append((name, "unreviewed concrete endpoint"))
                     break

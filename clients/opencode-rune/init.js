@@ -1,7 +1,7 @@
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 const native = require("./native");
-const { overview: overviewView, accountDialog, indicator } = require("./overview");
+const { overview: overviewView, accountDialog, indicator, routerLogo } = require("./overview");
 const { notice, segments, button, iconButton } = require("./components");
 const actionDialog = require("./dialogs");
 const usageView = require("./usage");
@@ -22,6 +22,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const menu = ctx.GetService("Menu");
     const toast = ctx.GetService("Toast");
     const i18n = ctx.GetService("I18n");
+    const images = ctx.GetService("Images");
+    const logo = images.FromSvg(routerLogo);
     const client = native.client(ctx);
     const contracts = ctx.GetService("Contracts");
     const overview = contracts.Use("exetrouter-dashboard.snapshot");
@@ -543,6 +545,11 @@ module.exports = plugin.defineWindow((ctx) => {
             const wide = width >= 512;
             const pad = wide ? 24 : 16;
             const env = environment(view, width - 2 * pad, wide);
+            if (tab === "Overview" && logo != null) {
+                const status = images.State(logo).status;
+                env.version += `:${status}`;
+                if (status === "loaded") env.logo = logo;
+            }
             const local = server.IsLocal();
             function renderDashboard() {
                 const options = TABS.map((value) => ({
