@@ -70,10 +70,11 @@ managed profile.
   composer's quota indicator, followed by the shorter window when present.
   The reset time or estimated Platform balance and budget appear beside the ring.
   An empty ring means zero; unknown values have no ring. The dashboard shows
-  two bars for enabled accounts with current readings: average weekly quota
-  remaining (equal weight per account) and estimated remaining Platform funds
-  divided by the combined budget. The time below Weekly estimates how long
-  that reserve would last at the combined [current pace](quota-history.md#history-based-depletion-forecasts).
+  two bars for enabled accounts with current readings. **Weekly** weights each
+  account's remaining percentage and [current pace](quota-history.md#history-based-depletion-forecasts)
+  by its monthly plan price, assuming $20 when unknown. The time below the bar
+  estimates how long the combined reserve would last. **Platform API** shows
+  estimated remaining funds divided by the combined budget.
   Five-hour limits, credits and resets stay on individual cards. ChatGPT Credits
   are estimated at $10 per 250 credits and rounded down to whole dollars. A
   positive balance below $1 reads `<$1`; empty balances are hidden. The same conversion applies

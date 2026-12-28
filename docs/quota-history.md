@@ -80,15 +80,18 @@ The remaining percentage comes from the live observation. An explicit reset-firs
 projection, an exhausted companion window or expired activity suppresses the ETA.
 The tooltip gives the projected time and indicates any short-window adjustment.
 
-The Weekly bar divides the mean remaining percentage by the decline in that
-mean at the current measured rates. Each enabled account with a fresh weekly
-reading has equal weight. Idle accounts contribute their remaining quota. Only
-valid recent rates contribute to the decline; the tooltip gives the coverage.
+The Weekly bar averages the remaining percentages of enabled accounts with
+fresh weekly readings, weighted by [monthly plan price](subscription-metadata.md).
+It uses $20 for an unknown price. For example, 34% left on a $200 plan and
+66% on a $20 plan give 36.9% across the pool. Monthly price is an approximate
+measure of relative capacity. The duration divides the sum of weighted remaining
+percentages by the sum of hourly declines with the same weights. Idle accounts
+contribute their remaining quota. Only valid recent rates contribute to the
+decline; the tooltip gives the coverage.
 This estimate assumes the same combined pace as work moves between accounts.
 It excludes future refills, credits and Platform funds. When a reset comes
 first, the label describes the amount of usage the reserve represents. With
-no measurable pace the dashboard shows no duration. Different plans can have
-different absolute limits, so the estimate is approximate.
+no measurable pace the dashboard shows no duration.
 
 The native TUI averages current and historical depletion times when both are
 available. Both dashboards hide expired or disconnected estimates and never show
