@@ -11,6 +11,21 @@ export const persistentVariant = "persistent"
 const persistentModel = "gpt-6.3-astra"
 const MAX_CATALOG_BYTES = 2 * 1024 * 1024
 
+export function hostVariants(model: Model.Info, version: string): Model.Info {
+  const match = /^v?2\.(\d+)\.(\d+)(?:[-+]|$)/.exec(version)
+  const minor = Number(match?.[1])
+  const patch = Number(match?.[2])
+  return {
+    ...model,
+    variants: model.variants.filter(({ id, settings }) => {
+      if (id !== persistentVariant) return true
+      // Custom providers gained the client-owned reminders in OpenCode 2.6.7.
+      if (settings?.reasoningEffort === "disabled") return minor > 6 || (minor === 6 && patch >= 7)
+      return minor >= 6
+    }),
+  }
+}
+
 export function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid ExetRouter metadata.")
   return value as Record<string, unknown>
@@ -22,7 +37,7 @@ function settings(value: unknown): Model.Settings {
   for (const key of ["reasoningEffort", "reasoningSummary", "textVerbosity"]) {
     if (source[key] !== undefined) {
       if (typeof source[key] !== "string" || source[key].length > 128) throw new Error("Invalid ExetRouter metadata.")
-      if (key === "reasoningEffort" && source[key] === "ultra") continue
+      if (key === "reasoningEffort" && ["ultra", "disabled", persistentVariant].includes(source[key])) continue
       result[key] = source[key]
     }
   }
@@ -57,19 +72,26 @@ export function parseModels(value: unknown): Model.Info[] {
       if (typeof variant.id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(variant.id)) throw new Error("Invalid ExetRouter metadata.")
       const variantID = Model.VariantID.make(variant.id)
       const source = object(variant.settings ?? {})
-      if (variant.id === "ultra" || source.reasoningEffort === "ultra") return { id: variantID, settings: undefined }
+      if (variant.id === "ultra" || variant.id === "disabled" || source.reasoningEffort === "ultra") return { id: variantID, settings: undefined }
       if (variant.id === persistentVariant) {
-        // Accept this one native option on the reviewed model, not remote
-        // experimental settings, reasoning efforts, or arbitrary payloads.
+        // Reconstruct just the reviewed variant for each backend.
+        if (id !== persistentModel) return { id: variantID, settings: undefined }
+        if (source.reasoningEffort === "disabled" && source.experimental === undefined) {
+          return {
+            id: variantID,
+            settings: { reasoningEffort: "disabled", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] },
+          }
+        }
         const experimental = object(source.experimental ?? {})
         const persistent = object(experimental.persistentReasoning ?? {})
         return {
           id: variantID,
-          settings: id === persistentModel && persistent.deadline === "24h"
+          settings: source.reasoningEffort !== "disabled" && persistent.deadline === "24h"
             ? { experimental: { persistentReasoning: { deadline: "24h" } } }
             : undefined,
         }
       }
+      if (source.reasoningEffort === "disabled" || source.reasoningEffort === persistentVariant) return { id: variantID, settings: undefined }
       return { id: variantID, settings: settings(source) }
     })
     if (new Set(variants.map((v) => v.id)).size !== variants.length) throw new Error("Invalid ExetRouter metadata.")

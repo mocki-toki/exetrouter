@@ -99,9 +99,13 @@ auxiliary calls and other chats do not change it. It stays hidden until the
 observed account matches the local profile, and never shows the router's
 global recommendation as the chat's account.
 
-For GPT-6.3 Astra on a direct Platform route, choose the **persistent** variant
-in OpenCode 2.6. The variant uses the public Responses deadline and hosted
-clock. See [Persistent reasoning and routing](openai-api.md#responses-input-and-compaction).
+For GPT-6.3 Astra, update the server plugin and router together, then choose
+**persistent**. On Codex subscriptions (including shared models), OpenCode
+2.6.7 or later supplies the instructions, deadline and time reminders when
+the pool supports the mode. Direct Platform routes use the public Responses
+deadline and hosted clock in OpenCode 2.6. Switching back to an ordinary
+effort ends the client-managed budget. Refresh old static exports to remove
+Ultra. See [Persistent reasoning and routing](openai-api.md#responses-input-and-compaction).
 
 ExetRouter's [MCP image tools](mcp.md) remain available. The removed Electron
 image renderer is not part of the Rune dashboard.

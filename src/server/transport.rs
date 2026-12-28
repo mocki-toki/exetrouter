@@ -1635,6 +1635,9 @@ fn requests_ultra(payload: &Value) -> bool {
 }
 
 fn persistent_route_error(account: i64, payload: &Value) -> Option<&'static str> {
+    if account < 0 && crate::platform::codex_persistent_reasoning(payload) {
+        return Some("Codex Persistent mode requires a Codex subscription route");
+    }
     if crate::platform::persistent_reasoning(payload) {
         if payload["background"] == true {
             return Some("Persistent reasoning requires a connected Responses client; background jobs are not supported");
@@ -1642,8 +1645,6 @@ fn persistent_route_error(account: i64, payload: &Value) -> Option<&'static str>
         if account > 0 {
             return Some("Public Persistent reasoning requires a Platform route");
         }
-    } else if account < 0 && crate::platform::codex_persistent_reasoning(payload) {
-        return Some("Codex Persistent mode requires a Codex subscription route");
     }
     None
 }

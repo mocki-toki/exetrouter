@@ -468,8 +468,11 @@ async fn platform_persistent_preserves_deadlines_and_clock_items_across_response
     });
     for rejected in [
         json!({"model":model,"input":"Synthetic subscription turn","reasoning":{"effort":"disabled"}}),
+        json!({"model":model,"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}},{"role":"user","content":"Synthetic continuation"}],"reasoning":body["reasoning"]}),
         json!({"model":model,"input":"Synthetic detached job","background":true,"reasoning":body["reasoning"]}),
     ] {
+        assert!(!transfer_safe(&rejected));
+        assert!(!replay_safe(&rejected));
         let response = api.post("responses", &rejected).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(

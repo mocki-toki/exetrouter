@@ -96,8 +96,11 @@ HTTP JSON is assembled from upstream SSE/completed items; SSE preserves event fi
 in Chat, Responses and configuration updates return `unsupported_parameter`
 before generation. Choose another advertised effort in saved configurations.
 
-**GPT-6.3 Astra Persistent:** Codex clients preserve their native subscription
-mode. For a Platform-routed Astra, a Responses client can request public
+**GPT-6.3 Astra Persistent:** On subscription routes, Codex and OpenCode 2.6.7
+manage their own deadlines and reminders. Select `persistent` in the client.
+Its Responses wire effort is `disabled`, including in configuration updates.
+Sending this value alone from a script does not add the client instructions
+or clock. For a Platform-routed Astra, a Responses client can request public
 Persistent reasoning with `reasoning.experimental.persistent.deadline: "24h"`
 and the hosted `clock` tool. Omit a fixed reasoning effort. ExetRouter forwards
 the timing items and clock events so a stateless client can replay them with

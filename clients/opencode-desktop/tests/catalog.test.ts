@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { test } from "node:test"
 import { Schema } from "effect"
-import { Catalog, loadModels, parseModels, type Auth } from "../src/catalog"
+import { Catalog, hostVariants, loadModels, parseModels, type Auth } from "../src/catalog"
 import { options, apiURL } from "../src/options"
 import { CatalogStatus } from "../src/schemas"
 import { catalog, deferred } from "./fixtures"
@@ -50,7 +50,26 @@ test("older catalogs cannot restore Ultra as a default or a variant", () => {
   assert.deepEqual(projected.variants.map(({ id }) => id), ["low", "high", "future"])
 })
 
-test("projects only the reviewed Persistent settings and never sends it as an effort", () => {
+test("Codex Persistent needs host reminders and only accepts reviewed settings", () => {
+  const value = catalog()
+  const models = value.providers.exetrouter.models
+  const model = structuredClone(models["test-reasoner"])
+  model.settings.reasoningEffort = "disabled"
+  const settings = { reasoningEffort: "disabled", include: ["ignored"], body: { ignored: true } }
+  model.variants.push({ id: "persistent", settings }, { id: "alias", settings })
+  Object.assign(models, { "gpt-6.3-astra": model, "gpt-6.2-astra": model })
+  const [, astra, other] = parseModels(value)
+  assert.equal(astra.settings?.reasoningEffort, undefined)
+  assert.equal(other.variants.length, 3)
+  for (const version of ["", "2.5.1", "2.6.0", "2.6.6", "3.0.0"]) assert.equal(hostVariants(astra, version).variants.length, 3)
+  for (const version of ["v2.6.7", "2.6.10", "2.7.0"]) assert.deepEqual(hostVariants(astra, version).variants.at(-1), {
+    id: "persistent", settings: { reasoningEffort: "disabled", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] },
+  })
+  Object.assign(settings, { experimental: { persistentReasoning: { deadline: "24h" } } })
+  assert.equal(parseModels(value)[1].variants.length, 3)
+})
+
+test("projects only the reviewed Platform Persistent settings and never sends it as an effort", () => {
   const value = catalog()
   const models = value.providers.exetrouter.models
   const model = structuredClone(models["test-reasoner"])
@@ -60,6 +79,8 @@ test("projects only the reviewed Persistent settings and never sends it as an ef
   Object.assign(models, { "gpt-6.3-astra": model, "gpt-6.2-astra": model })
   const projected = parseModels(value)
   const astra = projected.find((entry) => entry.id === "gpt-6.3-astra")
+  assert.equal(hostVariants(astra!, "2.6.0").variants.length, 4)
+  assert.equal(hostVariants(astra!, "2.5.1").variants.length, 3)
   assert.deepEqual(astra?.variants.at(-1), {
     id: "persistent", settings: { experimental: { persistentReasoning: { deadline: "24h" } } },
   })

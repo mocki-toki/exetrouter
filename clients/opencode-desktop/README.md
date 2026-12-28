@@ -7,6 +7,11 @@ It uses OpenCode's native Responses client; inference goes directly to
 ExetRouter over HTTP or WebSocket. The native dashboard is the separate
 [Rune plugin](../../docs/opencode-desktop.md#rune-desktop).
 
+Use OpenCode 2.6.7 or later and the plugin and router from the same release
+for GPT-6.3 Astra **Persistent** on Codex subscriptions. Direct Platform
+routes use the hosted clock available in 2.6. Persistent stays on its original
+backend. The catalog omits Ultra; update saved variant selections as needed.
+
 ## Install or update
 
 Requires Node.js 22.12+ and npm. In this directory:
