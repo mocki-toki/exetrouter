@@ -55,6 +55,7 @@ fn usage_observation(value: &Value, now: i64) -> crate::quota::Observation {
         now,
     )
     .with_live_allowed(value["rate_limit"]["allowed"].as_bool() == Some(true))
+    .with_live_credits(value)
     .with_live_absent_windows(
         ["primary", "secondary"]
             .into_iter()

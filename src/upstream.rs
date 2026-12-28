@@ -629,13 +629,14 @@ impl Upstream {
         }
         let selected_model = model.to_owned();
         let model = selected_model.clone();
-        let (mut candidates, earliest, exhausted, thresholds) = self.db.call(move |conn| {
+        let excluded = excluded.to_vec();
+        let (mut candidates, earliest) = self.db.call(move |conn| {
             let now = Utc::now().timestamp();
             let mut stmt=conn.prepare(&format!("SELECT a.id,a.cooldown_until,a.expires_at FROM oauth_accounts a JOIN oauth_models m ON m.account_id=a.id WHERE a.state='active' AND m.model=?1 AND {} ORDER BY a.id", crate::catalog::ROUTABLE_SQL))?;
             let rows=stmt.query_map(params![model,now,crate::catalog::CACHE_TTL_SECONDS,crate::catalog::STALE_GRACE_SECONDS],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,Option<i64>>(1)?,row.get::<_,i64>(2)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
-            let mut candidates=Vec::new();
-            let mut exhausted=Vec::new();
-            let mut thresholds=Vec::new();
+            let mut included = Vec::new();
+            let mut credited = Vec::new();
+            let mut unconfirmed = Vec::new();
             let mut earliest=None;
             for (id,until,expires) in rows {
                 let preference=crate::account_preferences::effective(conn,id)?;
@@ -644,44 +645,37 @@ impl Upstream {
                 let health=crate::health::paused(conn,id,now)?;
                 let wait=match (cooldown,health) { (Some(c),Some(h))=>Some((c.max(h),c>=h)),(Some(c),None)=>Some((c,true)),(None,Some(h))=>Some((h,false)),_=>None };
                 if let Some(wait)=wait { earliest=Some(earliest.map_or(wait,|old:(i64,bool)|if wait.0<old.0 {wait} else {old}));continue; }
-                if expires<=now+60 { continue; }
+                if expires<=now+60 || excluded.contains(&id) { continue; }
                 let summary=crate::quota::summary(conn,id,now)?;
                 let routing=crate::routing::decision(conn,id,now)?;
-                if routing.reached(&summary) { thresholds.push(id); }
-                if summary.windows.iter().any(|window| window.status=="current" && window.used_percent>=100.0 && window.reset_at.is_some_and(|at|at>now)) { exhausted.push(id); }
                 let quota=if summary.status=="observed" { summary.windows.iter().map(|window|window.used_percent).reduce(f64::max) } else { None };
-                candidates.push(crate::pool::Candidate { id,quota,routing });
+                let candidate = crate::pool::Candidate { id, quota, routing };
+                if !summary.included_exhausted(now) {
+                    // Unknown windows cannot establish exhaustion.
+                    included.push(candidate);
+                } else if summary.has_usable_credits(now) {
+                    credited.push(candidate);
+                } else if excluded.is_empty() {
+                    // Preserve the original Codex attempt when Platform is
+                    // unavailable. Never migrate to speculative capacity.
+                    unconfirmed.push(candidate);
+                }
             }
-            Ok((candidates,earliest,exhausted,thresholds))
+            let candidates = if !included.is_empty() {
+                included
+            } else if !credited.is_empty() {
+                credited
+            } else {
+                unconfirmed
+            };
+            Ok((candidates,earliest))
         }).await.map_err(|_|SelectError::UpstreamUnavailable)?;
-        candidates.retain(|candidate| !excluded.contains(&candidate.id));
-        if !excluded.is_empty()
-            || candidates
-                .iter()
-                .any(|candidate| !exhausted.contains(&candidate.id))
-        {
-            candidates.retain(|candidate| !exhausted.contains(&candidate.id));
-        }
         if candidates.is_empty() {
             return Err(wait_error(earliest));
         }
         let mut retry = earliest;
         while !candidates.is_empty() {
-            // Prefer above-threshold capacity, but retain the other tier if
-            // credential/catalog validation rejects every preferred candidate.
-            let preferred = candidates
-                .iter()
-                .filter(|c| !thresholds.contains(&c.id))
-                .cloned()
-                .collect::<Vec<_>>();
-            let Some(reservation) = self.pool.reserve_affinity(
-                if preferred.is_empty() {
-                    &candidates
-                } else {
-                    &preferred
-                },
-                affinity,
-            ) else {
+            let Some(reservation) = self.pool.reserve_affinity(&candidates, affinity) else {
                 break;
             };
             let id = reservation.id;
@@ -733,13 +727,7 @@ impl Upstream {
         self.db
             .call(move |conn| {
                 let now = Utc::now().timestamp();
-                let summary = crate::quota::summary(conn, id, now)?;
-                Ok(summary.cooldown_until.is_some()
-                    || summary.windows.iter().any(|window| {
-                        window.status == "current"
-                            && window.used_percent >= 100.0
-                            && window.reset_at.is_some_and(|at| at > now)
-                    }))
+                Ok(crate::quota::summary(conn, id, now)?.exhausted(now))
             })
             .await
             .map_err(|_| SelectError::UpstreamUnavailable)

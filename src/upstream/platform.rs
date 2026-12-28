@@ -286,7 +286,8 @@ impl Upstream {
                 let quota = crate::quota::summary(&tx, parent, now)?;
                 let ready = !policy.platform()
                     || (quota.status == "observed"
-                        && quota.windows.iter().all(|w| w.remaining_percent > 0.));
+                        && (quota.windows.iter().all(|w| w.remaining_percent > 0.)
+                            || (quota.included_exhausted(now) && quota.has_usable_credits(now))));
                 if ready {
                     return Ok(Some(Recovery::Ready(parent)));
                 }

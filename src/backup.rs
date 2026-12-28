@@ -204,6 +204,7 @@ fn inspect(conn: &Connection, oauth_key: [u8; 32], created_at: i64) -> Result<Re
     if schema != SCHEMA_VERSION {
         return Err("snapshot requires the current database schema".into());
     }
+    crate::store::check_credit_schema(conn)?;
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if integrity != "ok" || conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("snapshot database integrity check failed".into());

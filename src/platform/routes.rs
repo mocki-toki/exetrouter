@@ -106,14 +106,7 @@ pub(crate) fn fallback_eligible(conn: &Connection, model: &str, now: i64) -> Res
         {
             return Ok(false);
         }
-        let summary = crate::quota::summary(conn, id, now)?;
-        if summary.cooldown_until.is_none()
-            && !summary.windows.iter().any(|w| {
-                w.status == "current"
-                    && w.used_percent >= 100.
-                    && w.reset_at.is_some_and(|at| at > now)
-            })
-        {
+        if !crate::quota::summary(conn, id, now)?.exhausted(now) {
             return Ok(false);
         }
     }

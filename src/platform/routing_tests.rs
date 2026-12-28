@@ -157,6 +157,147 @@ async fn exhausted(db: &crate::store::Database) {
     }).await.unwrap();
 }
 
+async fn observe_chatgpt_credits(db: &crate::store::Database, id: i64, balance: f64) {
+    db.call(move |conn| {
+        let now = chrono::Utc::now().timestamp();
+        let order = crate::health::next(conn)?;
+        let event = json!({
+            "type":"codex.rate_limits",
+            "rate_limits":{"secondary":{"used_percent":100,"window_minutes":10080,"reset_at":now+86400}},
+            "credits":{"has_credits":balance>0.0,"unlimited":false,"balance":balance.to_string()}
+        });
+        crate::quota::save(conn,id,0,order,crate::quota::event(&event,now),now)
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn chatgpt_credits_follow_the_last_included_window_and_precede_shared_platform() {
+    let (_dir, db, mock, upstream) = fixture().await;
+    let model = "gpt-6.1-sol";
+    db.call(|conn| {
+        crate::oauth::save(conn,&Vault::new([7;32]),"second-synthetic-account",&crate::oauth::Credentials {access_token:"synthetic-access".into(),refresh_token:"synthetic-refresh".into()},9999999999)?;
+        conn.execute("INSERT INTO oauth_models(account_id,model,display_name,metadata) SELECT 2,model,display_name,metadata FROM oauth_models WHERE account_id=1",[])?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute("UPDATE oauth_accounts SET catalog_updated_at=?1 WHERE id=2",[now])?;
+        conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(2,'secondary',99,10080,?1,?2,1)",params![now+86400,now])?;
+        Resources::Both.set(conn)
+    }).await.unwrap();
+    observe_chatgpt_credits(&db, 1, 25.5).await;
+    assert_eq!(upstream.select(model).await.unwrap().info.id, 2);
+    assert_eq!(
+        upstream
+            .select_continuation(model, None, Some(1))
+            .await
+            .unwrap()
+            .info
+            .id,
+        2
+    );
+    observe_chatgpt_credits(&db, 2, 0.).await;
+    assert_eq!(upstream.select(model).await.unwrap().info.id, 1);
+    assert_eq!(
+        upstream
+            .select_continuation(model, None, Some(2))
+            .await
+            .unwrap()
+            .info
+            .id,
+        1
+    );
+    assert_eq!(upstream.select_replay(model, 1).await.unwrap().info.id, 1);
+    assert!(upstream.linked_platform(model, 1).await.is_err());
+    assert_eq!(upstream.select("gpt-6-astra").await.unwrap().info.id, -1);
+    observe_chatgpt_credits(&db, 2, 3.).await;
+    assert_eq!(
+        upstream
+            .select_continuation(model, None, Some(2))
+            .await
+            .unwrap()
+            .info
+            .id,
+        2
+    );
+    observe_chatgpt_credits(&db, 2, 0.).await;
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE oauth_chatgpt_credits SET observed_at=observed_at-60 WHERE account_id=1",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(upstream.select(model).await.unwrap().info.id, -1);
+    observe_chatgpt_credits(&db, 1, 0.).await;
+    assert_eq!(upstream.select(model).await.unwrap().info.id, -1);
+    assert!(mock.state.lock().unwrap().inferences.is_empty());
+}
+
+#[tokio::test]
+async fn chatgpt_credits_live_recovery_and_exhaustion_preserve_the_websocket() {
+    let (dir, db, mock, upstream) = fixture().await;
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
+    mock.state.lock().unwrap().native_success = true;
+    exhausted(&db).await;
+    let api = Api::open(&dir, &db, upstream).await;
+    let mut socket = response_socket(&api, &[]).await;
+    let mut frame = json!({"type":"response.create","model":"gpt-6.1-sol","input":[{"role":"user","content":"start"}]});
+    send_response_frame(&mut socket, &frame).await;
+    assert_eq!(
+        response_terminal(&mut socket).await["response"]["id"],
+        "resp_platform_1"
+    );
+    db.call(|conn| {
+        conn.execute(
+            "UPDATE oauth_quota_windows SET observed_at=observed_at-61",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    mock.state.lock().unwrap().codex_usage = Some(json!({
+        "rate_limit":{"allowed":true,"primary_window":null,
+            "secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":chrono::Utc::now().timestamp()+86400}},
+        "credits":{"has_credits":true,"unlimited":false,"balance":"8.5"}
+    }));
+    for (prev, next) in [
+        ("resp_platform_1", "resp_native_1"),
+        ("resp_native_1", "resp_native_2"),
+        ("resp_native_2", "resp_platform_2"),
+    ] {
+        if prev == "resp_native_2" {
+            observe_chatgpt_credits(&db, 1, 0.).await;
+        }
+        frame["previous_response_id"] = json!(prev);
+        frame["input"][0]["content"] = json!("continue");
+        send_response_frame(&mut socket, &frame).await;
+        let reply = response_terminal(&mut socket).await;
+        assert_eq!(reply["response"]["id"], next, "{reply}");
+    }
+    let state = mock.state.lock().unwrap();
+    assert_eq!(state.usage_reads, 1);
+    assert_eq!(state.native_inputs.len(), 2);
+    assert_eq!(state.inferences.len(), 2);
+}
+
+#[tokio::test]
+async fn chatgpt_credits_cannot_override_a_confirmed_codex_quota_refusal() {
+    let (dir, db, mock, upstream) = fixture().await;
+    db.call(|conn| Resources::Both.set(conn)).await.unwrap();
+    observe_chatgpt_credits(&db, 1, 20.).await;
+    let api = Api::open(&dir, &db, upstream).await;
+    let body = json!({"model":"gpt-6.1-sol","input":"synthetic quota refusal"});
+    for _ in 0..2 {
+        let response = api.post("responses", &body).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-exetrouter-resource"], "platform");
+    }
+    let state = mock.state.lock().unwrap();
+    assert_eq!(state.native_inferences, 1);
+    assert_eq!(state.inferences.len(), 2);
+}
+
 #[tokio::test]
 async fn platform_catalog_is_observed_source_ordered_and_fallback_is_only_for_all_codex_quota() {
     let (_dir, db, mock, upstream) = fixture().await;

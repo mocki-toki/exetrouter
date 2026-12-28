@@ -25,6 +25,76 @@ pub struct Summary {
     pub windows: Vec<Window>,
     pub cooldown_until: Option<i64>,
     pub cooldown_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_credits: Option<ChatGptCredits>,
+}
+
+/// Shared ChatGPT/Codex usage credits. The provider does not identify their
+/// origin (promotional or purchased) or report the initial balance.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatGptCredits {
+    pub has_credits: bool,
+    pub unlimited: bool,
+    pub balance: Option<f64>,
+    pub spend_blocked: bool,
+    pub observed_at: i64,
+}
+
+impl Summary {
+    pub(crate) fn included_exhausted(&self, now: i64) -> bool {
+        self.windows.iter().any(|w| {
+            w.status == "current" && w.used_percent >= 100. && w.reset_at.is_some_and(|at| at > now)
+        })
+    }
+
+    pub(crate) fn has_usable_credits(&self, now: i64) -> bool {
+        self.cooldown_until.is_none()
+            && self.chatgpt_credits.as_ref().is_some_and(|c| {
+                crate::routing::fresh(c.observed_at, now)
+                    && !c.spend_blocked
+                    && (c.unlimited || (c.has_credits && c.balance.is_none_or(|b| b > 0.)))
+            })
+    }
+
+    pub(crate) fn exhausted(&self, now: i64) -> bool {
+        self.cooldown_until.is_some()
+            || (self.included_exhausted(now) && !self.has_usable_credits(now))
+    }
+}
+
+#[derive(Default)]
+struct CreditUpdate {
+    flags: Option<(bool, bool)>,
+    balance: Option<f64>,
+    // Only the dedicated usage endpoint reports spend controls.
+    spend_blocked: Option<bool>,
+}
+
+impl CreditUpdate {
+    fn parse(has: Option<bool>, unlimited: Option<bool>, balance: &Value) -> Self {
+        let parsed = match balance {
+            Value::Null => None,
+            Value::String(s) if s.len() <= 64 => s.trim().parse::<f64>().ok(),
+            _ => balance.as_f64(),
+        }
+        .filter(|n| n.is_finite());
+        if !balance.is_null() && parsed.is_none() {
+            return Self::default();
+        }
+        Self {
+            flags: has.zip(unlimited),
+            balance: parsed,
+            spend_blocked: None,
+        }
+    }
+
+    fn from_json(value: &Value) -> Self {
+        Self::parse(
+            value["has_credits"].as_bool(),
+            value["unlimited"].as_bool(),
+            &value["balance"],
+        )
+    }
 }
 
 pub(crate) struct Sample {
@@ -37,6 +107,7 @@ pub(crate) struct Sample {
 #[derive(Default)]
 pub(crate) struct Observation {
     windows: Vec<Sample>,
+    credits: Option<CreditUpdate>,
     absent_windows: Vec<&'static str>,
     cooldown: Option<(i64, &'static str)>,
     live_allowed: bool,
@@ -76,6 +147,13 @@ pub(crate) fn retry_at(value: &str, now: i64) -> Option<i64> {
 }
 
 impl Observation {
+    pub(crate) fn with_live_credits(mut self, usage: &Value) -> Self {
+        let mut credits = CreditUpdate::from_json(&usage["credits"]);
+        credits.spend_blocked = Some(usage["spend_control"]["reached"] == true);
+        self.credits = Some(credits);
+        self
+    }
+
     // Only a dedicated live usage GET may authorize recovery, never an
     // inference success, header or unsolicited rate-limit event.
     pub(crate) fn with_live_allowed(mut self, allowed: bool) -> Self {
@@ -120,7 +198,10 @@ impl Observation {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.windows.is_empty() && self.absent_windows.is_empty() && self.cooldown.is_none()
+        self.windows.is_empty()
+            && self.absent_windows.is_empty()
+            && self.cooldown.is_none()
+            && self.credits.is_none()
     }
     pub(crate) fn cooldown_until(&self) -> Option<i64> {
         self.cooldown.map(|(until, _)| until)
@@ -149,6 +230,28 @@ impl Observation {
 
 pub(crate) fn headers(headers: &HeaderMap, status: u16, now: i64) -> Observation {
     let mut result = Observation::default();
+    let flag = |name| {
+        let value = headers.get(name)?.to_str().ok()?;
+        if value == "1" || value.eq_ignore_ascii_case("true") {
+            Some(true)
+        } else if value == "0" || value.eq_ignore_ascii_case("false") {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    if headers.contains_key("x-codex-credits-has-credits")
+        || headers.contains_key("x-codex-credits-unlimited")
+    {
+        let balance = headers
+            .get("x-codex-credits-balance")
+            .map_or(Value::Null, |v| Value::from(v.to_str().unwrap_or_default()));
+        result.credits = Some(CreditUpdate::parse(
+            flag("x-codex-credits-has-credits"),
+            flag("x-codex-credits-unlimited"),
+            &balance,
+        ));
+    }
     for kind in ["primary", "secondary"] {
         let text = |suffix: &str| {
             headers
@@ -209,6 +312,7 @@ pub(crate) fn event(event: &Value, now: i64) -> Observation {
         // Model-specific meters need a model-to-bucket mapping before they can
         // be used as an account-wide quota. Only the shared Codex meter is read.
         if limit.is_none_or(|value| value.trim().eq_ignore_ascii_case("codex")) {
+            result.credits = event.get("credits").map(CreditUpdate::from_json);
             for kind in ["primary", "secondary"] {
                 if let Some(window) = event.get("rate_limits").and_then(|limits| limits.get(kind)) {
                     if let Some(window) = sample(
@@ -316,6 +420,22 @@ pub(crate) fn save(
     if !valid {
         return Ok(());
     }
+    if let Some(credits) = observation.credits {
+        let (has, unlimited) = credits.flags.unzip();
+        tx.execute(
+            "INSERT INTO oauth_chatgpt_credits
+             (account_id,generation,request_order,observed_at,has_credits,unlimited,balance,spend_blocked)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,COALESCE(?8,0))
+             ON CONFLICT(account_id) DO UPDATE SET
+               generation=excluded.generation, request_order=excluded.request_order,
+               observed_at=excluded.observed_at, has_credits=excluded.has_credits,
+               unlimited=excluded.unlimited, balance=excluded.balance,
+               spend_blocked=CASE WHEN generation=excluded.generation THEN COALESCE(?8,spend_blocked)
+                                  ELSE excluded.spend_blocked END
+             WHERE generation<>excluded.generation OR request_order<=excluded.request_order",
+            params![account,generation,order,now,has,unlimited,credits.balance,credits.spend_blocked],
+        )?;
+    }
     if observation.live_allowed && observation.cooldown.is_none() && !observation.windows.is_empty()
     {
         // The order was allocated before the GET. Any subsequently saved
@@ -372,10 +492,21 @@ pub(crate) fn blocked_until(conn: &Connection, account: i64, now: i64) -> Result
 }
 
 pub fn summary(conn: &Connection, account: i64, now: i64) -> Result<Summary> {
-    let (until, source): (Option<i64>, Option<String>) = conn.query_row(
-        "SELECT cooldown_until,cooldown_source FROM oauth_accounts WHERE id=?1",
+    let (until, source, chatgpt_credits): (Option<i64>, Option<String>, _) = conn.query_row(
+        "SELECT a.cooldown_until,a.cooldown_source,c.has_credits,c.unlimited,c.balance,c.spend_blocked,c.observed_at
+         FROM oauth_accounts a LEFT JOIN oauth_chatgpt_credits c
+           ON c.account_id=a.id AND c.generation=a.generation AND c.request_order>a.cooldown_order
+         WHERE a.id=?1",
         [account],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| {
+            let credits = match (row.get(2)?, row.get(3)?) {
+                (Some(has_credits), Some(unlimited)) => Some(ChatGptCredits {
+                    has_credits, unlimited, balance: row.get(4)?, spend_blocked: row.get(5)?, observed_at: row.get(6)?,
+                }),
+                _ => None,
+            };
+            Ok((row.get(0)?, row.get(1)?, credits))
+        },
     )?;
     let until = until.filter(|at| *at > now);
     let mut stmt=conn.prepare("SELECT kind,used_percent,window_minutes,reset_at,observed_at FROM oauth_quota_windows WHERE account_id=?1 ORDER BY kind")?;
@@ -414,6 +545,7 @@ pub fn summary(conn: &Connection, account: i64, now: i64) -> Result<Summary> {
         }
         .into(),
         windows,
+        chatgpt_credits,
         cooldown_until: until,
         cooldown_source: if until.is_some() { source } else { None },
     })
@@ -461,6 +593,95 @@ mod tests {
     }
     fn put(conn: &mut Connection, order: i64, value: Value) {
         save(conn, 1, 0, order, event(&value, 1000), 1000).unwrap();
+    }
+
+    #[test]
+    fn chatgpt_credits_are_independent_ordered_and_generation_scoped() {
+        let mut conn = database();
+        let mut value = rate(100., 2000);
+        value["credits"] =
+            json!({"has_credits":true,"unlimited":false,"balance":"12.50","private":"discard"});
+        put(&mut conn, 2, value.clone());
+        let first = summary(&conn, 1, 1000).unwrap();
+        assert!(first.included_exhausted(1000));
+        assert!(!first.exhausted(1000));
+        assert!(!first.has_usable_credits(999));
+        assert!(first.has_usable_credits(1059));
+        assert!(!first.has_usable_credits(1060));
+        assert_eq!(first.chatgpt_credits.unwrap().balance, Some(12.5));
+        put(&mut conn, 3, rate(100., 2000)); // No credit update.
+        let mut special = value.clone();
+        special["metered_limit_name"] = json!("specific-model");
+        special["credits"] = Value::Null;
+        put(&mut conn, 4, special);
+        assert!(summary(&conn, 1, 1000).unwrap().has_usable_credits(1000));
+
+        let mut h = HeaderMap::new();
+        h.insert("x-codex-credits-has-credits", "1".parse().unwrap());
+        h.insert("x-codex-credits-unlimited", "false".parse().unwrap());
+        h.insert("x-codex-credits-balance", "0".parse().unwrap());
+        let update = headers(&h, 200, 1000);
+        assert!(!update.is_empty() && update.response_headers().is_empty());
+        save(&mut conn, 1, 0, 6, update, 1000).unwrap();
+        put(&mut conn, 5, value.clone());
+        let zero = summary(&conn, 1, 1000).unwrap();
+        assert!(zero.exhausted(1000));
+        assert_eq!(zero.chatgpt_credits.unwrap().balance, Some(0.));
+
+        let blocked = Observation::default().with_live_credits(&json!({
+            "credits": value["credits"], "spend_control": {"reached":true}
+        }));
+        save(&mut conn, 1, 0, 7, blocked, 1000).unwrap();
+        put(&mut conn, 8, value.clone());
+        assert!(summary(&conn, 1, 1000).unwrap().exhausted(1000));
+        let live = Observation::default().with_live_credits(&value);
+        save(&mut conn, 1, 0, 9, live, 1000).unwrap();
+        assert!(!summary(&conn, 1, 1000).unwrap().exhausted(1000));
+        conn.execute("UPDATE oauth_accounts SET generation=1", [])
+            .unwrap();
+        put(&mut conn, 10, value);
+        assert!(summary(&conn, 1, 1000).unwrap().chatgpt_credits.is_none());
+    }
+
+    #[test]
+    fn chatgpt_credits_never_infer_availability_from_an_amount_or_a_reset() {
+        let mut conn = database();
+        put(&mut conn, 1, rate(100., 2000));
+        for (i, (credits, usable)) in [
+            (json!({"has_credits":true,"unlimited":false}), true),
+            (
+                json!({"has_credits":true,"unlimited":false,"balance":"NaN"}),
+                false,
+            ),
+            (
+                json!({"has_credits":false,"unlimited":false,"balance":500}),
+                false,
+            ),
+            (
+                json!({"has_credits":true,"unlimited":false,"balance":-2}),
+                false,
+            ),
+            (json!({"has_credits":false,"unlimited":true}), true),
+            (Value::Null, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let update = Observation::default().with_live_credits(&json!({
+                "credits":credits, "rate_limit_reset_credits":{"available_count":4}
+            }));
+            save(&mut conn, 1, 0, 2 + i as i64, update, 1000).unwrap();
+            assert_eq!(
+                summary(&conn, 1, 1000).unwrap().has_usable_credits(1000),
+                usable
+            );
+        }
+        put(
+            &mut conn,
+            2,
+            json!({"type":"codex.rate_limits","credits":{"unlimited":true,"has_credits":true}}),
+        );
+        assert!(summary(&conn, 1, 1000).unwrap().chatgpt_credits.is_none());
     }
 
     #[test]

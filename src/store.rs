@@ -26,9 +26,21 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/020_platform_manual_balance.sql"),
     include_str!("migrations/021_routing_resources.sql"),
     include_str!("migrations/022_platform_poll.sql"),
+    include_str!("migrations/023_chatgpt_credits.sql"),
 ];
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 const QUEUE_CAPACITY: usize = 32;
+
+// A development database can have the same user_version with a different
+// migration. Refuse it before startup recovery or accepting a snapshot.
+pub(crate) fn check_credit_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT account_id,generation,request_order,observed_at,has_credits,unlimited,balance,spend_blocked
+         FROM oauth_chatgpt_credits LIMIT 0",
+    )
+    .map_err(|_| "incompatible credit schema; verify the migration history before upgrading")?;
+    Ok(())
+}
 
 /// Version zero includes databases created by the original prototype.
 pub fn init(conn: &Connection) -> Result<()> {
@@ -43,6 +55,7 @@ pub fn init(conn: &Connection) -> Result<()> {
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", index + 1)?;
     }
+    check_credit_schema(&tx)?;
     tx.execute("UPDATE quota_activation_attempts SET status='unknown' WHERE status='pending' AND attempted_at<=?1", [chrono::Utc::now().timestamp()-60])?;
     tx.execute("UPDATE automatic_reset_attempts SET status='unknown' WHERE status='submitted' AND attempted_at<=?1", [chrono::Utc::now().timestamp()-120])?;
     crate::quota_history::prune(&tx, chrono::Utc::now().timestamp())?;
@@ -78,6 +91,7 @@ impl Database {
                     "This command requires an initialized database with the current schema".into(),
                 );
             }
+            check_credit_schema(&conn)?;
             crate::discovery::initialize(&conn)?;
             Ok(conn)
         })
@@ -158,6 +172,42 @@ impl Database {
 mod tests {
     use super::*;
     use crate::{authenticate, create_token, create_user};
+
+    #[test]
+    fn same_version_without_credit_migration_is_not_compatible() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        conn.execute_batch("DROP TABLE oauth_chatgpt_credits;")
+            .unwrap();
+        assert!(init(&conn)
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible credit schema"));
+    }
+
+    #[test]
+    fn chatgpt_credits_migration_does_not_infer_a_balance_or_change_account_state() {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in &MIGRATIONS[..22] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version=22;
+            INSERT INTO oauth_accounts(account_id,state,encrypted_credentials,expires_at,created_at,cooldown_until,cooldown_source) VALUES('fixture','active',X'00',9999,100,2000,'upstream_reset');
+            INSERT INTO account_routing_metadata VALUES(1,0,1,1000,1,'{\"available_count\":1}');").unwrap();
+        for _ in 0..2 {
+            init(&conn).unwrap();
+            let q = crate::quota::summary(&conn, 1, 1000).unwrap();
+            assert!(q.chatgpt_credits.is_none());
+            assert_eq!(q.cooldown_until, Some(2000));
+            assert!(!conn
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap());
+            conn.execute_batch("DROP TABLE oauth_chatgpt_credits; PRAGMA user_version=22;")
+                .unwrap();
+        }
+    }
 
     #[test]
     fn cycle_budget_migration_removes_manual_state_and_preserves_usage_prices() {

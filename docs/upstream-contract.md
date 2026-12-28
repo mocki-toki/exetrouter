@@ -14,6 +14,14 @@ Reviewed client revisions live in [protocol-sources.json](protocol-sources.json)
 
 ## Protocol
 
+The general Codex meter reports optional `credits` on `wham/usage` and
+`codex.rate_limits`, and `x-codex-credits-{has-credits,unlimited,balance}` on
+HTTP responses. See the [Codex parser](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/codex-api/src/rate_limits.rs).
+Use only typed availability flags, finite numeric balances and the usage
+spending restriction. The observation follows the credential generation and
+request order. Model-specific meters and Platform traffic cannot supply an
+account's ChatGPT credit balance. See [routing](account-pool.md#chatgpt-credits).
+
 | Operation | Upstream behavior |
 | --- | --- |
 | OAuth | `https://auth.openai.com`, public client ID `app_EMoamEEZ73f0CkXaXp7hrann`; device usercode/token flow, PKCE `/oauth/token` exchange and refresh-token grant. Credentials use a separate AEAD key. |
@@ -67,7 +75,7 @@ Opaque reasoning, compaction and encrypted function arguments are returned in au
 
 The [pinned rate-limit parser](https://github.com/openai/codex/blob/01fc69f4026735edfdf6789820549727a4867b11/codex-rs/codex-api/src/rate_limits.rs) defines primary/secondary headers and `codex.rate_limits` events. Store used percentage, reported duration, reset time and observation order. Remaining percentage is `max(100-used, 0)`, not a token/credit estimate. Duration labels use actual minutes; stale or elapsed observations remain historical, and missing values stay unknown.
 
-Only the general Codex percentage meter is implemented. Native images/search additionally retain endpoint-scoped rejection pauses without inventing feature percentages or spending credits; see [native tools and schema 13](native-tools.md). Separate model meters/credits need a verified bucket contract. A 100% observation alone does not prohibit generation because credits may allow it.
+Only the general Codex meter and shared ChatGPT Credits affect account-wide quota routing. Model-specific meters need a verified bucket contract. Native images/search additionally retain endpoint-scoped rejection pauses; see [native tools and schema 13](native-tools.md). A 100% observation alone does not prohibit generation because credits may allow it.
 
 HTTP/handshake/wrapped WS 429 or recognized explicit limit errors create cooldown. Expiry uses the latest valid `Retry-After` and corresponding exhausted-window/error reset; without either, use a marked local 60-second backoff. Inspect bounded errors for reset information without persisting or exposing their contents.
 

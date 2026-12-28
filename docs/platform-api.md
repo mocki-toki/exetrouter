@@ -222,7 +222,10 @@ Platform submission or accounting. A rejected WebSocket switch keeps the
 existing upstream binding. The OpenCode plugin uses portable summary compaction instead.
 
 With both resources enabled, Codex remains first choice. Same-model Platform
-fallback requires exhaustion of **every eligible Codex subscription for that model**.
+fallback requires exhaustion of **every eligible Codex subscription for that model**,
+including [freshly confirmed ChatGPT Credits](account-pool.md#chatgpt-credits).
+The shared credit balance can include purchased credits. A current Codex quota
+rejection overrides the earlier credit observation.
 Unknown quota, authentication failures, expired credentials or operational backoff
 do not authorize API spending as a substitute. A recognized pre-generation quota
 refusal can trigger the existing bounded fallback; uncertain submitted inference
@@ -239,7 +242,8 @@ unknown outcomes on interruption/restart.
 
 For an existing chat, a Codex account and its configured Platform project are
 paired. When Platform serves the chat, the next portable request returns to the
-same Codex account as soon as a fresh observation confirms usable quota (or the
+same Codex account as soon as a fresh observation confirms usable quota or
+available ChatGPT Credits on an exhausted window (or the
 operator selects Codex-only). Ordinary model, availability and backoff checks
 continue to apply. If the linked subscription's quota is stale or unknown, the
 router can refresh it with a bounded read of Codex usage before routing the next

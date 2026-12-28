@@ -175,6 +175,7 @@ mod tests {
     fn quota(now: i64) -> Summary {
         Summary {
             status: "current".into(),
+            chatgpt_credits: None,
             cooldown_until: None,
             cooldown_source: None,
             windows: vec![crate::quota::Window {
