@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.17.0
+
+- Distribute new dialogs using [weekly capacity](https://github.com/mocki-toki/exetrouter/blob/v0.17.0/docs/account-pool.md#weekly-capacity), remaining quota and time to reset (#31). Default weights are 1× for Plus and 10×, 20× and 50× for Pro 100, 200 and 500. Existing dialogs keep their account affinity. Reset eligibility is unchanged.
+- Set per-plan overrides in `weekly_capacity.plans` on the server or standalone connection. Restart the API to apply changes. Nix profiles support `extraConfig.weekly_capacity` and restart managed services when the profile changes.
+- **Model Guard:** with default settings, the estimated weekly probe budget doubles for the three Pro plans. Set `api_equivalent_usd_per_week` per plan to adjust it. Existing `weekly_capacity_usd` overrides still take precedence.
+- Update `exr` and the Rune dashboard to use the same capacity weights for the Weekly percentage and time estimate. Rune 0.1.6 excludes unknown plans from the aggregate and keeps the price-based estimate with older clients or servers.
+- The database remains on schema 24. No migration is required from 0.16.x.
+
 ## 0.16.1
 
 - Configure simultaneous client WebSockets with `exrd serve --websockets-global` and `--websockets-per-user` (#29). Defaults remain 64 in total and 12 per user. The per-user limit can now exceed 64 if the global limit allows it. Generation limits are unchanged.
