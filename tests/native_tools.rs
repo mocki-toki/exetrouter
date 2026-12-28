@@ -179,7 +179,6 @@ impl Fixture {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
         let url = format!("http://{address}");
         let (stop, stopped) = oneshot::channel();
         let config = ServeConfig {
@@ -192,9 +191,15 @@ impl Fixture {
             websockets_per_user: 8,
             fast_mode: false,
         };
-        let server = tokio::spawn(server::serve(db.clone(), vec![1; 32], config, async {
-            let _ = stopped.await;
-        }));
+        let server = tokio::spawn(server::serve_on(
+            listener,
+            db.clone(),
+            vec![1; 32],
+            config,
+            async {
+                let _ = stopped.await;
+            },
+        ));
         let fixture = Self {
             dir,
             db,

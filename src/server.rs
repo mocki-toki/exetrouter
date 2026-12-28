@@ -171,6 +171,24 @@ pub async fn serve(
     config: ServeConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
+    let listener = TcpListener::bind(config.listen).await?;
+    serve_on(listener, db, key, config, shutdown).await
+}
+
+/// Keep an ephemeral port reserved between discovery and startup.
+pub async fn serve_on(
+    listener: TcpListener,
+    db: Database,
+    key: Vec<u8>,
+    config: ServeConfig,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<()> {
+    let actual_address = listener.local_addr()?;
+    if config.listen.ip() != actual_address.ip()
+        || (config.listen.port() != 0 && config.listen.port() != actual_address.port())
+    {
+        return Err("listener does not match the configured address".into());
+    }
     if !(1..=usize::from(MAX_GENERATIONS_PER_USER)).contains(&config.generations_per_user) {
         return Err("per-user generation limit must be between 1 and 100".into());
     }
@@ -199,9 +217,6 @@ pub async fn serve(
         stopped: stopped.clone(),
     });
     let shutdown_db = state.db.clone();
-    // A failed TCP bind must not leave a newly-created Unix socket behind.
-    let listener = TcpListener::bind(config.listen).await?;
-    let actual_address = listener.local_addr()?;
     let (control_listener, socket_guard) = SocketGuard::bind(config.socket)?;
     let recovered = state
         .db

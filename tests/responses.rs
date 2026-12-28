@@ -220,7 +220,6 @@ impl Fixture {
         );
         let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = reservation.local_addr().unwrap();
-        drop(reservation);
         let url = format!("http://{address}");
         let (stop, stopped) = oneshot::channel();
         let serve_db = db.clone();
@@ -234,9 +233,15 @@ impl Fixture {
             websockets_per_user: limit,
             fast_mode,
         };
-        let server = tokio::spawn(server::serve(serve_db, vec![1; 32], config, async {
-            let _ = stopped.await;
-        }));
+        let server = tokio::spawn(server::serve_on(
+            reservation,
+            serve_db,
+            vec![1; 32],
+            config,
+            async {
+                let _ = stopped.await;
+            },
+        ));
         for _ in 0..100 {
             if reqwest::get(format!("{url}/healthz")).await.is_ok() {
                 break;
