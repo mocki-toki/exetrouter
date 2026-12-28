@@ -91,6 +91,27 @@ fn runtime_lock_busy(file: &fs::File, mode: libc::c_int) -> Result<bool> {
     }
 }
 
+/// A shared probe can briefly block an exclusive lock without an API owner.
+async fn runtime_owner_present(file: &fs::File, serve: bool) -> Result<bool> {
+    if !serve {
+        return runtime_lock_busy(file, libc::LOCK_SH);
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        if !runtime_lock_busy(file, libc::LOCK_EX)? {
+            return Ok(false);
+        }
+        if runtime_lock_busy(file, libc::LOCK_SH)? {
+            return Ok(true);
+        }
+        runtime_lock_busy(file, libc::LOCK_UN)?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Standalone runtime lock remained busy with readers".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 fn guard_policy(root: &Path) -> Result<crate::server_config::ModelGuard> {
     let path = root.join("model-guard.json");
     match fs::symlink_metadata(&path) {
@@ -202,17 +223,17 @@ impl Local {
             Err(error) => return Err(error.into()),
             Ok(file) => {
                 private_file(&lock_path)?;
-                let mode = if serve { libc::LOCK_EX } else { libc::LOCK_SH };
-                if runtime_lock_busy(&file, mode)? {
+                if runtime_owner_present(&file, serve).await? {
                     let metadata = private_file(&endpoint).and_then(|_| Ok(fs::read(&endpoint)?));
                     // The owner could have stopped while the endpoint was read.
-                    if serve || runtime_lock_busy(&file, mode)? {
+                    if runtime_owner_present(&file, serve).await? {
                         running = Some(
                             serde_json::from_slice::<Value>(&metadata?)
                                 .map_err(|_| "Local endpoint metadata unavailable")?,
                         );
                     }
-                } else if serve {
+                }
+                if serve && running.is_none() {
                     match fs::remove_file(&endpoint) {
                         Ok(()) => {}
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -464,6 +485,23 @@ impl Drop for Local {
 mod tests {
     use super::mock;
     use super::*;
+
+    #[tokio::test]
+    async fn startup_retries_a_passive_reader_instead_of_attaching() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("runtime.lock");
+        let reader = fs::File::create(&path)?;
+        let startup = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        assert!(!runtime_lock_busy(&reader, libc::LOCK_SH)?);
+        let (owner_present, ()) = tokio::join!(runtime_owner_present(&startup, true), async {
+            tokio::task::yield_now().await;
+            drop(reader);
+        });
+        assert!(!owner_present?);
+        let probe = fs::File::open(root.path().join("runtime.lock"))?;
+        assert!(runtime_owner_present(&probe, false).await?);
+        Ok(())
+    }
 
     async fn probe_capacity_usd(local: &Local) -> Result<f64> {
         let capacity = local.upstream.weekly_capacity.clone();
