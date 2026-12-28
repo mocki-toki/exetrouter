@@ -168,6 +168,24 @@ impl Drop for SocketGuard {
     }
 }
 
+/// Also checked by exrd before it opens the database and saves routing policy.
+pub fn validate_websocket_limits(per_user: usize, global: usize) -> Result<()> {
+    if !(1..=Semaphore::MAX_PERMITS).contains(&global) {
+        return Err(format!(
+            "--websockets-global must be between 1 and {}",
+            Semaphore::MAX_PERMITS
+        )
+        .into());
+    }
+    if !(1..=global).contains(&per_user) {
+        return Err(format!(
+            "--websockets-per-user must be between 1 and {global} (--websockets-global)"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// The caller installs signal handlers before entering this function.
 pub async fn serve(
     db: Database,
@@ -197,14 +215,7 @@ pub async fn serve_on(
     if !(1..=usize::from(MAX_GENERATIONS_PER_USER)).contains(&config.generations_per_user) {
         return Err("per-user generation limit must be between 1 and 100".into());
     }
-    if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&config.websockets_global) {
-        return Err("global WebSocket limit must be positive and within semaphore capacity".into());
-    }
-    if !(1..=config.websockets_global).contains(&config.websockets_per_user) {
-        return Err(
-            "per-user WebSocket limit must be between 1 and the global WebSocket limit".into(),
-        );
-    }
+    validate_websocket_limits(config.websockets_per_user, config.websockets_global)?;
     let (stop, stopped) = watch::channel(false);
     let jobs = TaskTracker::new();
     let state = Arc::new(AppState {

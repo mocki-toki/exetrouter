@@ -276,9 +276,12 @@ async fn run() -> Result<()> {
         fast_mode,
         routing_resources,
         platform_codex_fallback,
+        websockets_per_user,
+        websockets_global,
         ..
     } = &mut args.command
     {
+        server::validate_websocket_limits(*websockets_per_user, *websockets_global)?;
         if gateway_uid.is_none() {
             *gateway_uid = saved.gateway_uid;
         }

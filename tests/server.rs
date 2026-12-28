@@ -38,6 +38,10 @@ impl Server {
     }
 
     fn start() -> Self {
+        Self::start_with_args(&[])
+    }
+
+    fn start_with_args(args: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("server-config.json");
         fs::write(&config, "{}").unwrap();
@@ -84,6 +88,7 @@ impl Server {
                 &unsafe { libc::geteuid() }.to_string(),
                 "--allow-same-uid-for-dev",
             ])
+            .args(args)
             .stdout(Stdio::null())
             .stderr(fs::File::create(dir.path().join("server.log")).unwrap())
             .spawn()
@@ -320,6 +325,55 @@ fn doctor_shares_global_client_presence_without_foreign_token_metadata_or_manage
     assert_eq!(usage["result"]["rows"].as_array().unwrap().len(), 1);
     assert!(!usage.to_string().contains("foreign-private-label"));
     assert!(!usage.to_string().contains(&foreign.token.id));
+}
+
+#[test]
+fn websocket_limits_can_exceed_64_independently_of_generations() {
+    let server = Server::start_with_args(&[
+        "--websockets-global",
+        "1000",
+        "--websockets-per-user",
+        "100",
+    ]);
+    let report = server.control(json!({"action":"doctor"}));
+    let limits = &report["result"]["limits"];
+    assert_eq!(limits["websockets"]["global_limit"], 1000);
+    assert_eq!(limits["websockets"]["per_user_limit"], 100);
+    assert_eq!(limits["generations"]["global_limit"], 64);
+    assert_eq!(limits["generations"]["per_user_limit"], 12);
+}
+
+#[test]
+fn invalid_websocket_limits_are_rejected_before_accessing_server_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("server-config.json");
+    fs::write(&config, "{}").unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    // Leave keys and the database absent: invalid flags must fail before loading them.
+    for (global, per_user, expected) in [
+        (0, 1, "--websockets-global"),
+        (
+            tokio::sync::Semaphore::MAX_PERMITS + 1,
+            1,
+            "--websockets-global",
+        ),
+        (64, 0, "--websockets-per-user"),
+        (64, 65, "--websockets-per-user"),
+    ] {
+        let output = Server::command(&dir)
+            .args([
+                "serve",
+                "--websockets-global",
+                &global.to_string(),
+                "--websockets-per-user",
+                &per_user.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 #[test]
