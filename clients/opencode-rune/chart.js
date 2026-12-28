@@ -200,7 +200,7 @@ function createChart(ctx, redraw) {
                 const text = history
                     ? n == null
                         ? "Not observed"
-                        : `${percent(n)} left`
+                        : percent(n, line.percentDigits)
                     : data.formatValue(n) + (sample?.partial ? " (partial)" : "");
                 tooltip.push(
                     ui.row({ w: "full", align: "center", gap: 8, justify: "between", wrap: true }, [

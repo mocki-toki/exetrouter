@@ -1,8 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.16.0
 
-- Add opt-in [model guard](docs/model-guard.md) to the CLI, TUI and OpenCode dashboard. Confirmed downgrades terminate the affected session; inconclusive checks block submission. Review schema 23 rollback and install the pinned offline data before enabling. Building from source now requires Rust 1.89 for the detector dependency.
+- Redesign Rune Overview with weekly forecasts, a separate Platform API summary, estimated credit balances and clearer account availability. Update the Rune dashboard from this release.
+- Add opt-in [Model Guard](https://github.com/mocki-toki/exetrouter/blob/v0.16.0/docs/model-guard.md) for shared and standalone servers. Background checks consume quota; confirmed session downgrades end the affected conversation. Install the matching OpenCode server plugin for independent fork identities.
+- Review the [schema 24 upgrade and rollback](https://github.com/mocki-toki/exetrouter/blob/v0.16.0/docs/model-guard.md#schema-24-and-rollback) before upgrading. Existing tokens inherit the default (off). Native installations need pinned detector data only when using Model Guard. Source builds require Rust 1.89 or newer.
+
+## 0.15.0
+
+- Enable GPT-6.3 Astra Persistent on supported Codex subscriptions in OpenCode 2.6.7+, including shared models. Update `clients/opencode-desktop` from this tag or regenerate your V2 export. Codex retains its native budget and clock. Direct Platform routes retain hosted timing. Persistent cannot switch between these backends.
+- Remove Ultra from model catalogs and reject explicit Ultra requests before generation. Choose another advertised effort in saved configurations.
+- Prefer included Codex usage, then fresh ChatGPT Credits, then enabled same-model Platform API fallback. ChatGPT Credits may include purchased funds. Review the [schema 23 upgrade and rollback](docs/account-pool.md#schema-23-upgrade-and-rollback).
+- Show ChatGPT credit observations separately from rate-limit resets. Use compact native progress rings in OpenCode Dashboard account cards and details.
+- Include the Platform daily Costs freshness fixes from 0.14.2 and 0.14.3. Keep test ports reserved through server startup.
 
 ## 0.14.3
 

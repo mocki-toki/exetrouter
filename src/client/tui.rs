@@ -1222,6 +1222,7 @@ fn account_ranges(value: &Value, width: u16) -> Vec<(u16, u16)> {
                     chrono::Utc::now().timestamp(),
                 )) + u16::from(account["refresh_error"].is_string())
                     + u16::from(render::weekly_activation(account).is_some())
+                    + u16::from(account["quota"]["chatgpt_credits"]["observed_at"].is_i64())
                     + if account["platform"].is_object() {
                         3
                     } else {
@@ -2084,6 +2085,8 @@ fn overview(frame: &mut Frame<'_>, area: Rect, state: &State, value: &Value) {
         y += 1;
         for line in [
             expiring.then(|| credit_warning(&account)),
+            render::chatgpt_credits(&account, chrono::Utc::now().timestamp())
+                .map(|text| Line::styled(text, Style::default().fg(Color::Gray))),
             render::weekly_activation(&account)
                 .map(|text| Line::styled(text, Style::default().fg(Color::Gray))),
             account["refresh_error"]

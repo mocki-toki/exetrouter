@@ -65,10 +65,6 @@ exr models --json --format openai-json
           {
             "description": "Max",
             "effort": "max"
-          },
-          {
-            "description": "Ultra",
-            "effort": "ultra"
           }
         ],
         "truncation_policy": {
@@ -134,10 +130,6 @@ exr models --json --format codex-json
         {
           "description": "Max",
           "effort": "max"
-        },
-        {
-          "description": "Ultra",
-          "effort": "ultra"
         }
       ],
       "truncation_policy": {
@@ -207,9 +199,6 @@ exr models --json --format opencode-v1-json --model exetrouter/gpt-5.6-sol
             },
             "none": {
               "disabled": true
-            },
-            "ultra": {
-              "reasoningEffort": "ultra"
             },
             "xhigh": {
               "reasoningEffort": "xhigh"
@@ -297,12 +286,6 @@ exr models --json --format opencode-v2-json --model exetrouter/gpt-5.6-sol
               "id": "max",
               "settings": {
                 "reasoningEffort": "max"
-              }
-            },
-            {
-              "id": "ultra",
-              "settings": {
-                "reasoningEffort": "ultra"
               }
             }
           ]

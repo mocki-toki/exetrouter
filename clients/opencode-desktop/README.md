@@ -14,6 +14,11 @@ and session headers, so terminating one conversation does not block the others.
 Use Tokens in Rune or `exr` to select Default, On or Off. The server owns policy;
 client headers cannot turn verification off.
 
+Use OpenCode 2.6.7 or later and the plugin and router from the same release
+for GPT-6.3 Astra **Persistent** on Codex subscriptions. Direct Platform
+routes use the hosted clock available in 2.6. Persistent stays on its original
+backend. The catalog omits Ultra; update saved variant selections as needed.
+
 ## Install or update
 
 Requires Node.js 22.12+ and npm. In this directory:

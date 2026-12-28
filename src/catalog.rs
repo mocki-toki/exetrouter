@@ -116,6 +116,33 @@ fn codex_source() -> String {
     "codex".into()
 }
 
+/// Apply the same effort policy to fresh descriptors, existing caches and
+/// model exports read from older servers. Service tiers are independent.
+pub(crate) fn filter_efforts(meta: &mut Value) {
+    if let Some(levels) = meta
+        .get_mut("supported_reasoning_levels")
+        .and_then(Value::as_array_mut)
+    {
+        levels.retain(|level| level["effort"] != "ultra");
+    }
+    if meta["default_reasoning_level"] == "ultra" {
+        meta["default_reasoning_level"] = meta["supported_reasoning_levels"]
+            .as_array()
+            .and_then(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|level| level["effort"].as_str())
+                    .find(|&effort| effort != PERSISTENT_VARIANT && effort != "disabled")
+            })
+            .map_or(Value::Null, Value::from);
+    }
+    if meta["multi_agent_reasoning_effort"] == "ultra" {
+        meta.as_object_mut()
+            .unwrap()
+            .remove("multi_agent_reasoning_effort");
+    }
+}
+
 /// Presentation only: model IDs and request parameters never pass through this.
 pub fn display_name(name: &str) -> String {
     name.replace('-', " ")
@@ -146,6 +173,7 @@ impl Model {
         self.display_name = display_name(&self.display_name);
         self.capabilities.clear();
         if let Some(meta) = &mut self.metadata {
+            filter_efforts(meta);
             meta["display_name"] = json!(self.display_name);
             if meta["supported_reasoning_levels"]
                 .as_array()
@@ -201,6 +229,7 @@ impl Model {
         if serde_json::to_vec(&metadata)?.len() > 262_144 {
             return Err("model metadata exceeds 256 KiB".into());
         }
+        filter_efforts(&mut metadata);
         for field in [
             "context_window",
             "max_context_window",
@@ -399,26 +428,35 @@ fn opencode_model(model: &Model, v1: bool) -> Result<Value> {
     let levels = meta["supported_reasoning_levels"]
         .as_array()
         .ok_or("model reasoning levels unavailable")?;
-    // Codex owns its Persistent harness; its catalog label is not an API effort.
+    // Both clients manage their own reminders on subscription routes.
     let standard_levels = || {
         levels
             .iter()
             .filter_map(|level| level["effort"].as_str())
-            .filter(|&effort| effort != PERSISTENT_VARIANT)
+            .filter(|&effort| !matches!(effort, PERSISTENT_VARIANT | "disabled"))
     };
     let mut variants = standard_levels()
         .map(|effort| json!({"id":effort,"settings":{"reasoningEffort":effort}}))
         .collect::<Vec<_>>();
-    if !v1 && model.source == "platform" && model.id == PERSISTENT_MODEL {
-        variants.push(json!({
-            "id":PERSISTENT_VARIANT,
-            "settings":{"experimental":{"persistentReasoning":{"deadline":"24h"}}}
-        }));
+    if !v1 && model.id == PERSISTENT_MODEL {
+        if model.source == "platform" {
+            variants.push(json!({
+                "id":PERSISTENT_VARIANT,
+                "settings":{"experimental":{"persistentReasoning":{"deadline":"24h"}}}
+            }));
+        } else if model.source == "codex"
+            && levels.iter().any(|l| l["effort"] == PERSISTENT_VARIANT)
+        {
+            variants.push(json!({
+                "id":PERSISTENT_VARIANT,
+                "settings":{"reasoningEffort":"disabled","reasoningSummary":"auto","include":["reasoning.encrypted_content"]}
+            }));
+        }
     }
     let mut settings = json!({});
     if let Some(effort) = meta["default_reasoning_level"]
         .as_str()
-        .filter(|&effort| effort != PERSISTENT_VARIANT)
+        .filter(|&effort| !matches!(effort, PERSISTENT_VARIANT | "disabled"))
     {
         settings["reasoningEffort"] = json!(effort);
     }
@@ -555,15 +593,27 @@ mod tests {
         assert!(two.get("options").is_none());
     }
     #[test]
-    fn opencode_exports_preserve_reported_efforts() {
-        let levels = ["low", "medium", "high", "xhigh", "max", "ultra"];
-        let model = Model::parse(&json!({
+    fn remove_ultra_from_cached_and_fresh_models_and_keep_other_efforts() {
+        let levels = ["low", "medium", "high", "xhigh", "max"];
+        let row = json!({
             "slug":"gpt-test", "context_window":100000, "input_modalities":["text"],
-            "supported_reasoning_levels": levels.iter().map(|effort| json!({"effort":effort})).collect::<Vec<_>>()
-        })).unwrap();
+            "supported_reasoning_levels": levels.iter().copied().chain(["ultra"]).map(|effort| json!({"effort":effort})).collect::<Vec<_>>(),
+            "default_reasoning_level":"ultra", "multi_agent_reasoning_effort":"ultra",
+            "shell_type":"shell_command","visibility":"list","supported_in_api":true,
+            "priority":1,"support_verbosity":true,"truncation_policy":{"mode":"tokens","limit":1000},
+            "experimental_supported_tools":[]
+        });
+        let mut model = Model::parse(&row).unwrap();
+        let native = codex(std::slice::from_ref(&model)).unwrap();
+        assert_eq!(native["models"][0]["default_reasoning_level"], "low");
+        assert!(!native.to_string().contains("ultra"));
+        model.metadata = Some(row);
+        model.present();
+        assert!(!serde_json::to_string(&model).unwrap().contains("ultra"));
         let v1 = opencode_v1(std::slice::from_ref(&model)).unwrap();
         let v2 = opencode_v2(&[model]).unwrap();
         let variants = &v1["provider"]["exetrouter"]["models"]["gpt-test"]["variants"];
+        assert!(variants.get("ultra").is_none());
         for effort in levels {
             assert_eq!(variants[effort]["reasoningEffort"], effort);
             assert!(variants[effort].get("disabled").is_none());
@@ -581,13 +631,15 @@ mod tests {
 
     #[test]
     fn persistent_mode_has_distinct_codex_and_platform_projections() {
-        let native = Model::parse(&json!({
+        let mut native = Model::parse(&json!({
             "slug": PERSISTENT_MODEL, "context_window": 1050000,
             "input_modalities": ["text"], "supported_reasoning_levels": [{"effort":"max"},{"effort":PERSISTENT_VARIANT}],
             "shell_type":"shell_command", "visibility":"list", "supported_in_api":true,
             "priority":1, "support_verbosity":true, "truncation_policy":{"mode":"tokens","limit":1000},
             "experimental_supported_tools":["clock"],
-            "model_messages":{"persistent_turn_budget":{"duration_seconds":86400}}
+            "model_messages":{"persistent_instructions":"Synthetic mode instructions",
+                "persistent_turn_budget":{"budget_seconds":86400,"refresh_interval_seconds":43200,
+                    "deadline_template":"Until {{ deadline }}","instructions":"Synthetic budget"}}
         })).unwrap();
         let codex = codex(std::slice::from_ref(&native)).unwrap();
         assert_eq!(
@@ -595,9 +647,29 @@ mod tests {
             PERSISTENT_VARIANT
         );
         assert_eq!(
-            codex["models"][0]["model_messages"]["persistent_turn_budget"]["duration_seconds"],
+            codex["models"][0]["model_messages"]["persistent_turn_budget"]["budget_seconds"],
             86400
         );
+        assert_eq!(
+            codex["models"][0]["model_messages"],
+            native.metadata.as_ref().unwrap()["model_messages"]
+        );
+        for fallback in [false, true] {
+            native.platform_fallback = fallback;
+            assert_eq!(
+                opencode_model(&native, false).unwrap()["variants"],
+                json!([
+                    {"id":"max","settings":{"reasoningEffort":"max"}},
+                    {"id":"persistent","settings":{"reasoningEffort":"disabled","reasoningSummary":"auto","include":["reasoning.encrypted_content"]}}
+                ])
+            );
+            assert!(opencode_model(&native, true).unwrap()["variants"]
+                .get(PERSISTENT_VARIANT)
+                .is_none());
+        }
+        let mut other = native.clone();
+        other.metadata.as_mut().unwrap()["supported_reasoning_levels"] = json!([{"effort":"max"}]);
+        native.merge(other);
         assert_eq!(
             opencode_model(&native, false).unwrap()["variants"]
                 .as_array()

@@ -558,6 +558,9 @@ pub(super) fn limits(v: &Value) -> String {
         if let Some(line) = image_pause(account) {
             text.push_str(&format!("  {line}\n"));
         }
+        if let Some(line) = chatgpt_credits(account, chrono::Utc::now().timestamp()) {
+            text.push_str(&format!("  {line}\n"));
+        }
         text.push_str(&format!("  {}\n", reset_credits(account)));
         if let Some(activation) = weekly_activation(account) {
             text.push_str(&format!("  {activation}\n"));
@@ -579,6 +582,27 @@ pub(super) fn weekly_activation(account: &Value) -> Option<String> {
         _ => "outcome unknown",
     };
     Some(format!("Weekly activation: {status} · gpt-5.6-sol"))
+}
+pub(super) fn chatgpt_credits(account: &Value, now: i64) -> Option<String> {
+    let c = &account["quota"]["chatgpt_credits"];
+    let at = c["observed_at"].as_i64()?;
+    let balance = if c["unlimited"] == true {
+        "unlimited".into()
+    } else if let Some(n) = c["balance"].as_f64() {
+        n.to_string()
+    } else if c["has_credits"] == true {
+        "available".into()
+    } else {
+        "unavailable".into()
+    };
+    let note = if account["refresh_error"].is_string() || !crate::routing::fresh(at, now) {
+        " · historical"
+    } else if c["spend_blocked"] == true {
+        " · spending limit reached"
+    } else {
+        ""
+    };
+    Some(format!("ChatGPT Credits: {balance}{note}"))
 }
 pub(super) fn reset_credits(account: &Value) -> String {
     let credits = &account["reset_credits"];
@@ -658,6 +682,9 @@ pub(super) fn guard_status(model: &Value, now: i64) -> Option<String> {
 
 pub(super) fn account_details(account: &Value, now: i64) -> String {
     let mut text = String::new();
+    if let Some(credits) = chatgpt_credits(account, now) {
+        text.push_str(&format!("{credits}\n\n"));
+    }
     let billing = &account["subscription"];
     if billing.is_object() {
         let price = billing["plan_usd"].as_u64().map_or_else(
@@ -831,6 +858,27 @@ mod tests {
         assert!(text.find("last").unwrap() < text.find("second").unwrap());
         assert!(text.find("second").unwrap() < text.find("first").unwrap());
     }
+    #[test]
+    fn chatgpt_credits_keep_unknown_balances_and_reset_counts_distinct() {
+        let mut row = serde_json::json!({"quota":{"chatgpt_credits":{
+            "has_credits":true,"unlimited":false,"observed_at":1000
+        }}, "reset_credits":{"available_count":2}});
+        assert_eq!(
+            chatgpt_credits(&row, 1000).unwrap(),
+            "ChatGPT Credits: available"
+        );
+        assert_eq!(reset_credits(&row), "Reset credits: 2 available");
+        row["quota"]["chatgpt_credits"]["balance"] = serde_json::json!(12.50);
+        assert_eq!(
+            chatgpt_credits(&row, 1060).unwrap(),
+            "ChatGPT Credits: 12.5 · historical"
+        );
+        row["quota"]["chatgpt_credits"]["spend_blocked"] = true.into();
+        assert!(
+            account_details(&row, 1000).contains("ChatGPT Credits: 12.5 · spending limit reached")
+        );
+    }
+
     #[test]
     fn quota_labels_use_actual_durations_and_preserve_unknown_and_stale() {
         let data = serde_json::json!({"quota_accounts":[{"label":"Account 1","quota":{"windows":[{"kind":"primary","window_minutes":480,"used_percent":12.5,"remaining_percent":87.5,"status":"stale"},{"kind":"secondary","window_minutes":10080,"used_percent":50,"remaining_percent":50,"status":"current"},{"kind":"primary","window_minutes":300,"status":"reset_elapsed"}]}}]});

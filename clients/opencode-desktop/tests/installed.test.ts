@@ -20,6 +20,7 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
   assert.match(version, /\bv?2\.[2-6]\.\d+\b/)
   const testReplay = /\bv?2\.(?:4\.2|[56]\.\d+)\b/.test(version)
   const testPersistent = /\bv?2\.6\.\d+\b/.test(version)
+  const testReminders = Number(/\bv?2\.6\.(\d+)\b/.exec(version)?.[1]) >= 7
   const root = await mkdtemp(join(tmpdir(), "exetrouter-opencode-plugin-"))
   let stop: (() => Promise<void>) | undefined
   let closeRouter: (() => void) | undefined
@@ -44,6 +45,7 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
   let generationRequests = 0
   let denyGuard = false
   let enableReplay = false
+  let subscription = false
   let alternateAvailable = true
   const requests: Array<{
     input: unknown, model: string, prompt_cache_key: string, ticket: string | undefined, chat: string | undefined,
@@ -106,7 +108,9 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
       "gpt-6.3-astra": {
         ...value.providers.exetrouter.models["test-reasoner"],
         name: "GPT-6.3 Astra",
-        variants: [{ id: "persistent", settings: { experimental: { persistentReasoning: { deadline: "24h" } } } }],
+        variants: [{ id: "persistent", settings: subscription
+          ? { reasoningEffort: "disabled", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] }
+          : { experimental: { persistentReasoning: { deadline: "24h" } } } }],
       },
     })
     const reply = () => {
@@ -380,4 +384,32 @@ test("packed server plugin loads on stock OpenCode against a loopback router", {
   assert.equal(requests.at(-1)?.model, previousModel.id)
   assert.equal(requests.at(-1)?.prompt_cache_key, template.id)
   assert.equal(requests[3].prompt_cache_key, template.id)
+
+  denyGuard = false
+  subscription = true
+  await client.rpc(ExetRouter).refresh({}, { location })
+  const codex = (await client.model.list({ location })).data.find((model) => model.providerID === "exetrouter" && model.id === "gpt-6.3-astra")
+  assert.equal(codex?.variants.some(({ id }) => id === "persistent"), testReminders)
+  if (!testReminders) return
+  const session = await client.session.create({ location, title: "Subscription" })
+  assert.ok(session)
+  const prompt = async (model: typeof selected) => {
+    const requestCount = requests.length
+    await client.session.switchModel({ sessionID: session.id, model })
+    await client.session.prompt({ sessionID: session.id, text: "Synthetic subscription request" })
+    await client.experimental.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(15_000) })
+    assert.equal(requests.length, requestCount + 1)
+    return requests.at(-1)!
+  }
+  const active = await prompt({ ...selected, id: "gpt-6.3-astra", variant: "persistent" })
+  assert.equal(active.store, false)
+  assert.equal((active.reasoning as { effort: string }).effort, "disabled")
+  assert.equal(Object.hasOwn(active.reasoning as object, "experimental"), false)
+  assert.ok(!Array.isArray(active.tools) || !active.tools.some((tool) => tool.type === "clock"))
+  assert.match(JSON.stringify(active.input), /<persistent_mode>/)
+  assert.match(JSON.stringify(active.input), /The task deadline is .*? UTC/)
+  assert.match(JSON.stringify(active.input), /<current_time_reminder>/)
+  const ordinary = await prompt(previousModel)
+  assert.equal((ordinary.reasoning as { effort: string }).effort, "high")
+  assert.match(JSON.stringify(ordinary.input), /previous reasoning budget and deadline no longer apply/)
 })

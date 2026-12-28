@@ -29,6 +29,7 @@ pub(crate) struct Local {
     pub address: SocketAddr,
     pub issuer: String,
     pub attached: bool,
+    guard: Arc<crate::server_config::ModelGuard>,
     status: Option<server::LocalStatus>,
     _lock: std::sync::Mutex<Option<fs::File>>,
     shutdown: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -74,6 +75,19 @@ fn check_root(root: &Path) -> Result<()> {
         return Err("Standalone state directory must be owned by you with mode 700".into());
     }
     Ok(())
+}
+
+fn guard_policy(root: &Path) -> Result<crate::server_config::ModelGuard> {
+    let path = root.join("model-guard.json");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e.into()),
+        Ok(_) => private_file(&path)?,
+    }
+    let policy = serde_json::from_slice(&fs::read(path)?)
+        .map_err(|_| "invalid standalone model-guard.json")?;
+    crate::server_config::validate_guard(&policy)?;
+    Ok(policy)
 }
 
 fn owner(conn: &rusqlite::Connection, initialize: bool) -> Result<i64> {
@@ -136,6 +150,7 @@ impl Local {
             .mode(0o700)
             .create(root)?;
         check_root(root)?;
+        let guard = guard_policy(root)?;
         let mut attached = false;
         let lock = if serve {
             let path = root.join("runtime.lock");
@@ -196,8 +211,14 @@ impl Local {
             address
         };
         let (address, shutdown, task, status) = if serve && !attached {
-            let runtime =
-                server::local_api(db.clone(), hmac.to_vec(), upstream.clone(), address).await?;
+            let runtime = server::local_api(
+                db.clone(),
+                hmac.to_vec(),
+                upstream.clone(),
+                address,
+                guard.clone(),
+            )
+            .await?;
             let endpoint = root.join("endpoint.json");
             let temp = root.join(format!("endpoint-{}.tmp", rand::random::<u64>()));
             let mut file = fs::OpenOptions::new()
@@ -230,6 +251,7 @@ impl Local {
             address,
             issuer,
             attached,
+            guard: Arc::new(guard),
             status,
             _lock: std::sync::Mutex::new(lock),
             shutdown: std::sync::Mutex::new(shutdown),
@@ -250,12 +272,16 @@ impl Local {
             self.db.call(|conn| crate::discovery::follow(conn)).await?;
         }
         match request {
+            ControlRequest::TokenModelGuard { enabled: Some(true), .. } if self.guard.models.is_empty() => {
+                Err("Configure models in the standalone state directory's model-guard.json and restart the API before enabling Model Guard".into())
+            }
             ControlRequest::Models => {
                 Ok(json!({"object":"list","data":self.upstream.models().await?}))
             }
             ControlRequest::Doctor | ControlRequest::Limits => {
                 let live = matches!(request, ControlRequest::Limits);
                 let user = self.user;
+                let guard = self.guard.clone();
                 let limits = self
                     .status
                     .as_ref()
@@ -263,7 +289,10 @@ impl Local {
                 let mut report = self
                     .db
                     .call(move |conn| {
-                        crate::doctor::snapshot(conn, true, limits, chrono::Utc::now().timestamp())
+                        let now = chrono::Utc::now().timestamp();
+                        let mut report = crate::doctor::snapshot(conn, true, limits, now)?;
+                        crate::model_guard::annotate(conn, &guard, &mut report.quota_accounts, now)?;
+                        Ok(report)
                     })
                     .await?;
                 self.upstream
@@ -501,6 +530,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standalone_guard_requires_private_mappings_before_opt_in() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let url = "http://127.0.0.1:1".to_owned();
+        let config = upstream::Config::new(url.clone(), url, true).unwrap();
+        let offline = Local::open_with(root.path(), addr, false, config.clone())
+            .await
+            .unwrap();
+        let issued = offline
+            .request(ControlRequest::TokenCreate {
+                name: "fixture".into(),
+                expires_days: Some(1),
+            })
+            .await
+            .unwrap();
+        let enable = ControlRequest::TokenModelGuard {
+            id: issued["token"]["id"].as_str().unwrap().into(),
+            enabled: Some(true),
+        };
+        assert!(offline
+            .request(enable.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("model-guard.json"));
+        assert!(
+            offline.request(ControlRequest::TokenList).await.unwrap()[0]["model_guard"].is_null()
+        );
+        drop(offline);
+        let path = root.path().join("model-guard.json");
+        fs::write(&path, r#"{"models":{"gpt-test":{"downgrades":[]}}}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(guard_policy(root.path()).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let owner = Local::open_with(root.path(), addr, false, config)
+            .await
+            .unwrap();
+        owner.request(enable).await.unwrap();
+        assert_eq!(
+            owner.request(ControlRequest::TokenList).await.unwrap()[0]["model_guard"],
+            true
+        );
+        owner.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn embedded_api_routes_without_ssh_and_preserves_accounts_and_usage() {
         let root = tempfile::tempdir().unwrap();
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -509,7 +585,11 @@ mod tests {
         let mock = Arc::new(mock::Mock::default());
         mock.accounts.lock().unwrap().insert(
             "upstream-account".into(),
-            mock::Account::new("upstream-access", "upstream-refresh", &["gpt-test"]),
+            mock::Account::new(
+                "upstream-access",
+                "upstream-refresh",
+                &["gpt-test", "gpt-6.3-astra"],
+            ),
         );
         let app = mock::router(mock);
         let upstream_task = tokio::spawn(async move {
@@ -615,9 +695,35 @@ mod tests {
         drop(attached);
         local.stop().await.unwrap();
         drop(local);
+        let path = root.path().join("model-guard.json");
+        fs::write(&path, r#"{"models":{"gpt-6.3-astra":{"downgrades":[]}}}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let reopened = Local::open_with(root.path(), "127.0.0.1:0".parse().unwrap(), true, config)
             .await
             .unwrap();
+        reopened
+            .request(ControlRequest::TokenModelGuard {
+                id: token["token"]["id"].as_str().unwrap().into(),
+                enabled: Some(true),
+            })
+            .await
+            .unwrap();
+        for (model, status) in [("gpt-6.3-astra", 403), ("gpt-test", 200)] {
+            let response = client
+                .post(format!("http://{}/v1/responses", reopened.address))
+                .bearer_auth(secret)
+                .json(&json!({"model":model,"input":"synthetic"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            if status == 403 {
+                assert_eq!(
+                    response.json::<Value>().await.unwrap()["error"]["code"],
+                    "model_guard_session_required"
+                );
+            }
+        }
         assert_eq!(
             reopened.accounts().await.unwrap().as_array().unwrap().len(),
             1

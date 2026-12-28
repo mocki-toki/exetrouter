@@ -36,12 +36,12 @@ still protects guarded conversations on that route. Both sources of demand
 share one verification interval, in-flight check and subscription budget.
 
 There are no built-in model mappings. Configure `model_guard.models` before
-enabling the guard. An omitted or empty map blocks guarded requests without
-running probes. The configuration below is an example. Each key is
+enabling the guard. An empty map prevents enabling verification or monitoring.
+If the map is later removed, existing guarded tokens fail closed. Each key is
 both the requested model ID and its expected
 [Dubias](https://github.com/Ikaleio/dubias) fingerprint ID. List other exact
 reference IDs under `downgrades`. Restart the
-server after changing the map. Standalone uses the defaults.
+server after changing the map. Example `exrd` configuration:
 
 ```json
 {
@@ -61,11 +61,24 @@ server after changing the map. Standalone uses the defaults.
 }
 ```
 
+For standalone, save **only the inner object** as `model-guard.json` in the
+standalone state directory (default `$XDG_DATA_HOME/exr` or `~/.local/share/exr`).
+Use a regular file owned by you with mode 600. For example:
+
+```json
+{"models":{"gpt-6.3-astra":{"downgrades":["gpt-5.6-luna","gpt-6-luna"]}}}
+```
+
+Install the offline files and restart the process serving the standalone API
+before enabling a token. Attached dashboards use the running API's policy for
+inference. Restart after any change to the file.
+
 With a configured map, only listed text generation models (Responses including
 compaction, and Chat) require verification. Unlisted models and auxiliary calls
 pass through without probes or a required session ID. An identified terminated
 conversation remains denied across model switches. Embeddings, native images,
-search and MCP are outside the guard.
+search and MCP are outside the guard. Native WebSocket `generate=false` warmups
+never schedule checks or recovery. The next generating frame evaluates policy again.
 Model discovery remains available. Test each new mapping against independent
 samples before relying on it.
 
@@ -271,33 +284,44 @@ Mixed results suggest session-dependent routing, but timing and synthetic
 inputs can also explain differences. Only account downgrades trigger session
 checks, so this cannot measure session-only downgrades on clean accounts.
 
-## Schema 23 and rollback
+## Schema 24 and rollback
 
 Stop writers, take and verify a private snapshot with the old binary and
 retain the original binaries, keys and configuration. Upgrade all writers
-together. Migration 023 adds nullable `access_tokens.model_guard` and the
+together in a maintenance window. Standard Docker updates refuse schema
+changes. Rehearse on an isolated copy. The released schema 23 already has
+`oauth_chatgpt_credits`; migration 024 preserves it and adds nullable
+`access_tokens.model_guard`, usage diagnostics and the
 `terminated_sessions`, `model_guard_checks`, `model_guard_observations` and `model_guard_sessions` tables. Existing tokens
 inherit the server setting. Verify
-`PRAGMA user_version` (23), integrity and foreign keys before reopening traffic.
+`PRAGMA user_version` (24), integrity, foreign keys, credit balances, token
+overrides and usage before reopening traffic. Development schema 23 databases
+with only Model Guard require a separate migration; do not relabel them.
+Schema 24 with both complete migrations needs no reordering.
 For rollback before accepting writes, restore the verified pre-upgrade snapshot
 and matching binaries and configuration. After new writes, do not restore a
 stale snapshot: stop writers and review a schema downgrade offline. Back up
-schema 23 and record the token overrides before dropping the `model_guard`
+schema 24 and record the token overrides before dropping the `model_guard`
 column. Retain `terminated_sessions` for re-upgrade and discard temporary
 `model_guard_sessions`, then `model_guard_observations` and the `model_guard_usage`
 index. Retain `model_guard_checks` for re-upgrade. Archive usage links before
 dropping the `usage_guard_session` and `usage_guard_check` indexes, then
 the `session_digest`, `model_guard_check_id`, `safety_buffering_enabled` and `safety_buffering_faster_model`
-columns from `usage_events` before downgrading. Verify integrity and foreign
-keys before setting `user_version=22`. Remove the `model_guard` configuration.
-Schema 22 cannot enforce guard policy; keep affected tokens out of service.
+columns from `usage_events` before downgrading. Keep `oauth_chatgpt_credits`.
+If probes ran, the system user and token own usage rows. Older standalone
+builds require exactly one user. Do not remove accounting rows or start those
+builds until the ownership migration has been reviewed and tested on a copy.
+Verify integrity and foreign keys before setting `user_version=23`. Remove
+the `model_guard` configuration. Schema 23 cannot enforce guard policy;
+keep affected tokens out of service.
 Reapply overrides on re-upgrade before reopening traffic.
 
-## Optional offline integration test
+## Offline integration tests
 
-With `EXR_DUBIAS_DIR` set as above, use public numeric samples only:
+Linux x86_64 CI runs the real detector against a loopback upstream. To repeat
+both tests with `EXR_DUBIAS_DIR` set as above, use public numeric samples only:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Armancollab/gpt-6-3-astra-routing-evidence/021fe611c4aad43f4bff1b650a34abea82ee6a37/evidence/dec24-silent-audio-drop.json | jq '[.accounts[0,2].dubias_samples | map(.text)]' > target/samples.json
-EXR_TEST_FINGERPRINTS=target/samples.json cargo test --locked --test responses model_guard_real_detector -- --ignored
+EXR_TEST_FINGERPRINTS=target/samples.json cargo test --locked --test responses model_guard_ -- --include-ignored
 ```

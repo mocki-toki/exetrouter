@@ -35,7 +35,7 @@ impl Session {
         preference: Option<&str>,
     ) -> std::result::Result<Vec<i64>, Failure> {
         let Some(id) = self.id else { return Ok(vec![]) };
-        if !observations::available().await {
+        if !self.warmup && !observations::available().await {
             return Err(Failure::Unknown);
         }
         let mut route = Route::new(payload, 0, 0)?;
@@ -45,7 +45,7 @@ impl Session {
             .call(move |conn| observations::exclusions(conn, &model, id, now()))
             .await
             .map_err(|_| Failure::Unknown)?;
-        if !routes.due.is_empty() {
+        if !self.warmup && !routes.due.is_empty() {
             let upstream = state.upstream.as_ref().ok_or(Failure::Unknown)?;
             if let Ok(selected) = upstream.select_cached(&route.model, preference).await {
                 if routes.due.contains(&selected.info.id) {
@@ -75,6 +75,11 @@ impl Session {
         platform: PlatformAdmission,
         upstream_session: &str,
     ) -> std::result::Result<(), Failure> {
+        // A non-generating WS warmup is never demand for monitoring,
+        // verification or a session investigation. Recheck on the next frame.
+        if self.warmup {
+            return Ok(());
+        }
         let policy = &state.guard.policy;
         if self.id.is_none()
             && !(policy.monitor_unguarded

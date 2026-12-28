@@ -47,6 +47,8 @@ Update checks and ordinary metadata refresh must not submit inference or consume
 
 ## Git workflow
 
+- Use `main` as the integration branch. Keep `feat/*` and `fix/*` branches short-lived and remove them after merging, subject to the cleanup rules below.
+- For routine releases, tag the reviewed commit on `main` as `vMAJOR.MINOR.PATCH`. Do not create a branch per release. Reserve `release/*` for maintaining an older version in parallel.
 - Push only when the user explicitly requests it. A request to edit, commit, merge or deploy does not authorize a push or remote branch deletion.
 - Preserve unrelated uncommitted changes and never include them in a commit without authorization.
 - When branch cleanup is requested, delete only branches whose changes are already in `main`. Check ancestry and, when needed, patch equivalence; preserve any unique changes. Remove an associated worktree only after confirming it has no uncommitted, untracked or ignored files that need to be kept. Remote branch deletion requires explicit authorization.

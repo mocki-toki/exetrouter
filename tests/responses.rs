@@ -224,7 +224,6 @@ impl Fixture {
         );
         let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = reservation.local_addr().unwrap();
-        drop(reservation);
         let url = format!("http://{address}");
         let (stop, stopped) = oneshot::channel();
         let serve_db = db.clone();
@@ -239,9 +238,15 @@ impl Fixture {
             fast_mode,
             model_guard: guard_policy(false),
         };
-        let server = tokio::spawn(server::serve(serve_db, vec![1; 32], config, async {
-            let _ = stopped.await;
-        }));
+        let server = tokio::spawn(server::serve_on(
+            reservation,
+            serve_db,
+            vec![1; 32],
+            config,
+            async {
+                let _ = stopped.await;
+            },
+        ));
         for _ in 0..100 {
             if reqwest::get(format!("{url}/healthz")).await.is_ok() {
                 break;
@@ -688,6 +693,7 @@ async fn opt_in_account_observations_match_user_scoped_diagnostics_on_http_reuse
         .unwrap()
         .to_owned();
     assert!(aliases.contains(&alias));
+    assert_eq!(response.headers()["x-exetrouter-resource"], "codex");
     response.bytes().await.unwrap();
     let response = client
         .post(format!("{}/v1/responses", fixture.url))
@@ -700,6 +706,7 @@ async fn opt_in_account_observations_match_user_scoped_diagnostics_on_http_reuse
         !response.headers().contains_key("x-exetrouter-account"),
         "ordinary clients keep the existing wire contract"
     );
+    assert!(!response.headers().contains_key("x-exetrouter-resource"));
     response.bytes().await.unwrap();
     let mut upgrade = format!("{}/v1/responses", fixture.url.replace("http://", "ws://"))
         .into_client_request()
@@ -739,6 +746,7 @@ async fn opt_in_account_observations_match_user_scoped_diagnostics_on_http_reuse
                             .to_owned(),
                     );
                     assert!(!event.to_string().contains("upstream-account"));
+                    assert_eq!(event["headers"]["x-exetrouter-resource"], "codex");
                 }
                 Some("response.completed") => break,
                 Some("error" | "response.failed") => panic!("synthetic request failed"),
@@ -929,6 +937,45 @@ async fn backend_options_are_forwarded_over_http_and_websocket() {
         }
     }
     socket.close(None).await.unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn ultra_is_refused_before_submission_on_all_generation_transports() {
+    let fixture = Fixture::start(false).await;
+    let mut body = request();
+    body["reasoning"] = json!({"effort":"ultra"});
+    let mut chat = chat_request(false);
+    chat["reasoning_effort"] = json!("ultra");
+    for response in [
+        fixture.post(body.clone()).await,
+        fixture.compact(body.clone()).await,
+        fixture.chat(chat).await,
+    ] {
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["type"],
+            "unsupported_parameter"
+        );
+    }
+    let mut ws = fixture.ws().await;
+    body["type"] = json!("response.create");
+    for update in [false, true] {
+        if update {
+            body["reasoning"] = json!({"effort":"high"});
+            body["input"][0] =
+                json!({"type":"configuration_update","reasoning":{"effort":"ultra"}});
+        }
+        ws.send(Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let frame = ws.next().await.unwrap().unwrap();
+        let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(event["error"]["code"], "unsupported_parameter");
+    }
+    ws.close(None).await.unwrap();
+    assert!(fixture.mock.requests.lock().unwrap().is_empty());
+    assert!(fixture.rows().await.is_empty());
     fixture.stop().await;
 }
 
@@ -1126,6 +1173,52 @@ async fn model_guard_only_requires_identity_for_mapped_models() {
     );
     ws.close(None).await.unwrap();
     assert!(f.rows().await.iter().all(|r| r["surface"] != "model_guard"));
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn model_guard_ws_warmup_never_probes_and_generation_rechecks_policy() {
+    let mut f = Fixture::start(false).await;
+    let model = "gpt-6.3-astra";
+    f.first_profile(&[model], "");
+    for guarded in [true, false] {
+        let mut policy = guard_policy(guarded);
+        policy.monitor_unguarded = true;
+        policy.weekly_budget_percent = if guarded { 0.0 } else { 2.0 };
+        f.restart_with_policy(policy).await;
+        let mut ws = f.ws().await;
+        let mut body = request();
+        body["model"] = json!(model);
+        body["type"] = json!("response.create");
+        body["prompt_cache_key"] = json!("guarded-warmup");
+        body["generate"] = json!(false);
+        ws.send(Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(terminal(&mut ws).await["type"], "response.completed");
+        if guarded {
+            body.as_object_mut().unwrap().remove("generate");
+            ws.send(Message::Text(body.to_string().into()))
+                .await
+                .unwrap();
+            // The first generating frame may load the offline detector in debug builds.
+            assert_eq!(
+                terminal_with_timeout(&mut ws, Duration::from_secs(60)).await["error"]["code"],
+                "model_verification_failed"
+            );
+        } else {
+            ws.close(None).await.unwrap();
+        }
+    }
+    f.restart_with_guard(false).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    assert!(!f
+        .db
+        .call(|conn| Ok(conn
+            .prepare("SELECT 1 FROM model_guard_checks")?
+            .exists([])?))
+        .await
+        .unwrap());
     f.stop().await;
 }
 

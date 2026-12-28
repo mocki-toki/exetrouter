@@ -174,6 +174,25 @@ pub async fn serve(
     config: ServeConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
+    let listener = TcpListener::bind(config.listen).await?;
+    serve_on(listener, db, key, config, shutdown).await
+}
+
+/// Keep an ephemeral port reserved between discovery and startup.
+pub async fn serve_on(
+    listener: TcpListener,
+    db: Database,
+    key: Vec<u8>,
+    config: ServeConfig,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<()> {
+    crate::server_config::validate_guard(&config.model_guard)?;
+    let actual_address = listener.local_addr()?;
+    if config.listen.ip() != actual_address.ip()
+        || (config.listen.port() != 0 && config.listen.port() != actual_address.port())
+    {
+        return Err("listener does not match the configured address".into());
+    }
     if !(1..=usize::from(MAX_GENERATIONS_PER_USER)).contains(&config.generations_per_user) {
         return Err("per-user generation limit must be between 1 and 100".into());
     }
@@ -203,9 +222,6 @@ pub async fn serve(
         stopped: stopped.clone(),
     });
     let shutdown_db = state.db.clone();
-    // A failed TCP bind must not leave a newly-created Unix socket behind.
-    let listener = TcpListener::bind(config.listen).await?;
-    let actual_address = listener.local_addr()?;
     let (control_listener, socket_guard) = SocketGuard::bind(config.socket)?;
     let recovered = state
         .db
@@ -290,6 +306,7 @@ pub(crate) async fn local_api(
     key: Vec<u8>,
     upstream: Arc<crate::upstream::Upstream>,
     address: SocketAddr,
+    model_guard: crate::server_config::ModelGuard,
 ) -> Result<LocalApi> {
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
@@ -303,7 +320,7 @@ pub(crate) async fn local_api(
         decode_slots: Arc::new(Semaphore::new(4)),
         continuation_bytes: Arc::new(Semaphore::new(continuation::TOTAL_BYTES)),
         native_slots: Arc::new(Semaphore::new(4)),
-        guard: Default::default(),
+        guard: transport::guard::Registry::new(model_guard),
         mcp: mcp::McpState::new(DEFAULT_PER_USER_LIMIT),
         generation_slots: limits::Slots::new(DEFAULT_PER_USER_LIMIT),
         websocket_slots: limits::Slots::new(DEFAULT_PER_USER_LIMIT),
@@ -478,11 +495,26 @@ async fn process_control(
         ControlRequest::Doctor | ControlRequest::Limits
     );
     let live_limits = matches!(frame.request, ControlRequest::Limits);
+    let guard_configured = !state.guard.policy.models.is_empty();
     let (user_id, result) = state
         .db
         .call(move |conn| {
             let user_id = resolve_ssh_identity(conn, &frame.identity)?
                 .ok_or("SSH identity revoked or unknown")?;
+            if !guard_configured
+                && matches!(
+                    frame.request,
+                    ControlRequest::TokenModelGuard {
+                        enabled: Some(true),
+                        ..
+                    }
+                )
+            {
+                return Err(
+                    "The operator must configure model_guard.models before enabling Model Guard"
+                        .into(),
+                );
+            }
             Ok((
                 user_id,
                 if doctor {

@@ -14,12 +14,55 @@ The visible model list is a union of active account catalogs. An independent ful
 
 Operators can select [Codex, Platform or both](platform-api.md#select-routing-resources).
 When both are enabled, distinct [compatible API models](model-catalog.md#automatic-discovery) are appended, and same-model
-fallback requires exhaustion of all eligible Codex quotas. Platform uses separate project context identities and health;
+fallback requires exhaustion of all eligible Codex quotas and no remaining
+[confirmed ChatGPT credit capacity](#chatgpt-credits). Platform uses separate project context identities and health;
 API failures never mutate OAuth state or Codex percentages. Cross-backend opaque
 state is not assumed portable, and operational/authentication failures are not
 quota exceptions. Accounting/client presence still identifies the parent account.
 
-HTTP text/tool requests can choose independently. Known user-scoped opaque context and a bound WebSocket retain account affinity during normal operation. Confirmed quota cooldown or a current 100% window with a future reset permits automatic account failover when another eligible account exists. Automatic ranking governs eligible alternatives; exhausted subscriptions are skipped when other capacity is available. If every subscription is at 100% without explicit cooldown, upstream credits may still permit a request on the original account. Stale observations never trigger transfer; fresh urgency may permit a safe soft transfer under the rules below.
+HTTP text/tool requests can choose independently. Known user-scoped opaque context and a bound WebSocket retain account affinity during normal operation. Confirmed quota cooldown or a current 100% window with a future reset permits automatic account failover when another eligible account exists. Automatic ranking governs eligible alternatives. Stale observations never trigger transfer; fresh urgency may permit a safe soft transfer under the rules below.
+
+### ChatGPT Credits
+
+For a shared model the order is included subscription usage across eligible
+accounts, then Codex with available ChatGPT Credits, then an enabled Platform
+API fallback. A 100% window with a future reset ends included usage. Unknown
+quota still prevents proving exhaustion. An ongoing portable dialog can move
+to an account with included usage before using credits. Among credit-backed
+accounts the current owner keeps its dialog. Existing ownership, context
+recovery, model, backoff and operator restrictions still apply.
+
+The [Codex usage snapshot](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/codex-backend-openapi-models/src/models/credit_status_details.rs)
+reports one balance. **Promotional and purchased credits can both be spent.**
+The router cannot select promotional credits alone. OpenAI decides whether
+to accept a request and how much to charge. Credit observations do not initiate
+a purchase, change automatic reload settings or redeem a reset.
+
+For 60 seconds after observation, `unlimited` or `has_credits` with a positive
+or unreported balance gives Codex priority over Platform. A reported spending
+block or confirmed quota cooldown takes precedence. The credit amount does
+not weight account selection. A stale, missing or malformed credit snapshot
+gives no preference. If no Platform replacement is available, the original
+Codex route may still try a request until explicitly refused. A quota refusal
+before generation may trigger the existing bounded failover.
+
+### Schema 23 upgrade and rollback
+
+These steps apply only to the 22 → 23 upgrade. For 0.16.0 also review
+[schema 24 and rollback](model-guard.md#schema-24-and-rollback). Never skip a downgrade step.
+
+Stop writers, verify a private schema 22 backup and rehearse the upgrade on
+an isolated restore. Migration 023 creates `oauth_chatgpt_credits`, initially
+empty, with at most one observation per OAuth account. Check schema 23,
+integrity, foreign keys, existing quotas, cooldowns and accounting. Deploy
+matching binaries in a maintenance window; routine Docker updates reject a
+schema change. Development snapshots with a different migration at the same
+version require their own migration plan. Startup and backup inspection check
+the credit table before accepting the database.
+For rollback, stop writers, back up current state, and rehearse
+`BEGIN IMMEDIATE; DROP TABLE oauth_chatgpt_credits; PRAGMA user_version=22; COMMIT;`
+on a copy. Only the credit observation cache is lost. Verify integrity and
+foreign keys before running the previous binaries with current keys and state.
 
 ## Availability and automatic selection
 
@@ -33,7 +76,7 @@ Manual priorities and switching rules are removed from CLI/TUI and rejected by m
 - Within an equal urgent deadline, prefer the earlier expiring credit, then more observed credits expiring within 72 hours. Strategic inventory and its expiry never improve an account's ranking; incomplete inventory is not extrapolated from the total count.
 - Otherwise, use accounts with a short window first; weekly-only accounts are reserves. Window presence comes from fresh, complete live limits, not plan names or primary/secondary position. This includes actual 5-hour, 8-hour and other reported short durations. Unknown window structure remains unknown and ranks after known usable subscription classes.
 - Outside urgent mode, new independent dialogs within the best eligible window class are distributed with weight **remaining weekly percentage / days until weekly reset**. Fresh, complete weekly observations are required for every candidate in that tier. Weighted cache affinity gives a stable preference for the same hint while candidates and weights are unchanged; requests without hints use weighted random selection. These are approximate shares of admissions, not guaranteed shares of tokens or spend: dialog sizes vary and percentages are not calibrated absolute capacities across plans. Weekly-only accounts remain reserves behind usable short-window accounts. Pacing weight changes alone never transfer an owned dialog.
-- All accounts use quota through **0% remaining**. There is no 1% rotation reserve. Exhausted accounts are skipped when other usable capacity exists; if all are exhausted without a confirmed rejection, retain the existing credit-backed fallback. Economic ranking precedes soft cache affinity. In urgent mode, or when pacing metadata is incomplete, retain the existing cache preference; without one, prefer greater observed usage when every candidate's usage is known, then active load and stable account ID. Unknown quota never receives an invented weight.
+- All accounts use quota through **0% remaining**. There is no 1% rotation reserve. Apply the [ChatGPT Credits order](#chatgpt-credits) before economic ranking and soft cache affinity. In urgent mode, or when pacing metadata is incomplete, retain the existing cache preference; without one, prefer greater observed usage when every candidate's usage is known, then active load and stable account ID. Unknown quota never receives an invented weight.
 
 A bounded runtime worker refreshes live usage and reset inventory independently of the dashboard. Metadata freshness is 60 seconds. Stale observations cannot create urgent mode, prove absence of a short window or authorize a reset. Unknown capacity is not zero. Diagnostics show availability, automatic reason/deadline/window class, threshold and the most recent reset outcome. The dashboard marks enabled urgent accounts with a red `Priority` label and omits the ordinary reserve label.
 

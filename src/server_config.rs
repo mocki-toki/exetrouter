@@ -3,13 +3,13 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRule {
     pub downgrades: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelGuard {
     pub default: bool,
@@ -96,7 +96,14 @@ pub fn load(path: &std::path::Path, required: bool) -> Result<Config> {
             return Err("saved server paths must be absolute".into());
         }
     }
-    let guard = &config.model_guard;
+    validate_guard(&config.model_guard)?;
+    Ok(config)
+}
+
+pub(crate) fn validate_guard(guard: &ModelGuard) -> Result<()> {
+    if (guard.default || guard.monitor_unguarded) && guard.models.is_empty() {
+        return Err("configure model guard mappings before enabling verification".into());
+    }
     if guard.verification_interval_seconds == 0
         || guard.quarantine_seconds == 0
         || !(0.0..=100.0).contains(&guard.weekly_budget_percent)
@@ -106,7 +113,7 @@ pub fn load(path: &std::path::Path, required: bool) -> Result<Config> {
     {
         return Err("invalid model guard interval or budget".into());
     }
-    for (model, rule) in &config.model_guard.models {
+    for (model, rule) in &guard.models {
         if model.is_empty()
             || rule.downgrades.contains(model)
             || rule.downgrades.iter().any(String::is_empty)
@@ -114,7 +121,7 @@ pub fn load(path: &std::path::Path, required: bool) -> Result<Config> {
             return Err("invalid model guard mapping".into());
         }
     }
-    Ok(config)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -128,10 +135,12 @@ mod tests {
         assert!(!omitted.default && !omitted.monitor_unguarded && omitted.models.is_empty());
         let enabled = parse(serde_json::json!({"model_guard":{"default":true}}));
         assert!(enabled.default && enabled.models.is_empty());
+        assert!(validate_guard(&enabled).is_err());
         let mapped = parse(
             serde_json::json!({"model_guard":{"monitor_unguarded":true,"models":{"requested":{"downgrades":["fallback"]}}}}),
         );
         assert!(!mapped.default && mapped.monitor_unguarded);
         assert_eq!(mapped.models["requested"].downgrades, ["fallback"]);
+        validate_guard(&mapped).unwrap();
     }
 }

@@ -160,6 +160,14 @@ A fresh weekly window (10080 minutes) with **100% remaining** and a reset exactl
 
 The attempt is recorded before submission and limited to once per account in seven days across users, processes and restarts. Only one activation runs at a time, with a 20-second inference deadline and 64 KiB response limit. Overview and readable limits show the latest attempt status for seven days. Nullable numeric usage is retained and included in total, model and user reports; these requests have no API token and are excluded from token grouping. This pattern is a heuristic, not an upstream guarantee that a zero-percent window is inactive. Schema 8 requires the [migration and rollback plan](quota-activation-migration.md).
 
+## ChatGPT Credits
+
+Doctor and Limits expose `quota.chatgpt_credits` when observed, including
+`has_credits`, `unlimited`, `balance`, `spend_blocked` and `observed_at`.
+An absent balance is unknown. A historical balance has no routing preference.
+The [shared ChatGPT balance](account-pool.md#chatgpt-credits) can include
+purchased credits and is separate from reset inventory and Platform billing.
+
 ## Reset credits
 
 `exr limits` and Overview read live usage and reset-credit availability. A failed read keeps historical observations and reports the refresh error. Doctor remains a local snapshot, including any cached credit metadata.

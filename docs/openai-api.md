@@ -42,6 +42,13 @@ print(completion.choices[0].message.content)
 
 JavaScript uses `new OpenAI({baseURL, apiKey})`. For remote access, use the operator's HTTPS endpoint. The API-key field holds your router bearer; Platform keys are not upstream credentials.
 
+When [Model Guard](model-guard.md) is enabled, send a stable, unique
+`x-exetrouter-session` per conversation on HTTP requests and the WebSocket
+handshake. Use a distinct identifier for each fork. Verification refusals
+are non-retryable HTTP 403 responses or WebSocket error frames with close
+code 1008. Background checks can interrupt an active stream after output
+has already arrived.
+
 ## Chat request fields
 
 | Field | Supported contract |
@@ -92,8 +99,15 @@ Supply full input as a string or array. Strings become user messages, `system` b
 
 HTTP JSON is assembled from upstream SSE/completed items; SSE preserves event fields while encoding authenticated opaque values. WS omits the HTTP `stream` field and preserves native event forwarding. Routing ownership, resource bounds and adapter checks still apply.
 
-**GPT-6.3 Astra Persistent:** Codex clients preserve their native subscription
-mode. For a Platform-routed Astra, a Responses client can request public
+**Ultra:** Catalogs omit this unsupported effort. Explicit `ultra` requests
+in Chat, Responses and configuration updates return `unsupported_parameter`
+before generation. Choose another advertised effort in saved configurations.
+
+**GPT-6.3 Astra Persistent:** On subscription routes, Codex and OpenCode 2.6.7
+manage their own deadlines and reminders. Select `persistent` in the client.
+Its Responses wire effort is `disabled`, including in configuration updates.
+Sending this value alone from a script does not add the client instructions
+or clock. For a Platform-routed Astra, a Responses client can request public
 Persistent reasoning with `reasoning.experimental.persistent.deadline: "24h"`
 and the hosted `clock` tool. Omit a fixed reasoning effort. ExetRouter forwards
 the timing items and clock events so a stateless client can replay them with

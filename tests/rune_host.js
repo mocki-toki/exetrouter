@@ -107,6 +107,7 @@ const libraries = {
             "iconButton",
             "image",
             "loader",
+            "progressCircle",
             "row",
             "settingsList",
             "settingsRow",
@@ -135,6 +136,7 @@ const libraries = {
 const modules = {
     app: load("app", libraries, task),
     init: load("init", libraries, task),
+    overview: load("overview", libraries, task),
     forecast: load("forecast", libraries, task),
     bridge: load("bridge", libraries, task),
 };
@@ -160,6 +162,8 @@ let accountEvents = signal();
 let accountReadDelay = null;
 let localWindow = true;
 let lastSvg = "";
+let logoStatus = "loaded";
+let logoLoads = 0;
 let clipboardWrites = [];
 let clipboardUnavailable = false;
 let toastErrors = [],
@@ -189,9 +193,14 @@ let services = {
     Images: {
         FromSvg: (svg) => {
             assert(svg.includes("<svg"));
+            if (svg === modules.overview.routerLogo) {
+                logoLoads++;
+                return "fixture-logo";
+            }
             lastSvg = svg;
             return "fixture-image";
         },
+        State: (image) => ({ status: image === "fixture-logo" ? logoStatus : "loaded" }),
         Release: () => {},
     },
     Contracts: {

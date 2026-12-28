@@ -12,6 +12,7 @@ Supply your router endpoint, bearer token and an account-visible model. The setu
 | October 5, 2026 | Codex 0.160.0, OpenCode V2 2.0.23 | Synthetic HTTP/WS tool cycles, remote compaction, client reopen and router restart with client-carried ownership proofs; quota-switch continuations. |
 | October 24, 2026 | Codex 0.164.0, OpenCode V2 2.1.4 | Targeted synthetic quota transfer with encrypted history, client-carried portability receipt, router restart, process reopen and model switch/back on HTTP/WS. Not a renewal of the full upstream matrix. |
 | October 29, 2026 | OpenCode V1 1.18.30 | Reproduced plaintext-compaction/retained-tail account conflict; bundled request-copy plugin recovers the same saved session across router/client restart. Synthetic HTTP/SSE only. |
+| December 28, 2026 | OpenCode 2.6.7, Codex 0.180.0 | Astra Persistent: [OpenCode reminders](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/plugin/persistent.ts) and both modes exercised on a stock host with a loopback router. [Codex effort mapping](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/openai_models/reasoning_effort.rs) reviewed in source; catalog and HTTP/WS forwarding tested with synthetic fixtures. |
 
 The [source manifest](protocol-sources.json) pins reviewed revisions. The [protocol audit](native-protocol-audit.md) records source-level contracts; [live-testing.md](live-testing.md) records measured runs, failed probes and request counts. Later versions need source review and new fixtures.
 

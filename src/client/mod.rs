@@ -548,6 +548,9 @@ async fn run_session(args: &Session, config_path: &std::path::Path) -> Result<()
     } = &args.command
     {
         if let Some(rows) = result["data"].as_array_mut() {
+            for meta in rows.iter_mut().filter_map(|row| row.get_mut("exetrouter")) {
+                crate::catalog::filter_efforts(meta);
+            }
             rows.retain(|row| {
                 render::model_matches(row, search.as_deref().unwrap_or(""), capabilities)
             });

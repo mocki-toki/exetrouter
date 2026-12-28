@@ -26,6 +26,7 @@ module.exports = plugin.defineApp((ctx) => {
     const contracts = ctx.GetService("Contracts");
     let snapshot = null;
     let snapshotRevision = null;
+    let observe = forecast();
     const actions = bridge(
         client,
         (pending, revision) => {
@@ -35,6 +36,8 @@ module.exports = plugin.defineApp((ctx) => {
             return system.Now();
         },
         (revision) => {
+            // A new profile can reuse the previous profile's numeric account IDs.
+            observe = forecast();
             contracts.Provide("exetrouter-dashboard.profile-revision", { revision });
             contracts.Provide("exetrouter-dashboard.snapshot", {
                 report: snapshot,
@@ -48,7 +51,6 @@ module.exports = plugin.defineApp((ctx) => {
     );
     contracts.Provide("exetrouter-dashboard.actions", actions);
     let firstUpdate = true;
-    const observe = forecast();
     let refreshing = false;
     function refresh() {
         if (refreshing) {
@@ -78,6 +80,7 @@ module.exports = plugin.defineApp((ctx) => {
                         key: row.observation_key,
                         windows: quota.windows || [],
                         quotaStatus: quota.status,
+                        chatgptCredits: quota.chatgpt_credits,
                         cooldown: quota.cooldown_until,
                         cooldownSource: quota.cooldown_source,
                         history: row.quota_history,
@@ -91,6 +94,7 @@ module.exports = plugin.defineApp((ctx) => {
                         forecasts: row.quota_forecast,
                         budget: row.platform && row.platform.budget,
                         platform: row.platform != null,
+                        platformEnabled: row.platform?.inference_enabled !== false,
                         platformRefreshFailed: row.platform != null && (!!row.platform.refresh_error || !!row.platform.budget?.stale),
                         reset: row.automatic_reset && row.automatic_reset.status,
                         activation: row.weekly_activation,

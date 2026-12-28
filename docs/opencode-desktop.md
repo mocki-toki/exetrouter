@@ -65,8 +65,25 @@ managed profile.
 
 ### Dashboard behavior
 
-- **Overview:** router status, account quota, Platform estimates, reset credits,
-  forecasts and recent clients. The account chevron opens limit history and
+- **Overview:** compact rings show the remaining percentage in the center.
+  Weekly comes first in cards, account details, history legends and the
+  composer's quota indicator, followed by the shorter window when present.
+  The reset time or estimated Platform balance and budget appear beside the ring.
+  An empty ring means zero; unknown values have no ring. The dashboard shows
+  two bars for enabled accounts with current readings: average weekly quota
+  remaining (equal weight per account) and estimated remaining Platform funds
+  divided by the combined budget. The time below Weekly estimates how long
+  that reserve would last at the combined [current pace](quota-history.md#history-based-depletion-forecasts).
+  Five-hour limits, credits and resets stay on individual cards. ChatGPT Credits
+  are estimated at $10 per 250 credits and rounded down to whole dollars. A
+  positive balance below $1 reads `<$1`; empty balances are hidden. The same conversion applies
+  in account details. These estimates have no effect on billing or routing.
+  When an included window runs out and Platform is disabled, absent or estimated
+  empty, the dashboard highlights the remaining usable credits in bold red.
+  With no reported usable credits either, the card dims until the last exhausted
+  window resets, keeping the reset count at full contrast. Unknown or delayed
+  Platform funds do not count as zero.
+  The account chevron opens limit history and
   subscription details. A failed remote report retains the previous observation
   marked stale. An unavailable Platform estimate is shown as unknown.
 - **Usage:** filter by period and group, select a metric, and page through prior
@@ -96,9 +113,13 @@ auxiliary calls and other chats do not change it. It stays hidden until the
 observed account matches the local profile, and never shows the router's
 global recommendation as the chat's account.
 
-For GPT-6.3 Astra on a direct Platform route, choose the **persistent** variant
-in OpenCode 2.6. The variant uses the public Responses deadline and hosted
-clock. See [Persistent reasoning and routing](openai-api.md#responses-input-and-compaction).
+For GPT-6.3 Astra, update the server plugin and router together, then choose
+**persistent**. On Codex subscriptions (including shared models), OpenCode
+2.6.7 or later supplies the instructions, deadline and time reminders when
+the pool supports the mode. Direct Platform routes use the public Responses
+deadline and hosted clock in OpenCode 2.6. Switching back to an ordinary
+effort ends the client-managed budget. Refresh old static exports to remove
+Ultra. See [Persistent reasoning and routing](openai-api.md#responses-input-and-compaction).
 
 ExetRouter's [MCP image tools](mcp.md) remain available. The removed Electron
 image renderer is not part of the Rune dashboard.

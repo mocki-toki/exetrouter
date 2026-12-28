@@ -75,6 +75,7 @@ pub(crate) fn transfer_safe(payload: &serde_json::Value) -> bool {
 
 fn replayable_request(payload: &serde_json::Value) -> bool {
     !persistent_reasoning(payload)
+        && !codex_persistent_reasoning(payload)
         && payload["conversation"].is_null()
         && match &payload["tools"] {
             serde_json::Value::Null => true,

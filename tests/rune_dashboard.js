@@ -20,19 +20,76 @@ if (startupFailure) {
     return;
 }
 assert(registrations.Command && registrations.MenuItem);
-assert(find(render(), "Per-user limit: Generations 1 / 12 • WebSockets 2 / 8"));
+{
+    const header = () => assert(findKey(render(), "router-header"));
+    const [mark, copy] = header().children;
+    assert(mark.kind === "image" && mark.props.image === "fixture-logo" && mark.props.fit === "contain");
+    assert(copy.kind === "col" && find(copy.children[0], "Updated just now"));
+    assert(find(copy.children[1], "Generations 1/12 · WebSockets 2/8"));
+    for (const status of ["loading", "failed"]) {
+        logoStatus = status;
+        assert(header().children.length === 1 && find(header(), "Generations 1/12 · WebSockets 2/8"));
+    }
+    logoStatus = "loaded";
+    assert(header().children[0].kind === "image" && logoLoads === 1);
+}
+console.log("PASS Rune Overview: one logo per window, status and limits share a header even if the image fails");
 for (const label of [
     "Pro $100",
     "2 resets",
-    "5-hour quota remaining: 13%",
     "Weekly quota remaining: 34%",
+    "5-hour quota remaining: 13%",
     "Platform API quota remaining: 98%",
 ]) {
     assert(find(render(), label), label);
 }
+function meterGrid(node) {
+    if (node.props?.cols && find(node, "5-hour")) return node;
+    for (const child of node.children || []) {
+        const grid = meterGrid(child);
+        if (grid) return grid;
+    }
+}
+function textOpacity(node, text, opacity = 1) {
+    const current = opacity * (node.props?.opacity ?? 1);
+    if (node.text === text) return current;
+    for (const child of node.children || []) {
+        const found = textOpacity(child, text, current);
+        if (found != null) return found;
+    }
+}
+function checkCenteredPercent(node, text, size) {
+    const [ring, overlay] = node.children;
+    assert(node.props.w === size && node.props.h === size && ring.props.size === size && ring.kind === "progressCircle");
+    assert(overlay.props.center && ["top", "bottom", "left", "right"].every((side) => overlay.props.pin[side] === 0));
+    const value = assert(find(overlay, text));
+    assert(value.props.noWrap && value.props.tabular && value.props.color === ring.props.progress);
+    assert(value.props.weight >= 700);
+}
+for (const [width, columns] of [[330, 1], [407, 1], [408, 2], [480, 2], [600, 3], [720, 3]]) {
+    registrations.width = width;
+    const grid = assert(meterGrid(render()));
+    assert(grid.props.cols === columns && grid.children.length === 3);
+    const expected = [
+        ["Weekly", 34, "status-warning"],
+        ["5-hour", 13, "status-danger"],
+        ["Platform API", 98, "status-success"],
+    ];
+    for (const [index, [label, remaining, tone]] of expected.entries()) {
+        const meter = grid.children[index];
+        const ring = assert(find(meter, `${label} quota remaining: ${remaining}%`), `${label} at position ${index}`);
+        assert(ring.kind === "progressCircle" && ring.props.percentage === remaining);
+        assert(ring.props.appearance === "compact" && ring.props.progress === tone);
+        assert(find(meter, label));
+        checkCenteredPercent(meter.children[0], `${remaining}%`, 36);
+        assert(!find(meter.children[1], `${remaining}%`) && !find(meter, "left"));
+    }
+}
+registrations.width = 520;
+console.log("PASS Rune Overview: Weekly leads the quota rings across one to three columns");
 assert(
     registrations.ComposerPill.show({ sessionId: session.id, directory: session.directory }).label ===
-        "5-hour 13% · Weekly 34%",
+        "Weekly 34% · 5-hour 13%",
 );
 assert(!registrations.ComposerPill.show({ sessionId: "unrelated", directory: session.directory }));
 let originalSession = session;
@@ -67,7 +124,7 @@ accountEvents.Fire({
     data: { sessionID: session.id, account: { key: "wrong-scope" } },
 });
 await flush();
-assert(pill(session).label === "5-hour 13% · Weekly 34%", "Unscoped event must re-read the routed workspace");
+assert(pill(session).label === "Weekly 34% · 5-hour 13%", "Unscoped event must re-read the routed workspace");
 platformEvent(session.serverId, session.directory, session.id);
 let doctor = fixtures.doctor;
 let platform = doctor.server.quota_accounts[0].platform;
@@ -92,12 +149,51 @@ fixtures.doctor = doctor;
 const firstWindow = doctor.server.quota_accounts[0].quota.windows[0];
 const originalRemaining = firstWindow.remaining_percent;
 const originalBudget = platform.budget;
-platform.budget = { initial_usd_nanos: 200e9, remaining_usd_nanos: 90e9, stale: false, through_utc: 1798761600, reset_at: 1801440000 };
+const quotaFixture = doctor.server.quota_accounts[0].quota;
+quotaFixture.chatgpt_credits = { balance: 19.85679575, has_credits: true, unlimited: false, observed_at: NOW };
+firstWindow.remaining_percent = 100;
 await click("Refresh router snapshot");
-assert(pill(session).label === "Platform API 45%" && find(render(), "Est. $90 / $200"));
+assert(find(render(), "ChatGPT Credits: <$1") && find(render(), "2 resets"));
+assert(!find(render(), "ChatGPT Credits: 19.85679575"));
+assert(find(render(), "5-hour quota remaining: 100%").props.percentage === 100);
+checkCenteredPercent(meterGrid(render()).children[1].children[0], "100%", 36);
+await click("View Synthetic account details");
+assert(find(registrations.Dialog.render(view), "ChatGPT Credits: <$1"));
+await click("Done");
+quotaFixture.chatgpt_credits.observed_at -= 60;
+firstWindow.remaining_percent = 16.2;
+await click("Refresh router snapshot");
+assert(find(render(), "ChatGPT Credits: <$1 · historical"));
+assert(!find(findKey(render(), "pool-summary"), "Credits"));
+assert(find(render(), "5-hour quota remaining: 16.2%").props.percentage === 16.2);
+checkCenteredPercent(meterGrid(render()).children[1].children[0], "16.2%", 36);
+quotaFixture.chatgpt_credits.observed_at = NOW;
+for (const [balance, label] of [[0.75, "<$1"], [25, "$1"], [49.99, "$1"], [250, "$10"], [null, "available"]]) {
+    quotaFixture.chatgpt_credits.balance = balance;
+    await click("Refresh router snapshot");
+    assert(find(render(), `ChatGPT Credits: ${label}`));
+}
+quotaFixture.chatgpt_credits.balance = 0;
+await click("Refresh router snapshot");
+await click("View Synthetic account details");
+assert(!JSON.stringify(render()).includes("ChatGPT Credits"));
+await click("Done");
+delete quotaFixture.chatgpt_credits;
+firstWindow.remaining_percent = originalRemaining;
+console.log("PASS Rune Overview: ChatGPT Credits use whole USD in cards and details; empty balances stay hidden");
+platform.budget = { initial_usd_nanos: 200e9, remaining_usd_nanos: 32.46e9, stale: false, through_utc: 1798761600, reset_at: 1801440000 };
+await click("Refresh router snapshot");
+assert(pill(session).label === "Platform API 16%" && find(render(), "$32.46 / $200"));
+assert(find(render(), "Platform API quota remaining: 16%").props.percentage === 16.23);
+checkCenteredPercent(meterGrid(render()).children[2].children[0], "16%", 36);
+console.log("PASS Rune Overview: Platform rounds the displayed percentage only, preserving the arc and dollar amounts");
+platform.budget.remaining_usd_nanos = 90e9;
+await click("Refresh router snapshot");
+assert(pill(session).label === "Platform API 45%" && find(render(), "$90 / $200"));
 platform.budget.stale = true;
 await click("Refresh router snapshot");
-assert(pill(session).label === "Platform API 45% · delayed");
+assert(pill(session).label === "Platform API 45%" && pill(session).title.includes("historical costs"));
+assert(find(render(), "$90 / $200"));
 platform.budget.remaining_usd_nanos = null;
 await click("Refresh router snapshot");
 assert(pill(session).label === "Platform API Unknown");
@@ -107,10 +203,150 @@ firstWindow.remaining_percent = 0;
 platform.budget.remaining_usd_nanos = 0;
 await click("Refresh router snapshot");
 assert(find(render(), "5-hour quota remaining: 0%") && find(render(), "Platform API quota remaining: 0%"));
+assert(find(render(), "Platform API quota remaining: 0%").props.percentage === 0);
+checkCenteredPercent(meterGrid(render()).children[2].children[0], "0%", 36);
 assert(pill(session).label === "Platform API 0%");
+{
+    const account = doctor.server.quota_accounts[0];
+    const weekly = quotaFixture.windows[1];
+    const shortReset = NOW + 600, weeklyReset = NOW + 7200;
+    const vacation = () => findKey(render(), "vacation");
+    assert(find(vacation(), "On vacation · reset time unknown"));
+    firstWindow.reset_at = shortReset;
+    weekly.reset_at = weeklyReset;
+    await click("Refresh router snapshot");
+    assert(vacation().props.rotate < 0 && find(vacation(), `On vacation until ${shortReset * 1000}`));
+    assert(vacation().props.role === "status");
+    assert(textOpacity(render(), "Synthetic account") < 1 && textOpacity(render(), "5-hour") < 1);
+    assert(textOpacity(render(), "2 resets") === 1, "Vacation must leave the reset count at full opacity");
+    assert(textOpacity(render(), `On vacation until ${shortReset * 1000}`) === 1);
+    quotaFixture.cooldown_until = NOW + 900;
+    await click("Refresh router snapshot");
+    assert(find(vacation(), `On vacation until ${(NOW + 900) * 1000}`));
+    delete quotaFixture.cooldown_until;
+    await click("View Synthetic account details");
+    assert(registrations.dialogOpen === "account-details");
+    await click("Done");
+    weekly.remaining_percent = 0;
+    await click("Refresh router snapshot");
+    assert(find(vacation(), `On vacation until ${weeklyReset * 1000}`));
+    firstWindow.remaining_percent = 63;
+    delete account.platform;
+    await click("Refresh router snapshot");
+    assert(find(vacation(), `On vacation until ${weeklyReset * 1000}`));
+    const c = { balance: 19.85679575, has_credits: true, observed_at: NOW };
+    quotaFixture.chatgpt_credits = c;
+    await click("Refresh router snapshot");
+    const creditLabel = () => find(render(), "ChatGPT Credits: <$1");
+    const meters = meterGrid(render()).children;
+    assert(!vacation() && creditLabel().props.color === "status-danger" && creditLabel().props.weight === 700);
+    assert(find(meters[0], "Weekly") && meters[0].props.opacity < 1);
+    assert(find(meters[1], "5-hour") && meters[1].props.opacity === 1);
+    assert(textOpacity(render(), "2 resets") === 1);
+    c.spend_blocked = true;
+    await click("Refresh router snapshot");
+    assert(vacation() && find(render(), "ChatGPT Credits: <$1 · spending limit reached"));
+    c.spend_blocked = false;
+    c.observed_at = NOW - 60;
+    await click("Refresh router snapshot");
+    assert(!vacation() && find(render(), "ChatGPT Credits: <$1 · historical").props.color !== "status-danger");
+    c.observed_at = NOW;
+    account.platform = platform;
+    platform.budget.remaining_usd_nanos = 1;
+    await click("Refresh router snapshot");
+    assert(!vacation() && creditLabel().props.color !== "status-danger", "A rounded 0% still has Platform funds");
+    platform.inference_enabled = false;
+    await click("Refresh router snapshot");
+    assert(creditLabel().props.color === "status-danger");
+    delete platform.inference_enabled;
+    delete quotaFixture.chatgpt_credits;
+    platform.budget.remaining_usd_nanos = null;
+    await click("Refresh router snapshot");
+    assert(!vacation());
+    platform.budget.remaining_usd_nanos = 0;
+    platform.budget.stale = true;
+    await click("Refresh router snapshot");
+    assert(!vacation());
+    delete platform.budget.stale;
+    weekly.reset_at = NOW;
+    await click("Refresh router snapshot");
+    assert(!vacation());
+    weekly.reset_at = weeklyReset;
+    weekly.observed_at = NOW - 60;
+    await click("Refresh router snapshot");
+    assert(!vacation());
+    weekly.observed_at = NOW;
+    weekly.remaining_percent = 34;
+    delete weekly.reset_at;
+    delete firstWindow.reset_at;
+}
+console.log("PASS Rune availability: latest exhausted reset, credits-only emphasis, unknown and stale capacity");
 firstWindow.remaining_percent = originalRemaining;
 platform.budget.remaining_usd_nanos = platformRemaining;
 await click("Refresh router snapshot");
+{
+    const accounts = doctor.server.quota_accounts;
+    const copy = JSON.parse(JSON.stringify(accounts[0]));
+    copy.id = 2;
+    copy.quota.windows = [{ ...quotaFixture.windows[1], remaining_percent: 66 }];
+    copy.platform.budget.initial_usd_nanos = 4e9;
+    copy.platform.budget.remaining_usd_nanos = 1.02e9;
+    copy.quota.chatgpt_credits = quotaFixture.chatgpt_credits = { balance: 14, has_credits: true, observed_at: NOW };
+    accounts.push(copy, { ...copy, id: 3, preference: { enabled: false } });
+    await click("Refresh router snapshot");
+    const summary = assert(findKey(render(), "pool-summary"));
+    assert(summary.props.cols === 2 && summary.children.length === 2);
+    assert(!summary.props.fill && !summary.props.border && summary.props.gap > 0);
+    for (const card of summary.children) {
+        assert(card.props.fill === "surface-1" && card.props.border === "border-weak" && card.props.pad > 0);
+    }
+    assert(!find(summary, "5-hour avg") && !find(summary, "Credits") && !find(summary, "Resets"));
+    assert(find(render(), "5-hour quota remaining: 13%"));
+    const [left, right] = summary.children;
+    assert(!find(left, "2 accounts") && !find(left, "Weekly avg") && find(left, "Weekly"));
+    assert(find(left, "Pace unavailable") && find(left, "50%").props.weight === 700);
+    assert(find(left, "Weekly remaining: 50%").children[0].props.w === "50%");
+    assert(find(right, "$2 / $5") && find(right, "40%").props.weight === 700);
+    assert(find(right, "Platform API remaining: 40%").children[0].props.w === "40%");
+    registrations.width = 300;
+    assert(findKey(render(), "pool-summary").props.cols === 1);
+    registrations.width = 520;
+    const originalWeek = quotaFixture.windows[1];
+    const first = { ...originalWeek, kind: "secondary", reset_at: NOW + 6 * 86400, used_percent: 66 };
+    const second = { ...first, used_percent: 34, remaining_percent: 66 };
+    quotaFixture.windows[1] = first;
+    copy.quota.windows = [second];
+    accounts[0].quota_forecast = [{ ...first, current: { percent_per_hour: 2, limit_at: NOW + 17 * 3600 } }];
+    copy.quota_forecast = [{ ...second, current: { percent_per_hour: 3, limit_at: NOW + 22 * 3600 } }];
+    const weeklyBar = () => findKey(render(), "pool-summary").children[0];
+    await click("Refresh router snapshot");
+    assert(find(weeklyBar(), "~20h left"), "Combined pace must use both rates, not the mean of account deadlines");
+    assert(find(render(), "~17h left") && find(render(), "~22h left"));
+    await click("View Synthetic account details");
+    assert(find(registrations.Dialog.render(view), "~17h left"));
+    await click("Done");
+    copy.quota_forecast[0].current_status = "quota_unchanged";
+    await click("Refresh router snapshot");
+    assert(find(weeklyBar(), "~2d 2h left"), "Idle weekly capacity remains in the pool");
+    first.reset_at = NOW + 3600;
+    accounts[0].quota_forecast = [{ ...first, current: { percent_per_hour: 2, limit_at: null } }];
+    await click("Refresh router snapshot");
+    assert(find(weeklyBar(), "~2d 2h of usage") && !find(render(), "~17h left"));
+    accounts[0].quota_forecast[0].current_valid_until = NOW;
+    await click("Refresh router snapshot");
+    assert(find(weeklyBar(), "Pace unavailable"));
+    quotaFixture.windows[1] = originalWeek;
+    delete accounts[0].quota_forecast;
+    console.log("PASS Rune Weekly: aggregate time uses active rates and idle reserves, with expiry and reset-first handling");
+    doctorUnavailable = true;
+    await click("Refresh router snapshot");
+    assert(!findKey(render(), "pool-summary"));
+    doctorUnavailable = false;
+    accounts.length = 1;
+    delete quotaFixture.chatgpt_credits;
+    await click("Refresh router snapshot");
+}
+console.log("PASS Rune pool: weekly mean and aggregate Platform bars exclude disabled accounts and stale data");
 console.log("PASS Rune Overview: exhausted quota and Platform balance display 0%, not Unknown");
 console.log(
     "PASS Rune Doctor: nonzero remote server:null retains the snapshot; stale or failed Platform quota is Unknown",
@@ -119,17 +355,22 @@ session = originalSession;
 accountReadDelay = null;
 services.Sessions.RoutedChanged.Fire();
 await flush();
-assert(pill(session).label === "5-hour 13% · Weekly 34%");
+assert(pill(session).label === "Weekly 34% · 5-hour 13%");
 console.log(
     "PASS Rune session indicator: route switch clears old quota; only matching event applies; late RPC cannot overwrite it",
 );
 await click("View Synthetic account details");
 assert(registrations.dialogOpen === "account-details");
 assert(find(render(), "Limit history"));
+{
+    const [weekly, short, api] = meterGrid(registrations.Dialog.render(view)).children;
+    assert(find(weekly, "Weekly") && find(short, "5-hour") && find(api, "Platform API"));
+}
 let historyEnd = NOW + 600;
 fixtures["quota-history"].from_utc = NOW - 3600;
 fixtures["quota-history"].to_utc = historyEnd;
 fixtures["quota-history"].interval_seconds = 600;
+fixtures["quota-history"].points.unshift({ kind: "primary", window_minutes: 300, hour: NOW, used_percent: 28 });
 await click("Done");
 await click("View Synthetic account details");
 function inspectHistory(key = "End") {
@@ -137,7 +378,15 @@ function inspectHistory(key = "End") {
     inspector.props.onKey({ keyName: key });
     return assert(findKey(render(), "chart-tooltip"), "No inspection tooltip");
 }
-assert(find(inspectHistory(), "88% left"));
+assert(find(inspectHistory(), "88%"));
+{
+    const tooltip = findKey(render(), "chart-tooltip").children[1];
+    assert(find(tooltip.children[1], "Weekly") && find(tooltip.children[1], "88%"));
+    assert(find(tooltip.children[2], "5-hour") && find(tooltip.children[2], "72%"));
+    assert(lastSvg.includes("#aaa3e6") && lastSvg.includes("#84becb"), "History lines keep distinct colors");
+    fixtures["quota-history"].points.shift();
+}
+console.log("PASS Rune account details and limit history: Weekly precedes 5-hour regardless of report order");
 assert(requests[requests.length - 1].includes("7d"), "Limit history must default to seven days");
 let historyWarning = "Could not load limit history. Check your exr profile and connection.";
 function checkHistoryCursor(expected) {
@@ -149,7 +398,7 @@ function checkHistoryCursor(expected) {
 historyUnavailable = true;
 await click("Previous limit history interval");
 checkHistoryCursor(historyEnd - 7 * 86400);
-assert(find(render(), historyWarning) && !find(render(), "88% left"));
+assert(find(render(), historyWarning) && !find(render(), "88%"));
 await click("Previous limit history interval");
 checkHistoryCursor(historyEnd - 14 * 86400);
 await click("Next limit history interval");
@@ -158,7 +407,7 @@ historyUnavailable = false;
 await click("Next limit history interval");
 checkHistoryCursor(null);
 assert(find(render(), "Next limit history interval").props.disabled && !find(render(), historyWarning));
-assert(find(inspectHistory(), "88% left"));
+assert(find(inspectHistory(), "88%"));
 console.log(
     "PASS Rune Overview: failed quota-history pages advance by seven days; Next returns to latest and clears the warning",
 );
@@ -215,22 +464,25 @@ console.log("PASS Rune Overview: subscription price, billing day, unknown fields
 let originalPlatform = accountFixture.platform;
 accountFixture.platform = {
     refresh_error: "fixture refresh detail",
-    budget: { initial_usd_nanos: 10e9, remaining_usd_nanos: 7.5e9, stale: true },
+    budget: { initial_usd_nanos: 10e9, remaining_usd_nanos: 7.47e9, stale: true },
     costs: { spent_usd_nanos: 9000000000 },
     key: { state: "expired" },
 };
 await reloadHistory();
-const platformHelp = "Organization costs through Unknown · resets Unknown";
+const platformHelp = "Historical estimate · costs through Unknown · resets Unknown";
 const historicalMeter = assert(find(registrations.Dialog.render(view), platformHelp));
-assert(historicalMeter.props.help === platformHelp && find(historicalMeter, "Delayed · $7.50 / $10"));
-assert(find(historicalMeter, "Platform API quota remaining: 75% · historical"));
+assert(historicalMeter.props.help === platformHelp && find(historicalMeter, "$7.47 / $10"));
+const delayedRing = assert(find(historicalMeter, "Platform API quota remaining: 75% · historical"));
+assert(delayedRing.props.progress === "text-muted");
+checkCenteredPercent(historicalMeter.children[0], "75%", 42);
 assert(!find(render(), "Platform refresh failed"));
 assert(!find(render(), "fixture refresh detail"));
 assert(!find(render(), "Organization costs: $9 · Through Unknown"));
 assert(!find(render(), "Key: expired · Expires Unknown"));
 accountFixture.platform.budget.remaining_usd_nanos = null;
 await reloadHistory();
-assert(find(render(), "Platform API quota remaining: Unknown · historical") && find(render(), "Delayed · — / $10"));
+assert(find(render(), "Platform API quota remaining: Unknown · historical") && find(render(), "— / $10"));
+assert(find(render(), "Platform API quota remaining: Unknown · historical").kind !== "progressCircle");
 accountFixture.platform = originalPlatform;
 await click("Refresh router snapshot");
 const refreshedMeter = registrations.Dialog.render(view);
@@ -269,6 +521,19 @@ accountFixture.clients = { count: 0, observed_at: NOW };
 await reloadHistory();
 assert(find(render(), "Your recently active tokens") && find(render(), "No recent inference requests."));
 assert(!find(render(), "This activity snapshot is historical."));
+{
+    const empty = assert(find(render(), "Recently active API tokens"));
+    assert(empty.children.length === 1 && find(empty, "0 clients"), "No activity dot with zero clients");
+    accountFixture.clients.count = 1;
+    await click("Refresh router snapshot");
+    const active = assert(find(render(), "Recently active API tokens"));
+    assert(find(active, "1 client") && active.children[0].props.fill === "status-success");
+    doctorUnavailable = true;
+    await click("Refresh router snapshot");
+    assert(find(render(), "Historical client activity").children[0].props.fill === "text-faint");
+    doctorUnavailable = false;
+}
+console.log("PASS Rune activity: only fresh nonzero client counts have a green dot");
 accountFixture.clients = null;
 await reloadHistory();
 assert(find(render(), "Client activity is not available on this server."));
@@ -302,7 +567,8 @@ reportFixture.version = "v0.12.2";
 reportFixture.checked_at = NOW;
 reportFixture.configuration_status = "configured";
 await click("Refresh router snapshot");
-assert(find(render(), "ExetRouter v0.12.2 ready"));
+const configuredHeader = assert(findKey(render(), "router-header"));
+assert(find(configuredHeader, "ExetRouter v0.12.2") && !find(configuredHeader, "Ready"));
 let freshSnapshot = assert(find(render(), "Updated just now"));
 assert(
     freshSnapshot.props.help ===
@@ -332,11 +598,15 @@ reportFixture.checked_at = NOW;
 [routing.best, routing.observed_at] = [true, NOW - 1];
 async function checkBest(help) {
     await click("Refresh router snapshot");
-    let best = find(render(), "Best");
+    const title = assert(findKey(render(), "account-heading"));
     if (help) {
-        assert(best && best.props && best.props.help === help, "Incorrect Best recommendation tooltip");
+        assert(find(title.children[0], "Synthetic account"));
+        const best = title.children[1];
+        assert(find(best, "Best") && best.props.fill === "status-success-bg" && best.props.h === 16);
+        assert(best.props.help === help, "Incorrect Best recommendation tooltip");
+        assert(!find(title, "Pro $100") && find(render(), "Pro $100"), "Plan stays on its own line");
     } else {
-        assert(!best, "Ineligible account shows Best");
+        assert(!find(render(), "Best"), "Ineligible account shows Best");
     }
 }
 accountFixture.preference = null;
@@ -364,8 +634,8 @@ console.log(
     "PASS Rune Overview: Priority distinguishes fresh, expired and aged routing; cooldown identifies its source",
 );
 await reloadHistory();
-let snapshotRow = "23% left",
-    fetchedRow = "88% left";
+let snapshotRow = "23%",
+    fetchedRow = "88%";
 assert(
     find(inspectHistory(), snapshotRow) && !find(render(), fetchedRow),
     "Newer snapshot must win at equal interval end",
@@ -394,7 +664,7 @@ fetchedHistory.platform_budget = {
     cycle_start: historyStart,
     initial_usd_nanos: cycleBudget.initial_usd_nanos,
     through_bucket: historyStart,
-    points: [{ hour: historyStart, remaining_percent: 60 }],
+    points: [{ hour: historyStart, remaining_percent: 59.7 }],
 };
 async function checkPlatformHistory(from, to, step, expectBalance) {
     [savedHistory.from_utc, savedHistory.to_utc, savedHistory.interval_seconds] = [from, to, step];
@@ -403,8 +673,8 @@ async function checkPlatformHistory(from, to, step, expectBalance) {
     inspector.props.onKey({ keyName: "Home" });
     if (from < historyStart) findKey(render(), "chart-inspector").props.onKey({ keyName: "ArrowRight" });
     const tooltip = assert(findKey(render(), "chart-tooltip"));
-    assert(find(tooltip, "23% left"), "Snapshot must win before testing Platform history");
-    assert(!!find(tooltip, "60% left") === expectBalance, `Unexpected Platform history at ${from}..${to} step ${step}`);
+    assert(find(tooltip, "23%"), "Snapshot must win before testing Platform history");
+    assert(!!find(tooltip, "60%") === expectBalance, `Unexpected Platform history at ${from}..${to} step ${step}`);
     assert(lastSvg.includes("#d2b47d") === expectBalance);
 }
 let historyTo = fetchedHistory.to_utc;
@@ -1698,13 +1968,62 @@ observe(rows, NOW);
 w.used_percent = 30;
 w.observed_at += 60;
 observe(rows, NOW + 60);
+assert(w.estimated_limit_at == null, "A single spike must not establish a pace");
+w.used_percent = 40;
+w.observed_at += 60;
+observe(rows, NOW + 120);
 assert(w.estimated_limit_at === NOW + 480);
 w.reset_at += 1000;
 w.observed_at += 30;
 w.used_percent = 5;
-observe(rows, NOW + 90);
+observe(rows, NOW + 150);
 assert(w.estimated_limit_at == null);
 console.log("PASS live quota forecast scoped to reset cycle");
+{
+    const at = NOW - NOW % 600;
+    const week = { kind: "secondary", status: "current", used_percent: 40, observed_at: at, window_minutes: 10080, reset_at: at + 86400 };
+    const short = { ...week, kind: "primary", window_minutes: 300, reset_at: at + 3600 };
+    const pace = { ...week, current: { limit_at: at + 3600 }, usual: { limit_at: at + 43200 }, current_valid_until: at + 45 };
+    const row = { id: 2, windows: [week, short], forecasts: [pace] };
+    const check = (expected, offset = 0) => {
+        observe([row], at + offset);
+        assert(week.estimated_limit_at === expected, `Unexpected deadline ${week.estimated_limit_at}, wanted ${expected}`);
+    };
+    check(at + 3600);
+    check(at + 3600, 20);
+    check(null, 45);
+    pace.calendar = { short: { ...short }, current: { limit_at: at + 7200 }, valid_until: at + 30, pauses: 1 };
+    check(at + 7200);
+    assert(week.estimate_valid_until === at + 30 && week.estimate_note.includes("includes"));
+    pace.calendar.current.limit_at = null;
+    check(null);
+    short.reset_at++;
+    check(at + 3600);
+    short.used_percent = 100;
+    check(null);
+    row.windows = [week];
+    row.forecasts = [];
+    row.history = { interval_seconds: 600, points: [3, 2, 1, 0].map((n) => ({
+        ...week, hour: at - n * 600, observed_at: at - n * 600, used_percent: n ? 40 - n * 2 : 99,
+    })) };
+    check(at + 18000);
+    const run = row.history.points;
+    row.forecasts = [{ ...pace, recent_seconds: 1800 }];
+    check(at + 3600);
+    run[0].used_percent = run[1].used_percent = run[2].used_percent;
+    check(null);
+    assert(week.pace_per_hour == null, "A single spike cannot establish the pool pace either");
+    run[0].used_percent = 34;
+    run[1].used_percent = 36;
+    row.forecasts = [];
+    row.history.points[1].reset_at++;
+    check(null);
+    row.history.points.splice(1, 1);
+    check(null);
+    row.forecasts = [{ ...pace, current_status: "quota_unchanged" }];
+    check(null);
+}
+console.log("PASS Rune forecast: current pace, verified calendar pauses, expiry, closed buckets and discontinuities");
 
 // Rune can restore the tab strip without calling our palette action.
 const restored = { preferences: { tab: "Usage", period: "7d", group: "token", metric: "requests" } };

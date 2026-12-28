@@ -38,11 +38,12 @@ export function catalog(body: unknown) {
         Math.floor((context * Math.min(positive(meta.effective_context_window_percent) ?? 95, 100)) / 100),
         positive(meta.auto_compact_token_limit) ?? context,
       )
+    // Older routers also advertised client-side modes as literal wire efforts.
     const efforts = strings(
       Array.isArray(meta.supported_reasoning_levels)
         ? meta.supported_reasoning_levels.map((l) => record(l).effort)
         : [],
-    )
+    ).filter((effort) => effort !== "ultra" && effort !== "persistent")
     return {
       id: m.id,
       name: typeof m.display_name === "string" ? m.display_name : m.id,

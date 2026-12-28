@@ -55,10 +55,14 @@ pub(crate) fn pause(
 enum ImageTier {
     Remaining,
     Unknown,
+    Credits,
     Depleted,
 }
 
 fn image_tier(quota: &crate::quota::Summary, now: i64) -> ImageTier {
+    if quota.included_exhausted(now) && quota.has_usable_credits(now) {
+        return ImageTier::Credits;
+    }
     // A full window remains a useful negative hint between metadata polls,
     // but never past its reset. Credits can still permit an image request.
     if quota.cooldown_until.is_some()

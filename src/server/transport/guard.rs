@@ -172,6 +172,7 @@ fn digest(key: &[u8], user: i64, hint: &str) -> SessionId {
 #[derive(Clone, Default)]
 pub(super) struct Session {
     pub(super) id: Option<SessionId>,
+    warmup: bool,
     bound: Option<SessionId>,
     signal: Arc<CancellationToken>,
     membership: Option<(Flight, Arc<Member>)>,
@@ -186,11 +187,17 @@ impl Session {
         previous: Option<&Self>,
     ) -> std::result::Result<Self, Failure> {
         let user = identity.user_id;
+        // Only native WS frames have a previous binding. A JSON option on
+        // HTTP must never disable verification of a generating request.
+        let warmup = previous.is_some() && body["generate"] == false;
         if !enabled(state, user, &identity.token_id)
             .await
             .map_err(|_| Failure::Unknown)?
         {
-            return Ok(Self::default());
+            return Ok(Self {
+                warmup,
+                ..Default::default()
+            });
         }
         let hint = identity
             .guard_hint
@@ -211,8 +218,11 @@ impl Session {
         let bound = previous.and_then(|s| s.bound);
         // Unmapped turns need no verification identity. Honor an existing
         // conversation termination even when switching to another model.
-        if !mapped && !models.is_empty() && hint.is_none() && bound.is_none() {
-            return Ok(Self::default());
+        if (warmup || (!mapped && !models.is_empty())) && hint.is_none() && bound.is_none() {
+            return Ok(Self {
+                warmup,
+                ..Default::default()
+            });
         }
         let id = match hint {
             Some(h)
@@ -240,6 +250,7 @@ impl Session {
         }
         Ok(Self {
             id: mapped.then_some(id),
+            warmup,
             bound: Some(id),
             signal,
             ..Default::default()
