@@ -434,6 +434,7 @@ function summaryBar(label, amount, description, help) {
 
 function poolSummary(env, accounts) {
     let weekly = 0,
+        weeklyCapacity = 0,
         weeklyAccounts = 0,
         pace = 0,
         consuming = 0,
@@ -454,21 +455,24 @@ function poolSummary(env, accounts) {
         const week = account.windows.find((w) => w.window_minutes === 10080 && current(w, env.now));
         const amount = week && remaining(week);
         if (amount == null) continue;
-        weekly += amount;
+        const plan = account.subscription?.plan_usd;
+        // Match the model guard's default capacity estimate, which scales with plan price.
+        const weight = Number.isFinite(plan) && plan > 0 ? plan : 20;
+        weekly += amount * weight;
+        weeklyCapacity += weight;
         weeklyAccounts++;
         if (Number.isFinite(week.reset_at)) nextReset = Math.min(nextReset, week.reset_at);
         if (week.estimate_valid_until > env.now && week.pace_per_hour > 0) {
-            pace += week.pace_per_hour;
+            pace += week.pace_per_hour * weight;
             consuming++;
         }
     }
     const items = [];
     const count = (n) => `${env.count(n)} ${n === 1 ? "account" : "accounts"}`;
     if (weeklyAccounts) {
-        // The same equal account weights apply to both the stock and its
-        // decline. Idle accounts contribute their reserve without an ETA.
+        // Idle accounts contribute their reserve without an ETA.
         let description = weekly === 0 ? "Depleted" : "Pace unavailable";
-        let help = `Average weekly quota remaining across ${count(weeklyAccounts)}, equally weighted`;
+        let help = `Weekly quota remaining across ${count(weeklyAccounts)}, weighted by plan price`;
         if (weekly > 0 && pace > 0) {
             const seconds = (weekly / pace) * 3600;
             const resetFirst = env.now + seconds >= nextReset;
@@ -476,7 +480,7 @@ function poolSummary(env, accounts) {
             help += ` · at the current pace measured on ${count(consuming)}, excluding future resets`;
             if (resetFirst) help += ` · next weekly reset ${env.date(nextReset)}`;
         }
-        items.push(summaryBar("Weekly", weekly / weeklyAccounts, description, help));
+        items.push(summaryBar("Weekly", weekly / weeklyCapacity, description, help));
     }
     if (platforms) {
         const total = platform({ budget: { remaining_usd_nanos: budget, initial_usd_nanos: initial } });
