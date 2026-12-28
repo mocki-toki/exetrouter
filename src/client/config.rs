@@ -23,6 +23,8 @@ pub(super) struct Connection {
     pub mode: Mode,
     pub state_dir: String,
     pub listen: std::net::SocketAddr,
+    #[serde(skip_serializing_if = "crate::weekly_capacity::Policy::is_default")]
+    pub weekly_capacity: crate::weekly_capacity::Policy,
     #[serde(skip)]
     pub local: Option<std::sync::Arc<crate::local::Local>>,
     pub host: String,
@@ -40,6 +42,7 @@ impl Default for Connection {
             mode: Mode::Remote,
             state_dir: default_state_dir(),
             listen: "127.0.0.1:8787".parse().expect("valid loopback address"),
+            weekly_capacity: Default::default(),
             local: None,
             host: "localhost".into(),
             port: 2222,
@@ -56,6 +59,7 @@ impl Connection {
             normalize_api_url(url)?;
         }
         if self.mode == Mode::Standalone {
+            self.weekly_capacity.validate()?;
             if !Path::new(&self.state_dir).is_absolute() || !self.listen.ip().is_loopback() {
                 return Err(
                     "Standalone requires an absolute state path and loopback listen address".into(),
@@ -73,6 +77,15 @@ impl Connection {
             return Err("invalid identity path".into());
         }
         Ok(())
+    }
+    pub async fn open_local(&self, serve: bool) -> Result<std::sync::Arc<crate::local::Local>> {
+        crate::local::Local::open_configured(
+            Path::new(&self.state_dir),
+            self.listen,
+            serve,
+            self.weekly_capacity.clone(),
+        )
+        .await
     }
     pub fn api_base_url(&self) -> Result<String> {
         if self.mode == Mode::Standalone {

@@ -38,19 +38,27 @@ fn current(conn: &Connection, id: i64, generation: i64) -> Result<bool> {
 
 // Price completed probes from the existing usage ledger. Reserve a triple for
 // every outstanding round, even across a restart. Missing counters never cost zero.
-fn spending(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Result<(f64, f64)> {
-    let (plan, start): (f64, i64) = conn.query_row(
+fn spending(
+    conn: &Connection,
+    capacity: &crate::weekly_capacity::Table,
+    parent: i64,
+    policy: &ModelGuard,
+    now: i64,
+) -> Result<(f64, f64)> {
+    let start: i64 = conn.query_row(
         "SELECT
-        coalesce((SELECT plan_usd FROM account_subscriptions WHERE account_id=?1),20),
         coalesce((SELECT max(reset_at)-604800 FROM oauth_quota_windows WHERE account_id=?1
           AND window_minutes=10080 AND reset_at>?2 AND reset_at<=?2+604800),?2-604800)",
         params![parent, now],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
     )?;
-    let capacity = policy.weekly_capacity_usd.unwrap_or(plan * 5.0);
+    let capacity_usd = match policy.weekly_capacity_usd {
+        Some(legacy_usd) => legacy_usd,
+        None => capacity.probe_capacity_usd(conn, parent)?,
+    };
     // Each synthetic prompt is short. Never apply the long-context rate to the
     // sum of an entire week's prompts. Prefer finalized Platform ledger prices.
-    let spent: f64 = conn.query_row(
+    let spent_usd: f64 = conn.query_row(
         "SELECT total(coalesce(c.usd_nanos,
         coalesce(e.input_tokens,200)*p.short_input + coalesce(e.output_tokens,1000)*p.short_output,
         40000000))/1000000000.0 FROM usage_events e
@@ -60,21 +68,58 @@ fn spending(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Re
         params![parent, start],
         |r| r.get(0),
     )?;
-    Ok((spent, capacity))
+    Ok((spent_usd, capacity_usd))
 }
-fn affordable(conn: &Connection, parent: i64, policy: &ModelGuard, now: i64) -> Result<bool> {
-    let (spent, capacity) = spending(conn, parent, policy, now)?;
+fn affordable(
+    conn: &Connection,
+    capacity: &crate::weekly_capacity::Table,
+    parent: i64,
+    policy: &ModelGuard,
+    now: i64,
+) -> Result<bool> {
+    let (spent, capacity) = spending(conn, capacity, parent, policy, now)?;
     let budget = capacity * policy.weekly_budget_percent / 100.0;
     let reserved:i64=conn.query_row("SELECT (SELECT count(*) FROM model_guard_observations WHERE account_id=?1 AND checking_until>?2)
         +(SELECT count(*) FROM model_guard_sessions s JOIN model_guard_observations o USING(incident_id)
         WHERE o.account_id=?1 AND s.verdict='pending' AND s.expires_at>?2)",params![parent,now],|r|r.get(0))?;
-    Ok(spent + (reserved + 1) as f64 * 0.12 <= budget)
+    let reservation = (reserved + 1) as f64 * 0.12;
+    Ok(spent + reservation <= budget)
+}
+
+#[cfg(test)]
+#[test]
+fn probe_capacity_uses_shared_multiplier_unless_fixed_budget_is_configured() -> Result<()> {
+    let conn = Connection::open_in_memory()?;
+    crate::store::init(&conn)?;
+    conn.execute("INSERT INTO oauth_accounts(id,account_id,state,encrypted_credentials,expires_at,created_at) VALUES(1,'synthetic','active',X'00',0,0)", [])?;
+    conn.execute(
+        "INSERT INTO account_subscriptions(account_id,billing_day,plan_usd) VALUES(1,1,200)",
+        [],
+    )?;
+    let capacity = crate::weekly_capacity::Policy {
+        plans: [(
+            200,
+            crate::weekly_capacity::Plan {
+                multiplier: 20.0,
+                api_equivalent_usd_per_week: Some(1500.0),
+            },
+        )]
+        .into(),
+    };
+    let capacity = capacity.resolve()?;
+    let mut policy = ModelGuard::default();
+    assert_eq!(spending(&conn, &capacity, 1, &policy, 1)?.1, 1500.0);
+    assert_eq!(spending(&conn, &capacity, 2, &policy, 1)?.1, 100.0);
+    policy.weekly_capacity_usd = Some(125.0);
+    assert_eq!(spending(&conn, &capacity, 1, &policy, 1)?.1, 125.0);
+    Ok(())
 }
 
 // Only current observations are displayed. An incident outlives its cooldown:
 // while recovering, keep the original detector evidence and investigation counts.
 pub(crate) fn annotate(
     conn: &Connection,
+    capacity: &crate::weekly_capacity::Table,
     policy: &ModelGuard,
     accounts: &mut [crate::doctor::AccountQuota],
     now: i64,
@@ -118,7 +163,7 @@ pub(crate) fn annotate(
             (0, 0, 0, 0)
         };
         if account.model_guard.is_none() {
-            let (spent, capacity) = spending(conn, parent, policy, now)?;
+            let (spent, capacity) = spending(conn, capacity, parent, policy, now)?;
             account.model_guard = Some(GuardReport {
                 models: vec![],
                 spent_percent: 100.0 * spent / capacity,
@@ -207,6 +252,7 @@ impl Demand {
 
 pub(crate) fn admit(
     conn: &mut Connection,
+    capacity: &crate::weekly_capacity::Table,
     route: &Route,
     demand: Demand,
     policy: &ModelGuard,
@@ -260,7 +306,7 @@ pub(crate) fn admit(
     } else {
         id
     };
-    if !affordable(&tx, parent, policy, now)? {
+    if !affordable(&tx, capacity, parent, policy, now)? {
         return Ok(Admission::Blocked);
     }
     tx.execute("DELETE FROM model_guard_observations WHERE incident_id IS NULL AND expires_at<?1 AND checking_until<=?2",params![now-600,now])?;
@@ -344,6 +390,7 @@ pub(crate) fn finish(
 
 pub(crate) fn claim(
     conn: &mut Connection,
+    capacity: &crate::weekly_capacity::Table,
     incident: i64,
     d: Digest,
     policy: &ModelGuard,
@@ -356,7 +403,7 @@ pub(crate) fn claim(
     };
     if !current(&tx, id, generation)?
         || terminated(&tx, d)?
-        || !affordable(&tx, parent, policy, now)?
+        || !affordable(&tx, capacity, parent, policy, now)?
     {
         return Ok(None);
     }
@@ -434,13 +481,27 @@ mod tests {
             },
         );
         let snapshot = |db: &Connection, now| {
-            let mut rows = crate::doctor::snapshot(db, true, crate::server::local_limits(1), now)
-                .unwrap()
-                .quota_accounts;
-            annotate(db, &p, &mut rows, now).unwrap();
+            let mut rows = crate::doctor::snapshot(
+                db,
+                &Default::default(),
+                true,
+                crate::server::local_limits(1),
+                now,
+            )
+            .unwrap()
+            .quota_accounts;
+            annotate(db, &Default::default(), &p, &mut rows, now).unwrap();
             serde_json::to_value(rows.remove(0).model_guard).unwrap()
         };
-        let Monitor(order) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(
+            &mut db,
+            &Default::default(),
+            &r,
+            Demand::Guarded(CHAT),
+            &p,
+            100,
+        )
+        .unwrap() else {
             panic!()
         };
         assert_eq!(snapshot(&db, 100)["models"][0]["status"], "checking");
@@ -459,7 +520,9 @@ mod tests {
         )
         .unwrap();
         for (id, verdict) in [(CHAT, Verdict::Downgrade), ([4; 32], Verdict::Verified)] {
-            let ticket = claim(&mut db, order, id, &p, 102).unwrap().unwrap();
+            let ticket = claim(&mut db, &Default::default(), order, id, &p, 102)
+                .unwrap()
+                .unwrap();
             resolve(&mut db, ticket, id, verdict, &p, 103).unwrap();
         }
         let m = &snapshot(&db, 1001)["models"][0];
@@ -467,7 +530,9 @@ mod tests {
         assert_eq!(m["terminated"], 1);
         assert_eq!(m["verified"], 1);
         assert_eq!(m["investigated"], 2);
-        let Recover(retry) = admit(&mut db, &r, Demand::Recovery, &p, 1001).unwrap() else {
+        let Recover(retry) =
+            admit(&mut db, &Default::default(), &r, Demand::Recovery, &p, 1001).unwrap()
+        else {
             panic!()
         };
         assert_eq!(snapshot(&db, 1001)["models"][0]["status"], "recovering");
@@ -480,7 +545,15 @@ mod tests {
     #[test]
     fn only_a_current_session_result_can_terminate() {
         let (mut db, r, p) = fixture();
-        let Monitor(order) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(
+            &mut db,
+            &Default::default(),
+            &r,
+            Demand::Guarded(CHAT),
+            &p,
+            100,
+        )
+        .unwrap() else {
             panic!()
         };
         assert!(finish(&mut db, &r, order, Verdict::Downgrade, &[CHAT], &p, 101).unwrap());
@@ -490,22 +563,52 @@ mod tests {
             .unwrap()
             .avoid
             .is_empty());
-        let first = claim(&mut db, order, CHAT, &p, 102).unwrap().unwrap();
+        let first = claim(&mut db, &Default::default(), order, CHAT, &p, 102)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            admit(&mut db, &r, Demand::Guarded(CHAT), &p, 103).unwrap(),
+            admit(
+                &mut db,
+                &Default::default(),
+                &r,
+                Demand::Guarded(CHAT),
+                &p,
+                103
+            )
+            .unwrap(),
             Blocked
         );
-        assert!(claim(&mut db, order, CHAT, &p, 103).unwrap().is_none());
+        assert!(claim(&mut db, &Default::default(), order, CHAT, &p, 103)
+            .unwrap()
+            .is_none());
         assert!(!resolve(&mut db, first, CHAT, Verdict::Unknown, &p, 104).unwrap());
         assert_eq!(
-            admit(&mut db, &r, Demand::Guarded(CHAT), &p, 133).unwrap(),
+            admit(
+                &mut db,
+                &Default::default(),
+                &r,
+                Demand::Guarded(CHAT),
+                &p,
+                133
+            )
+            .unwrap(),
             Blocked
         );
         assert_eq!(
-            admit(&mut db, &r, Demand::Guarded(CHAT), &p, 134).unwrap(),
+            admit(
+                &mut db,
+                &Default::default(),
+                &r,
+                Demand::Guarded(CHAT),
+                &p,
+                134
+            )
+            .unwrap(),
             Investigate(order)
         );
-        let next = claim(&mut db, order, CHAT, &p, 134).unwrap().unwrap();
+        let next = claim(&mut db, &Default::default(), order, CHAT, &p, 134)
+            .unwrap()
+            .unwrap();
         assert!(!resolve(&mut db, first, CHAT, Verdict::Downgrade, &p, 135).unwrap());
         db.execute("UPDATE oauth_accounts SET generation=1", [])
             .unwrap();
@@ -533,51 +636,105 @@ mod tests {
     #[test]
     fn quarantine_requires_positive_recovery_and_fences_old_investigations() {
         let (mut db, r, p) = fixture();
-        let Monitor(order) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(
+            &mut db,
+            &Default::default(),
+            &r,
+            Demand::Guarded(CHAT),
+            &p,
+            100,
+        )
+        .unwrap() else {
             panic!()
         };
         finish(&mut db, &r, order, Verdict::Downgrade, &[CHAT], &p, 101).unwrap();
         assert_eq!(
-            admit(&mut db, &r, Demand::Recovery, &p, 1000).unwrap(),
+            admit(&mut db, &Default::default(), &r, Demand::Recovery, &p, 1000).unwrap(),
             Blocked
         );
-        let Recover(retry) = admit(&mut db, &r, Demand::Recovery, &p, 1001).unwrap() else {
+        let Recover(retry) =
+            admit(&mut db, &Default::default(), &r, Demand::Recovery, &p, 1001).unwrap()
+        else {
             panic!()
         };
         finish(&mut db, &r, retry, Verdict::Unknown, &[], &p, 1002).unwrap();
         let excluded = exclusions(&db, &r.model, [3; 32], 1902).unwrap();
         assert_eq!(excluded.avoid, [1]);
         assert_eq!(excluded.due, [1]);
-        let ticket = claim(&mut db, order, CHAT, &p, 1902).unwrap().unwrap();
-        let Recover(retry) = admit(&mut db, &r, Demand::Recovery, &p, 1902).unwrap() else {
+        let ticket = claim(&mut db, &Default::default(), order, CHAT, &p, 1902)
+            .unwrap()
+            .unwrap();
+        let Recover(retry) =
+            admit(&mut db, &Default::default(), &r, Demand::Recovery, &p, 1902).unwrap()
+        else {
             panic!()
         };
         finish(&mut db, &r, retry, Verdict::Verified, &[], &p, 1903).unwrap();
         assert!(!resolve(&mut db, ticket, CHAT, Verdict::Downgrade, &p, 1904).unwrap());
         assert_eq!(
-            admit(&mut db, &r, Demand::Guarded(CHAT), &p, 1904).unwrap(),
+            admit(
+                &mut db,
+                &Default::default(),
+                &r,
+                Demand::Guarded(CHAT),
+                &p,
+                1904
+            )
+            .unwrap(),
             Allow(retry)
         );
     }
     #[test]
     fn only_time_not_usage_count_expires_verified_checks() {
         let (mut db, r, p) = fixture();
-        let Monitor(order) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 100).unwrap() else {
+        let Monitor(order) = admit(
+            &mut db,
+            &Default::default(),
+            &r,
+            Demand::Guarded(CHAT),
+            &p,
+            100,
+        )
+        .unwrap() else {
             panic!()
         };
         finish(&mut db, &r, order, Verdict::Verified, &[], &p, 101).unwrap();
         for _ in 0..50 {
             assert_eq!(
-                admit(&mut db, &r, Demand::Guarded(CHAT), &p, 3700).unwrap(),
+                admit(
+                    &mut db,
+                    &Default::default(),
+                    &r,
+                    Demand::Guarded(CHAT),
+                    &p,
+                    3700
+                )
+                .unwrap(),
                 Allow(order)
             );
         }
-        let Monitor(next) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 3701).unwrap() else {
+        let Monitor(next) = admit(
+            &mut db,
+            &Default::default(),
+            &r,
+            Demand::Guarded(CHAT),
+            &p,
+            3701,
+        )
+        .unwrap() else {
             panic!()
         };
         finish(&mut db, &r, next, Verdict::Verified, &[], &p, 3702).unwrap();
         assert_eq!(
-            admit(&mut db, &r, Demand::Guarded(CHAT), &p, 3703).unwrap(),
+            admit(
+                &mut db,
+                &Default::default(),
+                &r,
+                Demand::Guarded(CHAT),
+                &p,
+                3703
+            )
+            .unwrap(),
             Allow(next)
         );
     }
@@ -589,15 +746,39 @@ mod tests {
             model: "other".into(),
             ..r.clone()
         };
-        let Monitor(old) = admit(&mut db, &r, Demand::Guarded(CHAT), &p, 100).unwrap() else {
+        let Monitor(old) = admit(
+            &mut db,
+            &Default::default(),
+            &r,
+            Demand::Guarded(CHAT),
+            &p,
+            100,
+        )
+        .unwrap() else {
             panic!()
         };
         assert_eq!(
-            admit(&mut db, &other, Demand::Guarded(CHAT), &p, 101).unwrap(),
+            admit(
+                &mut db,
+                &Default::default(),
+                &other,
+                Demand::Guarded(CHAT),
+                &p,
+                101
+            )
+            .unwrap(),
             Blocked
         );
         assert!(matches!(
-            admit(&mut db, &other, Demand::Guarded(CHAT), &p, 100 + LEASE).unwrap(),
+            admit(
+                &mut db,
+                &Default::default(),
+                &other,
+                Demand::Guarded(CHAT),
+                &p,
+                100 + LEASE
+            )
+            .unwrap(),
             Monitor(_)
         ));
         assert!(!finish(

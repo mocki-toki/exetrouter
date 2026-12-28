@@ -268,12 +268,9 @@ async fn run() -> Result<()> {
     };
     if connection.mode == config::Mode::Standalone {
         connection.local = Some(
-            crate::local::Local::open(
-                std::path::Path::new(&connection.state_dir),
-                connection.listen,
-                dashboard || matches!(options.command, Some(CommandLine::Serve)),
-            )
-            .await?,
+            connection
+                .open_local(dashboard || matches!(options.command, Some(CommandLine::Serve)))
+                .await?,
         );
     }
     let args = Session {

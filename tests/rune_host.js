@@ -340,6 +340,7 @@ let fixtures = {
     doctor: {
         server: {
             schema_version: 1,
+            capabilities: { weekly_capacity: 1 },
             checked_at: NOW,
             limits: {
                 generations: { active_for_user: 1, per_user_limit: 12 },
@@ -349,6 +350,7 @@ let fixtures = {
                 {
                     id: 1,
                     label: "Synthetic account",
+                    weekly_capacity_multiplier: 1,
                     observation_key: "synthetic-key",
                     subscription: { plan_usd: 100 },
                     reset_credits: { available_count: 2, observed_at: NOW },

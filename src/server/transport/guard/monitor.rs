@@ -151,7 +151,16 @@ async fn schedule(
         let app = state.clone();
         let admission = state
             .db
-            .call(move |conn| observations::admit(conn, &key, demand, &app.guard.policy, now()))
+            .call(move |conn| {
+                observations::admit(
+                    conn,
+                    &app.weekly_capacity,
+                    &key,
+                    demand,
+                    &app.guard.policy,
+                    now(),
+                )
+            })
             .await
             .map_err(|_| Failure::Unknown)?;
         match admission {
@@ -169,7 +178,14 @@ async fn schedule(
                 let ticket = state
                     .db
                     .call(move |conn| {
-                        observations::claim(conn, incident, id, &app.guard.policy, now())
+                        observations::claim(
+                            conn,
+                            &app.weekly_capacity,
+                            incident,
+                            id,
+                            &app.guard.policy,
+                            now(),
+                        )
                     })
                     .await
                     .map_err(|_| Failure::Unknown)?;
@@ -287,7 +303,14 @@ async fn monitor(
                 if let Ok(Some(ticket)) = state
                     .db
                     .call(move |conn| {
-                        observations::claim(conn, order, id, &app.guard.policy, now())
+                        observations::claim(
+                            conn,
+                            &app.weekly_capacity,
+                            order,
+                            id,
+                            &app.guard.policy,
+                            now(),
+                        )
                     })
                     .await
                 {

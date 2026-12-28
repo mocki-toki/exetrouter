@@ -134,7 +134,7 @@ async fn passive_diagnostics_include_platform_readiness_and_catalog_when_native_
         let now=chrono::Utc::now().timestamp();
         conn.execute("UPDATE oauth_accounts SET cooldown_until=?1,cooldown_source='local_backoff' WHERE id=1",[now+60])?;
         let limits=||crate::doctor::LimitsReport {generations:crate::server::LimitSnapshot {global_limit:64,per_user_limit:8,active_for_user:0},websockets:crate::server::LimitSnapshot {global_limit:64,per_user_limit:8,active_for_user:0}};
-        let report=crate::doctor::snapshot(conn,true,limits(),now)?;
+        let report=crate::doctor::snapshot(conn,&Default::default(),true,limits(),now)?;
         assert_eq!(report.configuration_status,"configured");
         assert_eq!(report.catalog.models,2);
         assert_eq!(report.pool.as_ref().unwrap().configured_accounts,0,"OAuth pool metrics remain native, not fabricated API subscriptions");
@@ -142,7 +142,7 @@ async fn passive_diagnostics_include_platform_readiness_and_catalog_when_native_
         assert_eq!(report["quota_accounts"][0]["platform"]["inference_enabled"],true);
         assert!(!report.to_string().contains("sk-"));
         conn.execute("UPDATE platform_working_keys SET state='inactive'",[])?;
-        let unavailable=crate::doctor::snapshot(conn,true,limits(),now)?;
+        let unavailable=crate::doctor::snapshot(conn,&Default::default(),true,limits(),now)?;
         assert_eq!(unavailable.configuration_status,"needs_attention");
         assert_eq!(unavailable.catalog.models,1);
         Ok(())
@@ -867,6 +867,7 @@ impl Api {
             listen,
             socket: dir.path().join("control.sock"),
             upstream: Some(upstream),
+            weekly_capacity: Default::default(),
             generations_per_user: 8,
             websockets_per_user: 8,
             websockets_global: crate::server::DEFAULT_WEBSOCKETS_GLOBAL,

@@ -32,6 +32,7 @@ pub mod subscription;
 pub mod update;
 pub mod upstream;
 mod usage;
+pub mod weekly_capacity;
 
 pub use auth::*;
 pub use control::{control, ControlRequest};

@@ -444,6 +444,7 @@ async fn run() -> Result<()> {
             args.oauth_issuer,
             args.allow_mock_upstream,
         )?;
+        let weekly_capacity = Arc::new(saved.weekly_capacity.resolve()?);
         let configured = if args.oauth_key.exists() {
             let oauth_key = read_oauth_key(&args.oauth_key)?;
             if oauth_key.as_slice() == key {
@@ -451,7 +452,12 @@ async fn run() -> Result<()> {
                     "OAuth encryption key must differ from the client-token HMAC key".into(),
                 );
             }
-            Some(Arc::new(Upstream::new(db.clone(), oauth_key, config)?))
+            Some(Arc::new(Upstream::with_weekly_capacity(
+                db.clone(),
+                oauth_key,
+                config,
+                weekly_capacity.clone(),
+            )?))
         } else {
             let count = db
                 .call(|conn| {
@@ -476,6 +482,7 @@ async fn run() -> Result<()> {
                 listen,
                 socket: args.control_socket,
                 upstream: configured,
+                weekly_capacity,
                 generations_per_user: usize::from(generations_per_user),
                 websockets_per_user,
                 websockets_global,

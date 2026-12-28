@@ -3211,11 +3211,7 @@ pub(super) async fn run(original: &Session, config_path: &std::path::Path) -> Re
                             }
                             changed.local = None;
                             if changed.mode == super::config::Mode::Standalone {
-                                match crate::local::Local::open(
-                                    std::path::Path::new(&changed.state_dir),
-                                    changed.listen,
-                                    true,
-                                )
+                                match changed.open_local(true)
                                 .await
                                 {
                                     Ok(local) => changed.local = Some(local),
@@ -3223,13 +3219,7 @@ pub(super) async fn run(original: &Session, config_path: &std::path::Path) -> Re
                                         state.statuses[state.tab] = format!("Settings unchanged: {error}");
                                         if args.connection.mode == super::config::Mode::Standalone {
                                             args.connection.local = Some(
-                                                crate::local::Local::open(
-                                                    std::path::Path::new(
-                                                        &args.connection.state_dir,
-                                                    ),
-                                                    args.connection.listen,
-                                                    true,
-                                                )
+                                                args.connection.open_local(true)
                                                 .await?,
                                             );
                                         }

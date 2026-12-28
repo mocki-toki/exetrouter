@@ -81,10 +81,9 @@ projection, an exhausted companion window or expired activity suppresses the ETA
 The tooltip gives the projected time and indicates any short-window adjustment.
 
 The Weekly bar averages the remaining percentages of enabled accounts with
-fresh weekly readings, weighted by [monthly plan price](subscription-metadata.md).
-It uses $20 for an unknown price. For example, 34% left on a $200 plan and
-66% on a $20 plan give 36.9% across the pool. Monthly price is an approximate
-measure of relative capacity. The duration divides the sum of weighted remaining
+fresh weekly readings and known capacity, weighted by [weekly capacity](account-pool.md#weekly-capacity).
+For example, 34% left on Pro 200 (20×) and 66% on Plus (1×) give 35.5% across
+the pool. The duration divides the sum of weighted remaining
 percentages by the sum of hourly declines with the same weights. Idle accounts
 contribute their remaining quota. Only valid recent rates contribute to the
 decline; the tooltip gives the coverage.

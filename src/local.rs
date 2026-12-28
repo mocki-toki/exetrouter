@@ -10,7 +10,7 @@ use rand::{rngs::OsRng, RngCore};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::Write,
+    io::{self, Write},
     net::SocketAddr,
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -77,6 +77,41 @@ fn check_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn runtime_lock_busy(file: &fs::File, mode: libc::c_int) -> Result<bool> {
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::WouldBlock => return Ok(true),
+            io::ErrorKind::Interrupted => continue,
+            _ => return Err(error.into()),
+        }
+    }
+}
+
+/// A shared probe can briefly block an exclusive lock without an API owner.
+async fn runtime_owner_present(file: &fs::File, serve: bool) -> Result<bool> {
+    if !serve {
+        return runtime_lock_busy(file, libc::LOCK_SH);
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        if !runtime_lock_busy(file, libc::LOCK_EX)? {
+            return Ok(false);
+        }
+        if runtime_lock_busy(file, libc::LOCK_SH)? {
+            return Ok(true);
+        }
+        runtime_lock_busy(file, libc::LOCK_UN)?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Standalone runtime lock remained busy with readers".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 fn guard_policy(root: &Path) -> Result<crate::server_config::ModelGuard> {
     let path = root.join("model-guard.json");
     match fs::symlink_metadata(&path) {
@@ -127,20 +162,40 @@ pub(crate) async fn reset_upstream(root: &Path) -> Result<Upstream> {
 }
 
 impl Local {
+    #[cfg(test)]
     pub async fn open(root: &Path, address: SocketAddr, serve: bool) -> Result<Arc<Self>> {
-        Self::open_with(
+        Self::open_configured(root, address, serve, Default::default()).await
+    }
+    pub(crate) async fn open_configured(
+        root: &Path,
+        address: SocketAddr,
+        serve: bool,
+        capacity: crate::weekly_capacity::Policy,
+    ) -> Result<Arc<Self>> {
+        Self::open_with_capacity(
             root,
             address,
             serve,
             upstream::Config::new(upstream::BACKEND.into(), oauth::ISSUER.into(), false)?,
+            capacity,
         )
         .await
     }
+    #[cfg(test)]
     pub(crate) async fn open_with(
         root: &Path,
         address: SocketAddr,
         serve: bool,
         config: upstream::Config,
+    ) -> Result<Arc<Self>> {
+        Self::open_with_capacity(root, address, serve, config, Default::default()).await
+    }
+    async fn open_with_capacity(
+        root: &Path,
+        address: SocketAddr,
+        serve: bool,
+        config: upstream::Config,
+        capacity: crate::weekly_capacity::Policy,
     ) -> Result<Arc<Self>> {
         if !address.ip().is_loopback() {
             return Err("Standalone API must listen on loopback".into());
@@ -151,26 +206,44 @@ impl Local {
             .create(root)?;
         check_root(root)?;
         let guard = guard_policy(root)?;
-        let mut attached = false;
-        let lock = if serve {
-            let path = root.join("runtime.lock");
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)?;
-            private_file(&path)?;
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                attached = true;
-                None
-            } else {
-                Some(file)
+        let lock_path = root.join("runtime.lock");
+        let endpoint = root.join("endpoint.json");
+        let mut lock = None;
+        let mut running = None;
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(serve)
+            .create(serve)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+        {
+            Err(error) if !serve && error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(file) => {
+                private_file(&lock_path)?;
+                if runtime_owner_present(&file, serve).await? {
+                    let metadata = private_file(&endpoint).and_then(|_| Ok(fs::read(&endpoint)?));
+                    // The owner could have stopped while the endpoint was read.
+                    if runtime_owner_present(&file, serve).await? {
+                        running = Some(
+                            serde_json::from_slice::<Value>(&metadata?)
+                                .map_err(|_| "Local endpoint metadata unavailable")?,
+                        );
+                    }
+                }
+                if serve && running.is_none() {
+                    match fs::remove_file(&endpoint) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    lock = Some(file);
+                }
             }
-        } else {
-            None
-        };
+        }
+        let attached = serve && running.is_some();
         let hmac = key(&root.join("hmac.key"))?;
         let oauth_key = key(&root.join("oauth.key"))?;
         if hmac == oauth_key {
@@ -188,17 +261,13 @@ impl Local {
         let db = Database::open(db_path).await?;
         let user = db.call(|conn| owner(conn, true)).await?;
         let issuer = config.issuer.clone();
-        let upstream = Arc::new(Upstream::new(db.clone(), oauth_key, config)?);
         let requested_address = address;
-        let address = if attached {
-            let endpoint = root.join("endpoint.json");
-            private_file(&endpoint)?;
-            let address: SocketAddr = serde_json::from_slice::<Value>(&fs::read(endpoint)?)
-                .map_err(|_| "Local endpoint metadata unavailable")?["address"]
+        let (address, capacity) = if let Some(metadata) = running {
+            let address: SocketAddr = metadata["address"]
                 .as_str()
                 .ok_or("Local endpoint metadata unavailable")?
                 .parse()?;
-            if requested_address.port() != 0 && requested_address != address {
+            if serve && requested_address.port() != 0 && requested_address != address {
                 return Err(
                     "Stop the existing standalone API before changing its listen address".into(),
                 );
@@ -206,10 +275,22 @@ impl Local {
             if !address.ip().is_loopback() {
                 return Err("Invalid local API endpoint".into());
             }
-            address
+            let running_capacity = metadata
+                .get("weekly_capacity")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            (address, running_capacity)
         } else {
-            address
+            (address, capacity)
         };
+        let upstream = Arc::new(Upstream::with_weekly_capacity(
+            db.clone(),
+            oauth_key,
+            config,
+            Arc::new(capacity.resolve()?),
+        )?);
         let (address, shutdown, task, status) = if serve && !attached {
             let runtime = server::local_api(
                 db.clone(),
@@ -219,7 +300,6 @@ impl Local {
                 guard.clone(),
             )
             .await?;
-            let endpoint = root.join("endpoint.json");
             let temp = root.join(format!("endpoint-{}.tmp", rand::random::<u64>()));
             let mut file = fs::OpenOptions::new()
                 .write(true)
@@ -227,7 +307,7 @@ impl Local {
                 .mode(0o600)
                 .open(&temp)?;
             file.write_all(
-                json!({"address":runtime.address.to_string()})
+                json!({"address":runtime.address.to_string(),"weekly_capacity":capacity})
                     .to_string()
                     .as_bytes(),
             )?;
@@ -282,6 +362,7 @@ impl Local {
                 let live = matches!(request, ControlRequest::Limits);
                 let user = self.user;
                 let guard = self.guard.clone();
+                let capacity = self.upstream.weekly_capacity.clone();
                 let limits = self
                     .status
                     .as_ref()
@@ -290,8 +371,8 @@ impl Local {
                     .db
                     .call(move |conn| {
                         let now = chrono::Utc::now().timestamp();
-                        let mut report = crate::doctor::snapshot(conn, true, limits, now)?;
-                        crate::model_guard::annotate(conn, &guard, &mut report.quota_accounts, now)?;
+                        let mut report = crate::doctor::snapshot(conn, &capacity, true, limits, now)?;
+                        crate::model_guard::annotate(conn, &capacity, &guard, &mut report.quota_accounts, now)?;
                         Ok(report)
                     })
                     .await?;
@@ -300,9 +381,10 @@ impl Local {
                     .await;
                 let mut value = serde_json::to_value(report)?;
                 let key = self.key.clone();
+                let capacity = self.upstream.weekly_capacity.clone();
                 self.db
                     .call(move |conn| {
-                        crate::account_preferences::annotate(conn, &key, user, &mut value)?;
+                        crate::account_preferences::annotate(conn, &capacity, &key, user, &mut value)?;
                         Ok(value)
                     })
                     .await
@@ -403,6 +485,31 @@ impl Drop for Local {
 mod tests {
     use super::mock;
     use super::*;
+
+    #[tokio::test]
+    async fn startup_retries_a_passive_reader_instead_of_attaching() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("runtime.lock");
+        let reader = fs::File::create(&path)?;
+        let startup = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        assert!(!runtime_lock_busy(&reader, libc::LOCK_SH)?);
+        let (owner_present, ()) = tokio::join!(runtime_owner_present(&startup, true), async {
+            tokio::task::yield_now().await;
+            drop(reader);
+        });
+        assert!(!owner_present?);
+        let probe = fs::File::open(root.path().join("runtime.lock"))?;
+        assert!(runtime_owner_present(&probe, false).await?);
+        Ok(())
+    }
+
+    async fn probe_capacity_usd(local: &Local) -> Result<f64> {
+        let capacity = local.upstream.weekly_capacity.clone();
+        local
+            .db
+            .call(move |conn| capacity.probe_capacity_usd(conn, 42))
+            .await
+    }
     #[tokio::test]
     async fn attached_dashboard_tracks_catalog_publishes_without_a_second_worker() {
         let root = tempfile::tempdir().unwrap();
@@ -414,13 +521,29 @@ mod tests {
         )
         .unwrap();
         let address = "127.0.0.1:0".parse().unwrap();
-        let owner = Local::open_with(root.path(), address, true, config.clone())
+        let policy = crate::weekly_capacity::Policy {
+            plans: [(
+                20,
+                crate::weekly_capacity::Plan {
+                    multiplier: 1.0,
+                    api_equivalent_usd_per_week: Some(125.0),
+                },
+            )]
+            .into(),
+        };
+        let owner = Local::open_with_capacity(root.path(), address, true, config.clone(), policy)
             .await
             .unwrap();
-        let reader = Local::open_with(root.path(), address, true, config)
+        let reader = Local::open_with(root.path(), address, true, config.clone())
             .await
             .unwrap();
         assert!(reader.attached);
+        assert_eq!(probe_capacity_usd(&reader).await.unwrap(), 125.0);
+        let passive = Local::open_with(root.path(), address, false, config.clone())
+            .await
+            .unwrap();
+        assert!(passive.status.is_none() && !passive.attached);
+        assert_eq!(probe_capacity_usd(&passive).await.unwrap(), 125.0);
         let before = reader.request(ControlRequest::Doctor).await.unwrap();
         let count = before["catalog"]["discovery"]["platform_contracts"]
             .as_u64()
@@ -450,6 +573,10 @@ mod tests {
         );
         reader.stop().await.unwrap();
         owner.stop().await.unwrap();
+        let offline = Local::open_with(root.path(), address, false, config)
+            .await
+            .unwrap();
+        assert_eq!(probe_capacity_usd(&offline).await.unwrap(), 100.0);
     }
 
     #[tokio::test]

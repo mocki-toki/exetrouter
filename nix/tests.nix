@@ -190,6 +190,28 @@ in
   assert rejectsAPI "https://user:password@api.example.com/v1";
   assert rejectsAPI "https://api.example.com/v1?secret=test";
   assert !(named.xdg.configFile ? "exr/config.json");
+  assert let
+    configured = hm {
+      programs.exetrouter.connections = lib.mkMerge [
+        (lib.optionalAttrs (!isLinux) (lib.mapAttrs (_: _: {autoStart = lib.mkForce false;}) connections))
+        {
+          default.extraConfig.weekly_capacity.plans."200" = {
+            multiplier = 20;
+            api_equivalent_usd_per_week = 1500;
+          };
+        }
+      ];
+    };
+    profile = builtins.fromJSON configured.xdg.configFile."exr/config.json".text;
+  in
+    profile.weekly_capacity.plans."200"
+    == {
+      multiplier = 20;
+      api_equivalent_usd_per_week = 1500;
+    }
+    && profile.mode == "standalone"
+    && (!isLinux || configured.systemd.user.services.exr.Service.ExecStart != home.systemd.user.services.exr.Service.ExecStart);
+  assert rejected {a = connections.remote // {extraConfig.mode = "standalone";};};
   assert builtins.fromJSON testHome.xdg.configFile."exr/connections/sandbox.json".text
   == {
     mode = "standalone";

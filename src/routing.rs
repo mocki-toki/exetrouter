@@ -1,4 +1,4 @@
-//! Automatic account economics. Percentages from different plans are never added.
+//! Automatic account economics using weekly capacity for cross-account pacing.
 use crate::{quota::Summary, reset::Credits, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ pub struct Decision {
     pub expiring_resets: Option<usize>,
     pub next_credit_expiry: Option<i64>,
     pub switch_at: u8,
-    /// Percentage points per day, not absolute capacity across different plans.
+    /// Plus-equivalent weekly percentage points per day.
     #[serde(default)]
     pub pacing_weight: Option<f64>,
 }
@@ -153,14 +153,25 @@ pub(crate) fn metadata(
         _ => Ok((None, None)),
     }
 }
-pub(crate) fn decision(conn: &Connection, account: i64, now: i64) -> Result<Decision> {
+pub(crate) fn decision(
+    conn: &Connection,
+    capacity: &crate::weekly_capacity::Table,
+    account: i64,
+    now: i64,
+) -> Result<Decision> {
     let (short, credits) = metadata(conn, account, now)?;
-    Ok(decide(
+    let mut decision = decide(
         &crate::quota::summary(conn, account, now)?,
         short,
         credits.as_ref(),
         now,
-    ))
+    );
+    if let Some(weight) = decision.pacing_weight {
+        decision.pacing_weight = capacity
+            .multiplier(conn, account)?
+            .map(|capacity| weight * capacity);
+    }
+    Ok(decision)
 }
 pub(crate) fn save(
     conn: &Connection,

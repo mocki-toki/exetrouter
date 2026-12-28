@@ -233,6 +233,7 @@ impl Fixture {
             listen: address,
             socket: dir.path().join("control.sock"),
             upstream: Some(upstream.clone()),
+            weekly_capacity: Default::default(),
             generations_per_user: limit,
             websockets_per_user: limit,
             websockets_global: server::DEFAULT_WEBSOCKETS_GLOBAL,
@@ -335,6 +336,7 @@ impl Fixture {
             listen: self.url.strip_prefix("http://").unwrap().parse().unwrap(),
             socket: self.dir.path().join("control.sock"),
             upstream: Some(self.upstream.clone()),
+            weekly_capacity: Default::default(),
             generations_per_user: 8,
             websockets_per_user: 8,
             websockets_global: server::DEFAULT_WEBSOCKETS_GLOBAL,
@@ -660,9 +662,21 @@ async fn opt_in_account_observations_match_user_scoped_diagnostics_on_http_reuse
         .db
         .call(|conn| {
             let mut report = json!({"quota_accounts":[{"id":1},{"id":2}]});
-            exetrouter::account_preferences::annotate(conn, &[1; 32], 1, &mut report)?;
+            exetrouter::account_preferences::annotate(
+                conn,
+                &Default::default(),
+                &[1; 32],
+                1,
+                &mut report,
+            )?;
             let mut foreign = json!({"quota_accounts":[{"id":1},{"id":2}]});
-            exetrouter::account_preferences::annotate(conn, &[1; 32], 2, &mut foreign)?;
+            exetrouter::account_preferences::annotate(
+                conn,
+                &Default::default(),
+                &[1; 32],
+                2,
+                &mut foreign,
+            )?;
             for i in 0..2 {
                 assert_ne!(
                     report["quota_accounts"][i]["observation_key"],
@@ -9213,6 +9227,7 @@ async fn configure_weekly_pacing(fixture: &Fixture) {
         fixture.db.call(move|conn| {
             let now=chrono::Utc::now().timestamp();
             conn.execute("UPDATE account_routing_metadata SET short_window=1 WHERE account_id=?1",[account])?;
+            conn.execute("INSERT OR IGNORE INTO account_subscriptions(account_id,billing_day,plan_usd) VALUES(?1,1,?2)",rusqlite::params![account, if account == 1 { 100 } else { 200 }])?;
             conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(?1,'secondary',?2,10080,?3,?4,0) ON CONFLICT(account_id,kind) DO UPDATE SET used_percent=excluded.used_percent,window_minutes=excluded.window_minutes,reset_at=excluded.reset_at,observed_at=excluded.observed_at",rusqlite::params![account,used,now+days*86400,now])?;
             Ok(())
         }).await.unwrap();
@@ -9234,7 +9249,7 @@ async fn weekly_pacing_distributes_new_sessions_and_urgent_short_exhaustion_uses
             .unwrap();
         second += usize::from(selection.info.id == 2);
     }
-    assert!((170..230).contains(&second), "second account: {second}");
+    assert!((215..265).contains(&second), "second account: {second}");
     fixture.db.call(|conn| {
         conn.execute("UPDATE oauth_quota_windows SET reset_at=?1 WHERE account_id=1 AND kind='secondary'",[chrono::Utc::now().timestamp()+23*3600])?;
         Ok(())

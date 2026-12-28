@@ -72,7 +72,7 @@ managed profile.
   An empty ring means zero; unknown values have no ring. The dashboard shows
   two bars for enabled accounts with current readings. **Weekly** weights each
   account's remaining percentage and [current pace](quota-history.md#history-based-depletion-forecasts)
-  by its monthly plan price, assuming $20 when unknown. The time below the bar
+  by its [weekly capacity multiplier](account-pool.md#weekly-capacity), excluding unknown capacities. The time below the bar
   estimates how long the combined reserve would last. **Platform API** shows
   estimated remaining funds divided by the combined budget.
   Five-hour limits, credits and resets stay on individual cards. ChatGPT Credits

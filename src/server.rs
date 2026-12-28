@@ -48,6 +48,8 @@ pub struct ServeConfig {
     pub listen: SocketAddr,
     pub socket: PathBuf,
     pub upstream: Option<Arc<crate::upstream::Upstream>>,
+    /// Diagnostics still need the configured plan table when OAuth is unavailable.
+    pub weekly_capacity: Arc<crate::weekly_capacity::Table>,
     pub generations_per_user: usize,
     pub websockets_per_user: usize,
     pub websockets_global: usize,
@@ -66,6 +68,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct AppState {
+    weekly_capacity: Arc<crate::weekly_capacity::Table>,
     guard: transport::guard::Registry,
     db: Database,
     key: Arc<[u8]>,
@@ -219,6 +222,11 @@ pub async fn serve_on(
     let (stop, stopped) = watch::channel(false);
     let jobs = TaskTracker::new();
     let state = Arc::new(AppState {
+        weekly_capacity: config
+            .upstream
+            .as_ref()
+            .map(|upstream| upstream.weekly_capacity.clone())
+            .unwrap_or(config.weekly_capacity),
         db,
         key: key.into(),
         gateway_uid: config.gateway_uid,
@@ -333,6 +341,7 @@ pub(crate) async fn local_api(
     let (stop, stopped) = watch::channel(false);
     let jobs = TaskTracker::new();
     let state = Arc::new(AppState {
+        weekly_capacity: upstream.weekly_capacity.clone(),
         db: db.clone(),
         key: key.into(),
         gateway_uid: unsafe { libc::geteuid() },
@@ -560,9 +569,11 @@ async fn process_control(
             .db
             .call(move |conn| {
                 let now = chrono::Utc::now().timestamp();
-                let mut report = crate::doctor::snapshot(conn, configured, limits, now)?;
+                let mut report =
+                    crate::doctor::snapshot(conn, &app.weekly_capacity, configured, limits, now)?;
                 crate::model_guard::annotate(
                     conn,
+                    &app.weekly_capacity,
                     &app.guard.policy,
                     &mut report.quota_accounts,
                     now,
@@ -579,10 +590,11 @@ async fn process_control(
         let mut value = serde_json::to_value(report)
             .map_err(|_| invalid("storage_unavailable", "server diagnostics unavailable"))?;
         let key = state.key.clone();
+        let capacity = state.weekly_capacity.clone();
         value = state
             .db
             .call(move |conn| {
-                crate::account_preferences::annotate(conn, &key, user_id, &mut value)?;
+                crate::account_preferences::annotate(conn, &capacity, &key, user_id, &mut value)?;
                 Ok(value)
             })
             .await
@@ -975,6 +987,7 @@ mod tests {
             .await
             .unwrap();
         let state = Arc::new(AppState {
+            weekly_capacity: Arc::default(),
             db,
             key: vec![0; 32].into(),
             gateway_uid: unsafe { libc::geteuid() } + 1,

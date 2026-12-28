@@ -4,8 +4,9 @@ Each active ChatGPT OAuth account has independent encrypted credentials, generat
 
 Operator-owned [subscription metadata](subscription-metadata.md) records an
 expected monthly billing day, subscription price and optional API allowance
-override. These values do not modify Codex quota, routing or reset eligibility,
-and never stand in for a verified Platform credit balance. Schema 17 is additive;
+override. The price identifies a default [weekly capacity](#weekly-capacity)
+for pacing. It never modifies upstream quota or reset eligibility and does not
+stand in for a verified Platform credit balance. Schema 17 is additive;
 follow the linked migration/rollback procedure.
 
 ## Selection
@@ -75,10 +76,40 @@ Manual priorities and switching rules are removed from CLI/TUI and rejected by m
 - Accounts enter urgent mode when a supported available reset expires in **at most 72 hours**, or a current weekly window with usable remaining quota resets in **at most 24 hours**. The earliest deadline wins within the urgent group. Their automatic switching threshold remains **0% remaining**.
 - Within an equal urgent deadline, prefer the earlier expiring credit, then more observed credits expiring within 72 hours. Strategic inventory and its expiry never improve an account's ranking; incomplete inventory is not extrapolated from the total count.
 - Otherwise, use accounts with a short window first; weekly-only accounts are reserves. Window presence comes from fresh, complete live limits, not plan names or primary/secondary position. This includes actual 5-hour, 8-hour and other reported short durations. Unknown window structure remains unknown and ranks after known usable subscription classes.
-- Outside urgent mode, new independent dialogs within the best eligible window class are distributed with weight **remaining weekly percentage / days until weekly reset**. Fresh, complete weekly observations are required for every candidate in that tier. Weighted cache affinity gives a stable preference for the same hint while candidates and weights are unchanged; requests without hints use weighted random selection. These are approximate shares of admissions, not guaranteed shares of tokens or spend: dialog sizes vary and percentages are not calibrated absolute capacities across plans. Weekly-only accounts remain reserves behind usable short-window accounts. Pacing weight changes alone never transfer an owned dialog.
+- Outside urgent mode, new independent dialogs within the best eligible window class are distributed with weight **weekly capacity multiplier × remaining weekly percentage / days until weekly reset**. Fresh observations and known capacity are required for every candidate in that tier. Weighted cache affinity gives a stable preference for the same hint while candidates and weights are unchanged; requests without hints use weighted random selection. These are approximate shares of admissions, not guaranteed shares of tokens or spend. Weekly-only accounts remain reserves behind usable short-window accounts. Pacing weight changes alone never transfer an owned dialog.
 - All accounts use quota through **0% remaining**. There is no 1% rotation reserve. Apply the [ChatGPT Credits order](#chatgpt-credits) before economic ranking and soft cache affinity. In urgent mode, or when pacing metadata is incomplete, retain the existing cache preference; without one, prefer greater observed usage when every candidate's usage is known, then active load and stable account ID. Unknown quota never receives an invented weight.
 
 A bounded runtime worker refreshes live usage and reset inventory independently of the dashboard. Metadata freshness is 60 seconds. Stale observations cannot create urgent mode, prove absence of a short window or authorize a reset. Unknown capacity is not zero. Diagnostics show availability, automatic reason/deadline/window class, threshold and the most recent reset outcome. The dashboard marks enabled urgent accounts with a red `Priority` label and omits the ordinary reserve label.
+
+### Weekly capacity
+
+The built-in Plus-equivalent multipliers are 1 for Plus ($20), 10 for Pro
+100, 20 for Pro 200, and 50 for Pro 500, based on the September tier rollout
+and the October 29, 2026 Work and Codex allowance update.
+The monthly price identifies the configured tier; it is not the multiplier.
+Override a plan in the existing server configuration
+or standalone `exr` connection configuration and restart the corresponding API:
+
+```json
+{
+  "weekly_capacity": {
+    "plans": {
+      "20": { "multiplier": 1, "api_equivalent_usd_per_week": 100 },
+      "200": { "multiplier": 20, "api_equivalent_usd_per_week": 1500 }
+    }
+  }
+}
+```
+
+Built-in rows not listed here retain their multipliers. The Plus row always
+has multiplier 1. For probe accounting, a plan without an explicit API value
+uses the Plus API value (default $100) times its multiplier. The explicit
+Pro 200 value in this example affects only probe accounting, not quota weight.
+An unknown tier has no pacing weight and
+is excluded from the dashboard pool percentage and burn rate. Per-account
+percentages, reset eligibility, and Platform API budgets are unchanged.
+In a Nix-managed standalone connection, set the same object under
+`programs.exetrouter.connections.<name>.extraConfig.weekly_capacity`.
 
 Account details also show [ten-minute subscription history](quota-history.md): short
 and weekly windows share one seven-day chart with distinct colors and ten-minute

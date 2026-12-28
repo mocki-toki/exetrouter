@@ -110,9 +110,7 @@ impl Desktop {
         if c.mode == config::Mode::Standalone {
             if c.local.is_none() && matches!(&request, ControlRequest::TokenList) {
                 // Preserve passive token reads until an action starts the API.
-                let local =
-                    crate::local::Local::open(std::path::Path::new(&c.state_dir), c.listen, false)
-                        .await?;
+                let local = c.open_local(false).await?;
                 let mut connection = c.clone();
                 connection.local = Some(local.clone());
                 let result = ssh_request(
@@ -167,10 +165,7 @@ impl Desktop {
         }
         if c.local.is_none() {
             c.validate()?;
-            c.local = Some(
-                crate::local::Local::open(std::path::Path::new(&c.state_dir), c.listen, true)
-                    .await?,
-            );
+            c.local = Some(c.open_local(true).await?);
         }
         Ok(c.local.as_ref().expect("opened local runtime").clone())
     }
