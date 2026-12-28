@@ -928,6 +928,45 @@ async fn backend_options_are_forwarded_over_http_and_websocket() {
 }
 
 #[tokio::test]
+async fn ultra_is_refused_before_submission_on_all_generation_transports() {
+    let fixture = Fixture::start(false).await;
+    let mut body = request();
+    body["reasoning"] = json!({"effort":"ultra"});
+    let mut chat = chat_request(false);
+    chat["reasoning_effort"] = json!("ultra");
+    for response in [
+        fixture.post(body.clone()).await,
+        fixture.compact(body.clone()).await,
+        fixture.chat(chat).await,
+    ] {
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["type"],
+            "unsupported_parameter"
+        );
+    }
+    let mut ws = fixture.ws().await;
+    body["type"] = json!("response.create");
+    for update in [false, true] {
+        if update {
+            body["reasoning"] = json!({"effort":"high"});
+            body["input"][0] =
+                json!({"type":"configuration_update","reasoning":{"effort":"ultra"}});
+        }
+        ws.send(Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let frame = ws.next().await.unwrap().unwrap();
+        let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(event["error"]["code"], "unsupported_parameter");
+    }
+    ws.close(None).await.unwrap();
+    assert!(fixture.mock.requests.lock().unwrap().is_empty());
+    assert!(fixture.rows().await.is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn codex_persistent_settings_are_forwarded_without_accepting_public_persistent_mode() {
     let fixture = Fixture::start(false).await;
     fixture.first_profile(&["gpt-6.3-astra"], "");

@@ -162,7 +162,7 @@ test("catalog projects actual limits, routes and capabilities; secret keys isola
     auto_compact_token_limit: 10000,
     input_modalities: ["text", "image"],
     supports_parallel_tool_calls: true,
-    supported_reasoning_levels: [{ effort: "high" }],
+    supported_reasoning_levels: [{ effort: "high" }, { effort: "ultra" }, { effort: "persistent" }],
   }
   const models = catalog({
     data: [

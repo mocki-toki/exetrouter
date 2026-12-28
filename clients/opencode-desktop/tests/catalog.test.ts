@@ -40,6 +40,16 @@ test("projects only router model metadata, without catalog inheritance or execut
   assert.deepEqual(parseModels({ providers: { exetrouter: { models: {} } } }), [])
 })
 
+test("older catalogs cannot restore Ultra as a default or a variant", () => {
+  const value = catalog()
+  const model = value.providers.exetrouter.models["test-reasoner"]
+  model.settings.reasoningEffort = "ultra"
+  model.variants.push({ id: "ultra", settings: { reasoningEffort: "ultra" } }, { id: "alias", settings: { reasoningEffort: "ultra" } })
+  const [projected] = parseModels(value)
+  assert.equal(projected.settings?.reasoningEffort, undefined)
+  assert.deepEqual(projected.variants.map(({ id }) => id), ["low", "high", "future"])
+})
+
 test("projects only the reviewed Persistent settings and never sends it as an effort", () => {
   const value = catalog()
   const models = value.providers.exetrouter.models

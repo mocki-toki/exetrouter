@@ -116,6 +116,33 @@ fn codex_source() -> String {
     "codex".into()
 }
 
+/// Apply the same effort policy to fresh descriptors, existing caches and
+/// model exports read from older servers. Service tiers are independent.
+pub(crate) fn filter_efforts(meta: &mut Value) {
+    if let Some(levels) = meta
+        .get_mut("supported_reasoning_levels")
+        .and_then(Value::as_array_mut)
+    {
+        levels.retain(|level| level["effort"] != "ultra");
+    }
+    if meta["default_reasoning_level"] == "ultra" {
+        meta["default_reasoning_level"] = meta["supported_reasoning_levels"]
+            .as_array()
+            .and_then(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|level| level["effort"].as_str())
+                    .find(|&effort| effort != PERSISTENT_VARIANT && effort != "disabled")
+            })
+            .map_or(Value::Null, Value::from);
+    }
+    if meta["multi_agent_reasoning_effort"] == "ultra" {
+        meta.as_object_mut()
+            .unwrap()
+            .remove("multi_agent_reasoning_effort");
+    }
+}
+
 /// Presentation only: model IDs and request parameters never pass through this.
 pub fn display_name(name: &str) -> String {
     name.replace('-', " ")
@@ -146,6 +173,7 @@ impl Model {
         self.display_name = display_name(&self.display_name);
         self.capabilities.clear();
         if let Some(meta) = &mut self.metadata {
+            filter_efforts(meta);
             meta["display_name"] = json!(self.display_name);
             if meta["supported_reasoning_levels"]
                 .as_array()
@@ -201,6 +229,7 @@ impl Model {
         if serde_json::to_vec(&metadata)?.len() > 262_144 {
             return Err("model metadata exceeds 256 KiB".into());
         }
+        filter_efforts(&mut metadata);
         for field in [
             "context_window",
             "max_context_window",
@@ -555,15 +584,27 @@ mod tests {
         assert!(two.get("options").is_none());
     }
     #[test]
-    fn opencode_exports_preserve_reported_efforts() {
-        let levels = ["low", "medium", "high", "xhigh", "max", "ultra"];
-        let model = Model::parse(&json!({
+    fn remove_ultra_from_cached_and_fresh_models_and_keep_other_efforts() {
+        let levels = ["low", "medium", "high", "xhigh", "max"];
+        let row = json!({
             "slug":"gpt-test", "context_window":100000, "input_modalities":["text"],
-            "supported_reasoning_levels": levels.iter().map(|effort| json!({"effort":effort})).collect::<Vec<_>>()
-        })).unwrap();
+            "supported_reasoning_levels": levels.iter().copied().chain(["ultra"]).map(|effort| json!({"effort":effort})).collect::<Vec<_>>(),
+            "default_reasoning_level":"ultra", "multi_agent_reasoning_effort":"ultra",
+            "shell_type":"shell_command","visibility":"list","supported_in_api":true,
+            "priority":1,"support_verbosity":true,"truncation_policy":{"mode":"tokens","limit":1000},
+            "experimental_supported_tools":[]
+        });
+        let mut model = Model::parse(&row).unwrap();
+        let native = codex(std::slice::from_ref(&model)).unwrap();
+        assert_eq!(native["models"][0]["default_reasoning_level"], "low");
+        assert!(!native.to_string().contains("ultra"));
+        model.metadata = Some(row);
+        model.present();
+        assert!(!serde_json::to_string(&model).unwrap().contains("ultra"));
         let v1 = opencode_v1(std::slice::from_ref(&model)).unwrap();
         let v2 = opencode_v2(&[model]).unwrap();
         let variants = &v1["provider"]["exetrouter"]["models"]["gpt-test"]["variants"];
+        assert!(variants.get("ultra").is_none());
         for effort in levels {
             assert_eq!(variants[effort]["reasoningEffort"], effort);
             assert!(variants[effort].get("disabled").is_none());

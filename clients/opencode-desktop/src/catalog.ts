@@ -22,6 +22,7 @@ function settings(value: unknown): Model.Settings {
   for (const key of ["reasoningEffort", "reasoningSummary", "textVerbosity"]) {
     if (source[key] !== undefined) {
       if (typeof source[key] !== "string" || source[key].length > 128) throw new Error("Invalid ExetRouter metadata.")
+      if (key === "reasoningEffort" && source[key] === "ultra") continue
       result[key] = source[key]
     }
   }
@@ -56,6 +57,7 @@ export function parseModels(value: unknown): Model.Info[] {
       if (typeof variant.id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(variant.id)) throw new Error("Invalid ExetRouter metadata.")
       const variantID = Model.VariantID.make(variant.id)
       const source = object(variant.settings ?? {})
+      if (variant.id === "ultra" || source.reasoningEffort === "ultra") return { id: variantID, settings: undefined }
       if (variant.id === persistentVariant) {
         // Accept this one native option on the reviewed model, not remote
         // experimental settings, reasoning efforts, or arbitrary payloads.
@@ -132,7 +134,7 @@ function sameAuth(a: Auth | undefined, b: Auth | undefined): boolean {
 }
 
 type Snapshot = { models: Model.Info[]; fetchedAt: number }
-const cacheKey = Symbol.for("exetrouter.opencode.catalog.v2")
+const cacheKey = Symbol.for("exetrouter.opencode.catalog.v3")
 const host = globalThis as typeof globalThis & { [cacheKey]?: Map<string, Snapshot> }
 // OpenCode can reload the plugin module as well as its location. Retain only
 // bounded, validated metadata in the server process, never the bearer or a disk cache.

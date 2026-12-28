@@ -1623,6 +1623,17 @@ fn has_compaction_trigger(payload: &Value) -> bool {
     })
 }
 
+const ULTRA_UNSUPPORTED: &str = "Ultra reasoning is unavailable; select a supported model effort";
+
+fn requests_ultra(payload: &Value) -> bool {
+    payload["reasoning"]["effort"] == "ultra"
+        || payload["input"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["type"] == "configuration_update" && item["reasoning"]["effort"] == "ultra"
+            })
+        })
+}
+
 fn persistent_route_error(account: i64, payload: &Value) -> Option<&'static str> {
     if crate::platform::persistent_reasoning(payload) {
         if payload["background"] == true {
@@ -1795,6 +1806,13 @@ pub(super) async fn http(
             )
         }
     };
+    if requests_ultra(&payload) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_parameter",
+            ULTRA_UNSUPPORTED,
+        );
+    }
     if enforce_fast_mode(&state, &identity, &mut payload)
         .await
         .is_err()
@@ -3617,6 +3635,14 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     "invalid_request_error",
                     "expected response.create with input array",
                 ),
+            )
+            .await;
+            continue;
+        }
+        if requests_ultra(&payload) {
+            let _ = send_client(
+                &mut client,
+                ws_error("unsupported_parameter", ULTRA_UNSUPPORTED),
             )
             .await;
             continue;

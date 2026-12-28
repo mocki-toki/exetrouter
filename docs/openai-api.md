@@ -92,6 +92,10 @@ Supply full input as a string or array. Strings become user messages, `system` b
 
 HTTP JSON is assembled from upstream SSE/completed items; SSE preserves event fields while encoding authenticated opaque values. WS omits the HTTP `stream` field and preserves native event forwarding. Routing ownership, resource bounds and adapter checks still apply.
 
+**Ultra:** Catalogs omit this unsupported effort. Explicit `ultra` requests
+in Chat, Responses and configuration updates return `unsupported_parameter`
+before generation. Choose another advertised effort in saved configurations.
+
 **GPT-6.3 Astra Persistent:** Codex clients preserve their native subscription
 mode. For a Platform-routed Astra, a Responses client can request public
 Persistent reasoning with `reasoning.experimental.persistent.deadline: "24h"`
