@@ -458,12 +458,12 @@ function poolSummary(env, accounts) {
         const plan = account.subscription?.plan_usd;
         // Match the model guard's default capacity estimate, which scales with plan price.
         const weight = Number.isFinite(plan) && plan > 0 ? plan : 20;
-        weekly += (amount / 100) * weight;
+        weekly += amount * weight;
         weeklyCapacity += weight;
         weeklyAccounts++;
         if (Number.isFinite(week.reset_at)) nextReset = Math.min(nextReset, week.reset_at);
         if (week.estimate_valid_until > env.now && week.pace_per_hour > 0) {
-            pace += (week.pace_per_hour / 100) * weight;
+            pace += week.pace_per_hour * weight;
             consuming++;
         }
     }
@@ -480,7 +480,7 @@ function poolSummary(env, accounts) {
             help += ` · at the current pace measured on ${count(consuming)}, excluding future resets`;
             if (resetFirst) help += ` · next weekly reset ${env.date(nextReset)}`;
         }
-        items.push(summaryBar("Weekly", (weekly / weeklyCapacity) * 100, description, help));
+        items.push(summaryBar("Weekly", weekly / weeklyCapacity, description, help));
     }
     if (platforms) {
         const total = platform({ budget: { remaining_usd_nanos: budget, initial_usd_nanos: initial } });
