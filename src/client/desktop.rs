@@ -42,6 +42,11 @@ enum Action {
         enabled: bool,
         confirmed: bool,
     },
+    TokenModelGuard {
+        id: String,
+        enabled: Option<bool>,
+        confirmed: bool,
+    },
     TokenFastMode {
         id: String,
         enabled: Option<bool>,
@@ -280,6 +285,16 @@ impl Desktop {
             } => {
                 confirmed(yes)?;
                 self.request(ControlRequest::TokenSetEnabled { id, enabled })
+                    .await?;
+                Ok(reply("saved"))
+            }
+            Action::TokenModelGuard {
+                id,
+                enabled,
+                confirmed: yes,
+            } => {
+                confirmed(yes)?;
+                self.request(ControlRequest::TokenModelGuard { id, enabled })
                     .await?;
                 Ok(reply("saved"))
             }

@@ -1,6 +1,6 @@
 # Contributing
 
-Use Rust 1.88 or newer and a C compiler. SQLite is bundled; no database service is required for tests. Run `cargo test --locked`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `python3 scripts/check-publication.py` before proposing changes.
+Use Rust 1.89 or newer and a C compiler. SQLite is bundled; no database service is required for tests. Run `cargo test --locked`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `python3 scripts/check-publication.py` before proposing changes.
 
 Keep user-facing UI and documentation in English. Preserve HTTP/SSE/WS compatibility, request-once semantics, account affinity, unknown usage and SSH/Unix UID boundaries. Describe the problem and final behavior, with meaningful validation. Do not add payload diagnostics, body capture, broad permissions or a public management HTTP API.
 

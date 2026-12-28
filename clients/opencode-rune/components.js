@@ -30,7 +30,7 @@ function dot(color, size = 6) {
 }
 // Rune exposes a tone's foreground and background, but not its subtle border.
 // Tint just the hairline, leaving the content at full contrast in both themes.
-/** @param {"success" | "warning" | "danger"} tone */
+/** @param {"success" | "warning" | "danger" | "info"} tone */
 function toneBorder(tone, radius) {
     return ui.box({
         pin: { top: 0, right: 0, bottom: 0, left: 0 },
@@ -41,7 +41,7 @@ function toneBorder(tone, radius) {
     });
 }
 /**
- * @param {"success" | "warning" | "danger"} [tone]
+ * @param {"success" | "warning" | "danger" | "info"} [tone]
  * @param {string} [help]
  */
 function badge(text, tone, help) {

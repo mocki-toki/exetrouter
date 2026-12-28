@@ -70,10 +70,29 @@ is introduced. The existing account-scoped history query reads at most 8,642
 numeric points over the previous 30 days; it does not send that wider history
 to clients. Browsing an older chart interval does not change the forecast.
 
-OpenCode Desktop and the TUI show one compact ETA. They average the current and
-historical depletion times when both are available, cache the value per snapshot,
-and hide it when expired or disconnected. Neither shows a historical-only ETA or
-explanatory pace labels. The separate labels below describe `exr limits` text output.
+OpenCode Desktop shows one approximate ETA at the current pace, using the
+verified calendar projection when available. It keeps historical pace out of
+the countdown. If the server lacks a current projection, Desktop fits a line
+to cumulative usage in contiguous recent ten-minute history, then tries local
+samples if history is insufficient. A fit requires at least two increases over
+at least two minutes for a short window or ten minutes for a weekly window.
+The remaining percentage comes from the live observation. An explicit reset-first
+projection, an exhausted companion window or expired activity suppresses the ETA.
+The tooltip gives the projected time and indicates any short-window adjustment.
+
+The Weekly bar divides the mean remaining percentage by the decline in that
+mean at the current measured rates. Each enabled account with a fresh weekly
+reading has equal weight. Idle accounts contribute their remaining quota. Only
+valid recent rates contribute to the decline; the tooltip gives the coverage.
+This estimate assumes the same combined pace as work moves between accounts.
+It excludes future refills, credits and Platform funds. When a reset comes
+first, the label describes the amount of usage the reserve represents. With
+no measurable pace the dashboard shows no duration. Different plans can have
+different absolute limits, so the estimate is approximate.
+
+The native TUI averages current and historical depletion times when both are
+available. Both dashboards hide expired or disconnected estimates and never show
+a historical-only ETA. The separate labels below describe `exr limits` text output.
 
 Two estimates remain distinct:
 
@@ -112,8 +131,8 @@ routers continue to use the session-local estimate.
 
 Missing buckets, unknown durations/reset times, percentage decreases, duration
 changes, resets and saturated (100%-used) intervals break continuity. Missing or
-exhausted time is never counted as idle. Different accounts and window kinds are
-never pooled. All displayed forecasts must match the exact current quota's kind,
+exhausted time is never counted as idle. Each rate uses a single account and
+window kind. All displayed forecasts must match the exact current quota's kind,
 duration, reset, percentage and observation time; observations aged 60 seconds,
 elapsed resets and failed refreshes suppress them.
 

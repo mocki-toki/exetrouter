@@ -27,18 +27,41 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/021_routing_resources.sql"),
     include_str!("migrations/022_platform_poll.sql"),
     include_str!("migrations/023_chatgpt_credits.sql"),
+    include_str!("migrations/024_model_guard.sql"),
 ];
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
+#[cfg(test)]
+pub(crate) const DROP_GUARD_COLUMNS: &str = "ALTER TABLE access_tokens DROP COLUMN model_guard;
+    DROP INDEX usage_guard_check;
+    DROP INDEX usage_guard_session;
+    ALTER TABLE usage_events DROP COLUMN model_guard_check_id;
+    ALTER TABLE usage_events DROP COLUMN session_digest;
+    ALTER TABLE usage_events DROP COLUMN safety_buffering_enabled;
+    ALTER TABLE usage_events DROP COLUMN safety_buffering_faster_model;";
 const QUEUE_CAPACITY: usize = 32;
 
 // A development database can have the same user_version with a different
 // migration. Refuse it before startup recovery or accepting a snapshot.
-pub(crate) fn check_credit_schema(conn: &Connection) -> Result<()> {
+fn check_credit_schema(conn: &Connection) -> Result<()> {
     conn.prepare(
         "SELECT account_id,generation,request_order,observed_at,has_credits,unlimited,balance,spend_blocked
          FROM oauth_chatgpt_credits LIMIT 0",
     )
     .map_err(|_| "incompatible credit schema; verify the migration history before upgrading")?;
+    Ok(())
+}
+
+pub(crate) fn check_schema(conn: &Connection) -> Result<()> {
+    check_credit_schema(conn)?;
+    conn.prepare(
+        "SELECT t.model_guard,u.session_digest,u.model_guard_check_id,u.safety_buffering_enabled,
+        u.safety_buffering_faster_model,c.applied,o.incident_id,s.check_id,d.reason
+        FROM access_tokens t, usage_events u, model_guard_checks c, model_guard_observations o,
+             model_guard_sessions s, terminated_sessions d LIMIT 0",
+    )
+    .map_err(|_| {
+        "incompatible model guard schema; verify the migration history before upgrading"
+    })?;
     Ok(())
 }
 
@@ -51,11 +74,14 @@ pub fn init(conn: &Connection) -> Result<()> {
     if version > MIGRATIONS.len() {
         return Err("database schema is newer than this binary".into());
     }
+    if version == 23 {
+        check_credit_schema(&tx)?;
+    }
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(version) {
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", index + 1)?;
     }
-    check_credit_schema(&tx)?;
+    check_schema(&tx)?;
     tx.execute("UPDATE quota_activation_attempts SET status='unknown' WHERE status='pending' AND attempted_at<=?1", [chrono::Utc::now().timestamp()-60])?;
     tx.execute("UPDATE automatic_reset_attempts SET status='unknown' WHERE status='submitted' AND attempted_at<=?1", [chrono::Utc::now().timestamp()-120])?;
     crate::quota_history::prune(&tx, chrono::Utc::now().timestamp())?;
@@ -91,7 +117,7 @@ impl Database {
                     "This command requires an initialized database with the current schema".into(),
                 );
             }
-            check_credit_schema(&conn)?;
+            check_schema(&conn)?;
             crate::discovery::initialize(&conn)?;
             Ok(conn)
         })
@@ -186,6 +212,29 @@ mod tests {
     }
 
     #[test]
+    fn preview_guard_schema_requires_credits_and_accepts_both_migrations() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..22] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(MIGRATIONS[23]).unwrap();
+        conn.pragma_update(None, "user_version", 23).unwrap();
+        assert!(init(&conn)
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible credit schema"));
+        conn.execute_batch(MIGRATIONS[22]).unwrap();
+        conn.pragma_update(None, "user_version", 24).unwrap();
+        init(&conn).unwrap();
+        conn.execute_batch("DROP TABLE model_guard_sessions")
+            .unwrap();
+        assert!(init(&conn)
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible model guard schema"));
+    }
+
+    #[test]
     fn chatgpt_credits_migration_does_not_infer_a_balance_or_change_account_state() {
         let conn = Connection::open_in_memory().unwrap();
         for migration in &MIGRATIONS[..22] {
@@ -204,6 +253,7 @@ mod tests {
                 .unwrap()
                 .exists([])
                 .unwrap());
+            conn.execute_batch(DROP_GUARD_COLUMNS).unwrap();
             conn.execute_batch("DROP TABLE oauth_chatgpt_credits; PRAGMA user_version=22;")
                 .unwrap();
         }
@@ -236,6 +286,61 @@ mod tests {
     }
 
     #[test]
+    fn model_guard_migration_preserves_tokens_and_retained_terminations() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..23] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version=23;
+            INSERT INTO oauth_accounts(account_id,state,encrypted_credentials,expires_at,created_at) VALUES('fixture','active',X'00',9999,100);
+            INSERT INTO oauth_chatgpt_credits VALUES(1,1,1,100,1,0,125.5,0);").unwrap();
+        let user = create_user(&conn, "alice").unwrap();
+        let issued = create_token(&conn, &[1; 32], user, "fixture", 90).unwrap();
+        init(&conn).unwrap();
+        assert_eq!(
+            crate::token_info(&conn, user, &issued.token.id)
+                .unwrap()
+                .unwrap()
+                .model_guard,
+            None
+        );
+        conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO terminated_sessions(digest,reason,terminated_at) VALUES(zeroblob(32),'fixture_reason',123);
+            PRAGMA user_version=23;",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT balance FROM oauth_chatgpt_credits WHERE account_id=1",
+                [],
+                |row| row.get::<_, f64>(0)
+            )
+            .unwrap(),
+            125.5
+        );
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |row| row.get::<_, usize>(0))
+                .unwrap(),
+            24
+        );
+        assert!(authenticate(&conn, &[1; 32], &issued.secret)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            conn.query_row(
+                "SELECT reason,terminated_at FROM terminated_sessions WHERE digest=zeroblob(32)",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+            ("fixture_reason".to_owned(), 123)
+        );
+    }
+
+    #[test]
     fn routing_resources_migration_preserves_legacy_policy_and_explicit_selection_on_reupgrade() {
         use crate::platform::{apply_legacy_fallback, Policy, Resources};
         for legacy_fallback in [false, true] {
@@ -254,6 +359,8 @@ mod tests {
             assert!(inherited.codex() && inherited.platform());
             assert_eq!(inherited.shared_platform(), legacy_fallback);
             Resources::Platform.set(&conn).unwrap();
+            conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)
+                .unwrap();
             conn.pragma_update(None, "user_version", 20).unwrap();
             init(&conn).unwrap();
             apply_legacy_fallback(&conn, !legacy_fallback).unwrap();
@@ -432,6 +539,8 @@ mod tests {
         .unwrap();
         // The reviewed offline rollback retains additive tables, then migration
         // 013 can run again without losing backend ownership or cooldown.
+        conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)
+            .unwrap();
         conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
         conn.pragma_update(None, "user_version", 12).unwrap();
         init(&conn).unwrap();
@@ -492,6 +601,7 @@ mod tests {
         let state = conn.query_row("SELECT hex(encrypted_credentials),generation,cooldown_until,cooldown_source,cooldown_order FROM oauth_accounts", [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?))).unwrap();
         assert_eq!(state, ("1234".into(), 7, 2000, "upstream_reset".into(), 0));
         let tx = conn.transaction().unwrap();
+        tx.execute_batch(crate::store::DROP_GUARD_COLUMNS).unwrap();
         tx.execute_batch(
             "DROP TABLE account_routing_metadata; DROP TABLE automatic_reset_attempts; ALTER TABLE oauth_accounts DROP COLUMN cooldown_order; ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled; PRAGMA user_version=10;",
         )
@@ -521,6 +631,8 @@ mod tests {
         init(&conn).unwrap();
         conn.execute("INSERT INTO automatic_reset_attempts(cycle_digest,credit_digest,account_id,attempted_at,quota_snapshot,status) VALUES(zeroblob(32),zeroblob(32),1,0,'[]','unknown')",[]).unwrap();
         // Reviewed rollback keeps the additive tables; re-upgrade must not erase the guard.
+        conn.execute_batch(crate::store::DROP_GUARD_COLUMNS)
+            .unwrap();
         conn.execute_batch("ALTER TABLE access_tokens DROP COLUMN fast_mode; ALTER TABLE access_tokens DROP COLUMN disabled;").unwrap();
         conn.pragma_update(None, "user_version", 11).unwrap();
         init(&conn).unwrap();

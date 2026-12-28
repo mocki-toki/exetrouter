@@ -19,6 +19,11 @@ use tokio::sync::Notify;
 
 #[derive(Default)]
 pub struct Mock {
+    pub fingerprint_replies: Mutex<std::collections::VecDeque<String>>,
+    pub hold_fingerprints: std::sync::atomic::AtomicBool,
+    pub fingerprint_gate: Notify,
+    pub session_fingerprints:
+        Mutex<std::collections::HashMap<String, std::collections::VecDeque<String>>>,
     pub requests: Mutex<Vec<Value>>,
     pub zstd_requests: AtomicUsize,
     pub turn_states: Mutex<Vec<Option<String>>>,
@@ -423,7 +428,33 @@ async fn responses(State(state): State<Arc<Mock>>, headers: HeaderMap, wire: Byt
     {
         return (StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":{"type":"usage_limit_reached","resets_at":chrono::Utc::now().timestamp()+300,"message":"Synthetic backend quota rejection"}}))).into_response();
     }
-    let events = configured_events(&state, &body, &id, &mode, &account);
+    let mut events = configured_events(&state, &body, &id, &mode, &account);
+    let fingerprint = if body.get("tools").is_none() {
+        let session = headers["session_id"].to_str().unwrap();
+        state
+            .session_fingerprints
+            .lock()
+            .unwrap()
+            .get_mut(session)
+            .and_then(|q| q.pop_front())
+            .or_else(|| state.fingerprint_replies.lock().unwrap().pop_front())
+    } else {
+        None
+    };
+    if let Some(text) = fingerprint {
+        let released = state.fingerprint_gate.notified();
+        if state.hold_fingerprints.load(Ordering::SeqCst) {
+            released.await;
+        }
+        assert_ne!(headers["session_id"].to_str().unwrap(), "");
+        assert!(body.get("previous_response_id").is_none() && body.get("conversation").is_none());
+        assert!(!body.to_string().contains("synthetic fixture"));
+        for event in &mut events {
+            if event["type"] == "response.output_text.delta" {
+                event["delta"] = json!(text);
+            }
+        }
+    }
     let quota_headers = state.quota_headers.lock().unwrap().clone();
     let missing_content_type = mode == "no_content_type";
     let return_turn_state = mode == "turn_state";
@@ -551,6 +582,12 @@ async fn websocket(
                         state.next_response.fetch_add(1, Ordering::SeqCst) + 1
                     );
                     let mode = mode(&state, &body, &account);
+                    if mode == "buffering_metadata" {
+                        for metadata in [json!({"type":"safety_buffering","retry_model":"fixture-fast","reasons":["ignored"]}),json!({"type":"safety_buffering_released"})] {
+                            let event=json!({"type":"response.metadata","metadata":metadata});
+                            if socket.send(Message::Text(event.to_string().into())).await.is_err(){return;}
+                        }
+                    }
                     if mode == "message_too_big" {
                         let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
                             code: 1009,

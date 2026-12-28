@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.16.0
+
+- Redesign Rune Overview with weekly forecasts, a separate Platform API summary, estimated credit balances and clearer account availability. Update the Rune dashboard from this release.
+- Add opt-in [Model Guard](https://github.com/mocki-toki/exetrouter/blob/v0.16.0/docs/model-guard.md) for shared and standalone servers. Background checks consume quota; confirmed session downgrades end the affected conversation. Install the matching OpenCode server plugin for independent fork identities.
+- Review the [schema 24 upgrade and rollback](https://github.com/mocki-toki/exetrouter/blob/v0.16.0/docs/model-guard.md#schema-24-and-rollback) before upgrading. Existing tokens inherit the default (off). Native installations need pinned detector data only when using Model Guard. Source builds require Rust 1.89 or newer.
+
 ## 0.15.0
 
 - Enable GPT-6.3 Astra Persistent on supported Codex subscriptions in OpenCode 2.6.7+, including shared models. Update `clients/opencode-desktop` from this tag or regenerate your V2 export. Codex retains its native budget and clock. Direct Platform routes retain hosted timing. Persistent cannot switch between these backends.

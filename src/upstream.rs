@@ -759,11 +759,26 @@ impl Upstream {
         affinity: Option<&str>,
         owner: Option<i64>,
     ) -> std::result::Result<Selection, SelectError> {
+        self.select_continuation_excluding(model, affinity, owner, &[])
+            .await
+    }
+
+    pub(crate) async fn select_continuation_excluding(
+        &self,
+        model: &str,
+        affinity: Option<&str>,
+        owner: Option<i64>,
+        avoid: &[i64],
+    ) -> std::result::Result<Selection, SelectError> {
         let Some(id) = owner else {
-            return self.select_cached(model, affinity).await;
+            return self.select_excluding(model, affinity, avoid).await;
         };
         if id < 0 {
-            if let Some(parent) = self.recovered_codex(model, id).await {
+            if let Some(parent) = self
+                .recovered_codex(model, id)
+                .await
+                .filter(|a| !avoid.contains(&a.info.id))
+            {
                 return Ok(parent);
             }
             if !self
@@ -780,7 +795,10 @@ impl Upstream {
             .await
             .map_err(|_| SelectError::UpstreamUnavailable)?
         {
-            return match self.select_excluding(model, affinity, &[id]).await {
+            return match self
+                .select_excluding(model, affinity, &[&[id][..], avoid].concat())
+                .await
+            {
                 Ok(alternate) if alternate.info.id < 0 => self.linked_platform(model, id).await,
                 Ok(alternate) => {
                     self.check_migration_source(id).await?;
@@ -803,7 +821,10 @@ impl Upstream {
         let threshold = self.threshold_reached(id).await?;
         let preempted = self.routing_preempted(model, id).await?;
         if exhausted || threshold || preempted {
-            if let Ok(alternate) = self.select_excluding(model, affinity, &[id]).await {
+            if let Ok(alternate) = self
+                .select_excluding(model, affinity, &[&[id][..], avoid].concat())
+                .await
+            {
                 // Avoid leaving credit-backed capacity for another exhausted subscription.
                 let better = if !exhausted && !threshold {
                     let alternative = alternate.info.id;
@@ -1282,6 +1303,7 @@ impl Upstream {
     }
 
     /// Handshake quota refusals prove no response.create was submitted.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn connect_with_quota_fallback(
         &self,
         mut account: Selection,
@@ -1290,6 +1312,7 @@ impl Upstream {
         payload: &mut Value,
         responses_lite: bool,
         same_pair: bool,
+        avoid: &[i64],
     ) -> std::result::Result<(Selection, ResponsesConnection, HeaderMap), SocketError> {
         let mut excluded = Vec::new();
         loop {
@@ -1304,7 +1327,13 @@ impl Upstream {
                         return Err(SocketError::Cooldown(until));
                     }
                     let alternate = self
-                        .select_after_quota_refusal(model, account.info.id, &excluded, same_pair)
+                        .select_after_quota_excluding(
+                            model,
+                            account.info.id,
+                            &excluded,
+                            same_pair,
+                            avoid,
+                        )
                         .await
                         .map_err(|_| SocketError::Cooldown(until))?;
                     if (account.info.id < 0 || alternate.info.id < 0)
@@ -1653,13 +1682,16 @@ pub(crate) fn account_enabled(conn: &rusqlite::Connection, owner: i64) -> Result
     } else {
         owner
     };
-    // Explicit deactivation permits transfer; an authentication failure does not.
-    let disabled = conn.query_row(
-        "SELECT state='disabled' FROM oauth_accounts WHERE id=?1",
+    // A client-held proof can outlive its Codex account. Treat a retired
+    // owner like deactivation for full-context transfer, never like an
+    // authentication failure (reauth_required must still fail closed).
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM oauth_accounts a
+         LEFT JOIN account_policy p ON p.account_id=a.id
+         WHERE a.id=?1 AND a.state!='disabled' AND COALESCE(p.enabled,1)=1)",
         [id],
         |row| row.get::<_, bool>(0),
-    )?;
-    Ok(!disabled && crate::account_preferences::effective(conn, id)?.enabled)
+    )?)
 }
 
 fn wait_error(wait: Option<(i64, bool)>) -> SelectError {

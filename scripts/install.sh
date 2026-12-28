@@ -32,7 +32,7 @@ if [ "$platform" = apple-darwin ] && [ "$arch" != aarch64 ]; then
     exit 2
 fi
 if [ "$source_build" = true ]; then
-    command -v cargo >/dev/null 2>&1 || { printf '%s\n' 'Install Rust 1.88 or newer and a C compiler, then retry.' >&2; exit 1; }
+    command -v cargo >/dev/null 2>&1 || { printf '%s\n' 'Install Rust 1.89 or newer and a C compiler, then retry.' >&2; exit 1; }
     set -- cargo install --locked --force --git "https://github.com/$repo" --root "$prefix"
     if [ "$version" != latest ]; then set -- "$@" --tag "$version"; fi
     case "$role" in client) set -- "$@" --bin exr ;; server) set -- "$@" --bin exrd ;; both) set -- "$@" --bin exr --bin exrd ;; esac

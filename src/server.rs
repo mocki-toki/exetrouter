@@ -51,6 +51,7 @@ pub struct ServeConfig {
     pub generations_per_user: usize,
     pub websockets_per_user: usize,
     pub fast_mode: bool,
+    pub model_guard: crate::server_config::ModelGuard,
 }
 
 const CONTROL_LIMIT: u64 = 32_768;
@@ -64,6 +65,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct AppState {
+    guard: transport::guard::Registry,
     db: Database,
     key: Arc<[u8]>,
     gateway_uid: u32,
@@ -82,6 +84,7 @@ struct AppState {
 
 #[derive(Clone)]
 struct Identity {
+    guard_hint: Option<String>,
     observe_account: bool,
     user_id: i64,
     token_id: String,
@@ -183,6 +186,7 @@ pub async fn serve_on(
     config: ServeConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
+    crate::server_config::validate_guard(&config.model_guard)?;
     let actual_address = listener.local_addr()?;
     if config.listen.ip() != actual_address.ip()
         || (config.listen.port() != 0 && config.listen.port() != actual_address.port())
@@ -205,6 +209,7 @@ pub async fn serve_on(
         decode_slots: Arc::new(Semaphore::new(4)),
         continuation_bytes: Arc::new(Semaphore::new(continuation::TOTAL_BYTES)),
         native_slots: Arc::new(Semaphore::new(4)),
+        guard: transport::guard::Registry::new(config.model_guard),
         mcp: mcp::McpState::new(config.generations_per_user.min(limits::GLOBAL_LIMIT)),
         generation_slots: limits::Slots::with_global_limit(
             config.generations_per_user,
@@ -301,6 +306,7 @@ pub(crate) async fn local_api(
     key: Vec<u8>,
     upstream: Arc<crate::upstream::Upstream>,
     address: SocketAddr,
+    model_guard: crate::server_config::ModelGuard,
 ) -> Result<LocalApi> {
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
@@ -314,6 +320,7 @@ pub(crate) async fn local_api(
         decode_slots: Arc::new(Semaphore::new(4)),
         continuation_bytes: Arc::new(Semaphore::new(continuation::TOTAL_BYTES)),
         native_slots: Arc::new(Semaphore::new(4)),
+        guard: transport::guard::Registry::new(model_guard),
         mcp: mcp::McpState::new(DEFAULT_PER_USER_LIMIT),
         generation_slots: limits::Slots::new(DEFAULT_PER_USER_LIMIT),
         websocket_slots: limits::Slots::new(DEFAULT_PER_USER_LIMIT),
@@ -488,11 +495,26 @@ async fn process_control(
         ControlRequest::Doctor | ControlRequest::Limits
     );
     let live_limits = matches!(frame.request, ControlRequest::Limits);
+    let guard_configured = !state.guard.policy.models.is_empty();
     let (user_id, result) = state
         .db
         .call(move |conn| {
             let user_id = resolve_ssh_identity(conn, &frame.identity)?
                 .ok_or("SSH identity revoked or unknown")?;
+            if !guard_configured
+                && matches!(
+                    frame.request,
+                    ControlRequest::TokenModelGuard {
+                        enabled: Some(true),
+                        ..
+                    }
+                )
+            {
+                return Err(
+                    "The operator must configure model_guard.models before enabling Model Guard"
+                        .into(),
+                );
+            }
             Ok((
                 user_id,
                 if doctor {
@@ -513,10 +535,19 @@ async fn process_control(
             generations: state.generation_slots.snapshot(user_id),
             websockets: state.websocket_slots.snapshot(user_id),
         };
+        let app = state.clone();
         let mut report = state
             .db
             .call(move |conn| {
-                crate::doctor::snapshot(conn, configured, limits, chrono::Utc::now().timestamp())
+                let now = chrono::Utc::now().timestamp();
+                let mut report = crate::doctor::snapshot(conn, configured, limits, now)?;
+                crate::model_guard::annotate(
+                    conn,
+                    &app.guard.policy,
+                    &mut report.quota_accounts,
+                    now,
+                )?;
+                Ok(report)
             })
             .await
             .map_err(|_| invalid("storage_unavailable", "server diagnostics unavailable"))?;
@@ -673,7 +704,13 @@ async fn authorize(
                 .cloned();
             let replay_ticket = request.headers().get("x-exetrouter-replay-ticket").cloned();
             let replay_chat = request.headers().get("x-exetrouter-replay-chat").cloned();
+            let guard_hint = request
+                .headers()
+                .get("x-exetrouter-session")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             request.extensions_mut().insert(Identity {
+                guard_hint,
                 observe_account,
                 user_id,
                 token_id,
@@ -924,6 +961,7 @@ mod tests {
             http_slots: Arc::new(Semaphore::new(1)),
             decode_slots: Arc::new(Semaphore::new(4)),
             native_slots: Arc::new(Semaphore::new(4)),
+            guard: Default::default(),
             mcp: mcp::McpState::new(1),
             continuation_bytes: Arc::new(Semaphore::new(continuation::TOTAL_BYTES)),
             generation_slots: limits::Slots::new(1),

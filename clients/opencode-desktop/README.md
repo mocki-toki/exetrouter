@@ -7,6 +7,13 @@ It uses OpenCode's native Responses client; inference goes directly to
 ExetRouter over HTTP or WebSocket. The native dashboard is the separate
 [Rune plugin](../../docs/opencode-desktop.md#rune-desktop).
 
+For [model guard](../../docs/model-guard.md), each model request carries an
+`x-exetrouter-session` digest stable across compaction, restart and model changes.
+Forks get distinct digests even when OpenCode shares the parent's cache key
+and session headers, so terminating one conversation does not block the others.
+Use Tokens in Rune or `exr` to select Default, On or Off. The server owns policy;
+client headers cannot turn verification off.
+
 Use OpenCode 2.6.7 or later and the plugin and router from the same release
 for GPT-6.3 Astra **Persistent** on Codex subscriptions. Direct Platform
 routes use the hosted clock available in 2.6. Persistent stays on its original

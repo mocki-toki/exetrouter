@@ -48,6 +48,9 @@ before generation may trigger the existing bounded failover.
 
 ### Schema 23 upgrade and rollback
 
+These steps apply only to the 22 → 23 upgrade. For 0.16.0 also review
+[schema 24 and rollback](model-guard.md#schema-24-and-rollback). Never skip a downgrade step.
+
 Stop writers, verify a private schema 22 backup and rehearse the upgrade on
 an isolated restore. Migration 023 creates `oauth_chatgpt_credits`, initially
 empty, with at most one observation per OAuth account. Check schema 23,
@@ -95,6 +98,8 @@ Account details show server-wide `Clients`, counting **all users' unique API tok
 An expiring reset is consumed automatically when its expiry is **less than 72 hours away** and weekly quota is **at most 1% remaining**. Other subscriptions need not be exhausted: the purpose is to spend expiring resets instead of reserve subscriptions. Longer-lived strategic resets are never spent automatically. During the final **24 hours**, consumed current ordinary quota permits one early salvage for the already-expiring cohort, even above 1% weekly remaining; a fully unused account is not reset. Until that cohort's latest expiry, further credits require new weekly depletion to ≤1% after verified recovery. Small subsequent usage cannot trigger a cascade of early resets. A short-window exhaustion alone does not consume a 24–72-hour reset. See [automatic reset safety](cli.md#reset-credits).
 
 An owned continuation normally retains affinity. Explicit deactivation, exhaustion or a strictly better economic tier may trigger a transfer only with complete recoverable current context and an eligible alternative. This includes returning from a weekly-only reserve when short-window capacity recovers. Proactive alternatives require fresh quota; the final choice is rechecked against the original tier. Same-tier quota/load differences do not move owned sessions. Otherwise the healthy original continues, including saved conversations and unrecoverable WS branches. A refused proactive replacement handshake falls back before generation submission; a deactivated original is never a fallback. Preserve downstream WS/scoped identities, discard account-specific turn state and preserve concurrent forks. No economic preference bypasses authentication, operational backoff or replacement-account availability.
+
+If an authenticated client-held proof outlives a removed Codex account, the router uses the same full-context transfer path as deactivation. Never reuse retired account IDs. An existing account requiring reauthorization remains subject to authentication checks.
 
 Doctor/Limits advertise `capabilities.automatic_account_routing: 1` and `automatic_reset_credits: 1`, not the retired routing-rules capability. Rows expose operator-owned `preference.enabled/locked`, `routing`, `threshold_reached` and `automatic_reset.status`. Old clients may inspect metadata, but personal availability mutations are rejected along with manual routing/redemption. Removing personal preferences requires no schema change; rollback restores their previous effect. Schema 12 requires the reviewed [migration and rollback procedure](automatic-routing-migration.md).
 

@@ -42,6 +42,13 @@ print(completion.choices[0].message.content)
 
 JavaScript uses `new OpenAI({baseURL, apiKey})`. For remote access, use the operator's HTTPS endpoint. The API-key field holds your router bearer; Platform keys are not upstream credentials.
 
+When [Model Guard](model-guard.md) is enabled, send a stable, unique
+`x-exetrouter-session` per conversation on HTTP requests and the WebSocket
+handshake. Use a distinct identifier for each fork. Verification refusals
+are non-retryable HTTP 403 responses or WebSocket error frames with close
+code 1008. Background checks can interrupt an active stream after output
+has already arrived.
+
 ## Chat request fields
 
 | Field | Supported contract |
