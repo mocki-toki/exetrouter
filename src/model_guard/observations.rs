@@ -80,12 +80,19 @@ fn probe_capacity_uses_shared_multiplier_unless_fixed_budget_is_configured() -> 
     let mut conn = Connection::open_in_memory()?;
     crate::store::init(&conn)?;
     conn.execute("INSERT INTO oauth_accounts(id,account_id,state,encrypted_credentials,expires_at,created_at) VALUES(1,'synthetic','active',X'00',0,0)", [])?;
-    conn.execute("INSERT INTO account_subscriptions(account_id,billing_day,plan_usd) VALUES(1,1,200)", [])?;
+    conn.execute(
+        "INSERT INTO account_subscriptions(account_id,billing_day,plan_usd) VALUES(1,1,200)",
+        [],
+    )?;
     let capacity = crate::weekly_capacity::Policy {
-        plans: [(200, crate::weekly_capacity::Plan {
-            multiplier: 20.0,
-            api_equivalent_usd_per_week: Some(1500.0),
-        })].into(),
+        plans: [(
+            200,
+            crate::weekly_capacity::Plan {
+                multiplier: 20.0,
+                api_equivalent_usd_per_week: Some(1500.0),
+            },
+        )]
+        .into(),
     };
     capacity.install(&mut conn)?;
     let mut policy = ModelGuard::default();

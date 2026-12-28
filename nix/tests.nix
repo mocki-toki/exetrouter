@@ -192,6 +192,7 @@ in
   assert !(named.xdg.configFile ? "exr/config.json");
   assert let
     configured = hm {
+      programs.exetrouter.connections = lib.optionalAttrs (!isLinux) (lib.mapAttrs (_: _: {autoStart = lib.mkForce false;}) connections);
       programs.exetrouter.connections.default.extraConfig.weekly_capacity.plans."200" = {
         multiplier = 20;
         api_equivalent_usd_per_week = 1500;

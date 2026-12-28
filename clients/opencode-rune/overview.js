@@ -432,9 +432,8 @@ function summaryBar(label, amount, description, help) {
     ]);
 }
 
-function poolSummary(env, accounts) {
+function poolSummary(env, accounts, reportsCapacity) {
     // Older routers do not send capacity. Keep their existing price-weighted view.
-    const reportsCapacity = accounts.some((account) => account.weeklyCapacity !== undefined);
     let weekly = 0,
         weeklyCapacity = 0,
         weeklyAccounts = 0,
@@ -544,7 +543,7 @@ function overview(env, state, open) {
     return ui.col({ w: "full", gap: 12 }, [
         warning,
         routerHeader(env, state, recent),
-        recent && poolSummary(env, report.accounts),
+        recent && poolSummary(env, report.accounts, report.weeklyCapacity),
         report.accounts.length
             ? ui.virtualList({
                   count: report.accounts.length,

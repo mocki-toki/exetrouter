@@ -340,6 +340,7 @@ let fixtures = {
     doctor: {
         server: {
             schema_version: 1,
+            capabilities: { weekly_capacity: 1 },
             checked_at: NOW,
             limits: {
                 generations: { active_for_user: 1, per_user_limit: 12 },

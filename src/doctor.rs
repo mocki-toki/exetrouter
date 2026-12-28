@@ -362,7 +362,7 @@ pub(crate) fn snapshot(
     };
     let ready = (policy.codex() && pool.configured_accounts > 0) || platform_ready;
     Ok(ServerReport {
-        capabilities: serde_json::Value::Null,
+        capabilities: serde_json::json!({"weekly_capacity": 1}),
         schema_version: 1,
         version: env!("CARGO_PKG_VERSION").into(),
         checked_at: now,
@@ -425,6 +425,19 @@ mod tests {
         crate::init(&conn).unwrap();
         conn.execute("INSERT INTO oauth_accounts(account_id,state,encrypted_credentials,expires_at,catalog_updated_at,created_at) VALUES('synthetic-account','active',X'00',2000,1000,1000)",[]).unwrap();
         let mut value = serde_json::to_value(report(&conn, 1050)).unwrap();
+        let mut legacy = value.clone();
+        legacy["capabilities"]
+            .as_object_mut()
+            .unwrap()
+            .remove("weekly_capacity");
+        legacy["quota_accounts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("weekly_capacity_multiplier");
+        let legacy =
+            serde_json::to_value(serde_json::from_value::<ServerReport>(legacy).unwrap()).unwrap();
+        assert!(legacy["capabilities"].get("weekly_capacity").is_none());
+        assert!(legacy["quota_accounts"][0]["weekly_capacity_multiplier"].is_null());
         assert_eq!(value["catalog"]["discovery"]["prices_status"], "bundled");
         value["catalog"]["discovery"]["unexpected"] = serde_json::json!("private-body-marker");
         let account = &mut value["quota_accounts"][0];
@@ -436,6 +449,8 @@ mod tests {
         account["quota_forecast"] = serde_json::json!([{"kind":"primary","window_minutes":480,"reset_at":20000,"observed_at":1050,"used_percent":50,"current":{"percent_per_hour":20,"limit_at":10050},"usual":{"percent_per_hour":5,"limit_at":null},"warning":{"rate_ratio":4,"limit_before_reset":true},"recent_seconds":1800,"historical_intervals":40,"historical_cycles":3,"secret":"private-body-marker"}]);
         let encoded =
             serde_json::to_value(serde_json::from_value::<ServerReport>(value).unwrap()).unwrap();
+        assert_eq!(encoded["capabilities"]["weekly_capacity"], 1);
+        assert!(encoded["quota_accounts"][0]["weekly_capacity_multiplier"].is_null());
         let account = &encoded["quota_accounts"][0];
         assert_eq!(account["routing"]["best"], true);
         assert_eq!(

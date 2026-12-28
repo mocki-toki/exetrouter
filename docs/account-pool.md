@@ -85,7 +85,7 @@ A bounded runtime worker refreshes live usage and reset inventory independently 
 
 The built-in Plus-equivalent multipliers are 1 for Plus ($20), 10 for Pro
 100, 20 for Pro 200, and 50 for Pro 500, based on the September tier rollout
-and [October 29 Work and Codex allowance update](https://x.com/thsottiaux/status/2115850175868727621).
+and the October 29, 2026 Work and Codex allowance update.
 The monthly price identifies the configured tier; it is not the multiplier.
 Override a plan in the existing server configuration
 or standalone `exr` connection configuration and restart the corresponding API:

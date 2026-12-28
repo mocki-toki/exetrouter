@@ -1,6 +1,6 @@
 //! Automatic account economics using weekly capacity for cross-account pacing.
-use crate::{Result, quota::Summary, reset::Credits};
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::{quota::Summary, reset::Credits, Result};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
