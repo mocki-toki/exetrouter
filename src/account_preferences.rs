@@ -260,19 +260,27 @@ mod tests {
             params![user, other],
         )
         .unwrap();
+        let capacity = serde_json::from_str::<crate::weekly_capacity::Policy>(
+            r#"{"plans":{"200":{"multiplier":30}}}"#,
+        )
+        .unwrap()
+        .resolve()
+        .unwrap();
         let snapshot = |conn: &Connection| {
-            let mut value = serde_json::json!({"quota_accounts":[{"id":1},{"id":2}]});
-            annotate_at(conn, &Default::default(), &[1; 32], user, &mut value, now).unwrap();
-            let mut other_value = serde_json::json!({"quota_accounts":[{"id":1},{"id":2}]});
-            annotate_at(
-                conn,
-                &Default::default(),
-                &[1; 32],
-                other,
-                &mut other_value,
-                now,
+            let mut value = serde_json::to_value(
+                crate::doctor::snapshot(
+                    conn,
+                    &capacity,
+                    true,
+                    crate::server::local_limits(user),
+                    now,
+                )
+                .unwrap(),
             )
             .unwrap();
+            let mut other_value = value.clone();
+            annotate_at(conn, &capacity, &[1; 32], user, &mut value, now).unwrap();
+            annotate_at(conn, &capacity, &[1; 32], other, &mut other_value, now).unwrap();
             for i in 0..2 {
                 assert_ne!(
                     value["quota_accounts"][i]["observation_key"],
@@ -291,12 +299,22 @@ mod tests {
             value
         };
         let value = snapshot(&conn);
+        assert_eq!(
+            value["quota_accounts"][1]["weekly_capacity_multiplier"],
+            30.0
+        );
+        assert_eq!(
+            crate::routing::decision(&conn, &capacity, 2, now)
+                .unwrap()
+                .pacing_weight,
+            Some(600.0)
+        );
         assert_eq!(value["quota_accounts"][0]["routing"]["best"], false);
         assert_eq!(value["quota_accounts"][1]["routing"]["best"], true);
         let share = value["quota_accounts"][1]["routing"]["target_share_percent"]
             .as_f64()
             .unwrap();
-        assert!((share - 80.0).abs() < 0.01);
+        assert!((share - 600.0 / 7.0).abs() < 0.01);
         set_policy(&mut conn, 2, Some(false), None, None).unwrap();
         let value = snapshot(&conn);
         assert_eq!(value["quota_accounts"][0]["routing"]["best"], true);

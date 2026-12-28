@@ -48,6 +48,8 @@ pub struct ServeConfig {
     pub listen: SocketAddr,
     pub socket: PathBuf,
     pub upstream: Option<Arc<crate::upstream::Upstream>>,
+    /// Diagnostics still need the configured plan table when OAuth is unavailable.
+    pub weekly_capacity: Arc<crate::weekly_capacity::Table>,
     pub generations_per_user: usize,
     pub websockets_per_user: usize,
     pub websockets_global: usize,
@@ -224,7 +226,7 @@ pub async fn serve_on(
             .upstream
             .as_ref()
             .map(|upstream| upstream.weekly_capacity.clone())
-            .unwrap_or_default(),
+            .unwrap_or(config.weekly_capacity),
         db,
         key: key.into(),
         gateway_uid: config.gateway_uid,

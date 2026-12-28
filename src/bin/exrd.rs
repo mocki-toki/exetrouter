@@ -444,6 +444,7 @@ async fn run() -> Result<()> {
             args.oauth_issuer,
             args.allow_mock_upstream,
         )?;
+        let weekly_capacity = Arc::new(saved.weekly_capacity.resolve()?);
         let configured = if args.oauth_key.exists() {
             let oauth_key = read_oauth_key(&args.oauth_key)?;
             if oauth_key.as_slice() == key {
@@ -455,7 +456,7 @@ async fn run() -> Result<()> {
                 db.clone(),
                 oauth_key,
                 config,
-                Arc::new(saved.weekly_capacity.resolve()?),
+                weekly_capacity.clone(),
             )?))
         } else {
             let count = db
@@ -481,6 +482,7 @@ async fn run() -> Result<()> {
                 listen,
                 socket: args.control_socket,
                 upstream: configured,
+                weekly_capacity,
                 generations_per_user: usize::from(generations_per_user),
                 websockets_per_user,
                 websockets_global,

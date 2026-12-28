@@ -867,6 +867,7 @@ impl Api {
             listen,
             socket: dir.path().join("control.sock"),
             upstream: Some(upstream),
+            weekly_capacity: Default::default(),
             generations_per_user: 8,
             websockets_per_user: 8,
             websockets_global: crate::server::DEFAULT_WEBSOCKETS_GLOBAL,
