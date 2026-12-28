@@ -97,15 +97,24 @@ pub fn set_policy_rules(
 }
 pub fn annotate(
     conn: &Connection,
+    capacity: &crate::weekly_capacity::Table,
     key: &[u8],
     user: i64,
     value: &mut serde_json::Value,
 ) -> Result<()> {
-    annotate_at(conn, key, user, value, chrono::Utc::now().timestamp())
+    annotate_at(
+        conn,
+        capacity,
+        key,
+        user,
+        value,
+        chrono::Utc::now().timestamp(),
+    )
 }
 
 fn annotate_at(
     conn: &Connection,
+    capacity: &crate::weekly_capacity::Table,
     key: &[u8],
     user: i64,
     value: &mut serde_json::Value,
@@ -143,7 +152,7 @@ fn annotate_at(
                         crate::quota_forecast::snapshot(conn, id, &displayed.windows, now)?
                     })?;
                 row["preference"] = serde_json::to_value(&preference)?;
-                let routing = crate::routing::decision(conn, id, now)?;
+                let routing = crate::routing::decision(conn, capacity, id, now)?;
                 let reached = routing.reached(&quota);
                 let available = codex && preference.enabled && !reached && quota.cooldown_until.is_none()
                     && conn.query_row("SELECT a.state='active' AND a.expires_at>?2+60 AND a.catalog_updated_at IS NOT NULL AND a.catalog_updated_at<=?2 AND a.catalog_updated_at>?2-?3 AND EXISTS(SELECT 1 FROM oauth_models m WHERE m.account_id=a.id) AND NOT EXISTS(SELECT 1 FROM oauth_health h WHERE h.account_id=a.id AND h.generation=a.generation AND h.retry_at>?2) FROM oauth_accounts a WHERE a.id=?1",params![id,now,crate::catalog::CACHE_TTL_SECONDS],|r|r.get::<_,bool>(0))?;
@@ -216,17 +225,17 @@ mod tests {
         conn.execute("INSERT INTO oauth_quota_windows(account_id,kind,used_percent,window_minutes,reset_at,observed_at,request_order) VALUES(1,'primary',22,480,?1,?2,0)",params![now+28800,now]).unwrap();
         let quota = crate::quota::summary(&conn, 1, now).unwrap();
         let mut value = serde_json::json!({"quota_accounts":[{"id":1,"quota":quota,"quota_history":{"points":[]}}]});
-        annotate_at(&conn, &[1; 32], user, &mut value, now).unwrap();
+        annotate_at(&conn, &Default::default(), &[1; 32], user, &mut value, now).unwrap();
         assert_eq!(value["capabilities"]["historical_quota_forecast"], 1);
         assert_eq!(
             value["quota_accounts"][0]["quota_forecast"][0]["current"]["percent_per_hour"],
             12.0
         );
         value["quota_accounts"][0]["quota"]["windows"][0]["reset_at"] = (now + 604800).into();
-        annotate_at(&conn, &[1; 32], user, &mut value, now).unwrap();
+        annotate_at(&conn, &Default::default(), &[1; 32], user, &mut value, now).unwrap();
         assert!(value["quota_accounts"][0]["quota_forecast"][0]["current"].is_null());
         value["quota_accounts"][0]["refresh_error"] = "Unavailable".into();
-        annotate_at(&conn, &[1; 32], user, &mut value, now).unwrap();
+        annotate_at(&conn, &Default::default(), &[1; 32], user, &mut value, now).unwrap();
         assert_eq!(
             value["quota_accounts"][0]["quota_forecast"],
             serde_json::json!([])
@@ -253,9 +262,17 @@ mod tests {
         .unwrap();
         let snapshot = |conn: &Connection| {
             let mut value = serde_json::json!({"quota_accounts":[{"id":1},{"id":2}]});
-            annotate_at(conn, &[1; 32], user, &mut value, now).unwrap();
+            annotate_at(conn, &Default::default(), &[1; 32], user, &mut value, now).unwrap();
             let mut other_value = serde_json::json!({"quota_accounts":[{"id":1},{"id":2}]});
-            annotate_at(conn, &[1; 32], other, &mut other_value, now).unwrap();
+            annotate_at(
+                conn,
+                &Default::default(),
+                &[1; 32],
+                other,
+                &mut other_value,
+                now,
+            )
+            .unwrap();
             for i in 0..2 {
                 assert_ne!(
                     value["quota_accounts"][i]["observation_key"],

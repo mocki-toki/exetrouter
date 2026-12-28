@@ -660,9 +660,21 @@ async fn opt_in_account_observations_match_user_scoped_diagnostics_on_http_reuse
         .db
         .call(|conn| {
             let mut report = json!({"quota_accounts":[{"id":1},{"id":2}]});
-            exetrouter::account_preferences::annotate(conn, &[1; 32], 1, &mut report)?;
+            exetrouter::account_preferences::annotate(
+                conn,
+                &Default::default(),
+                &[1; 32],
+                1,
+                &mut report,
+            )?;
             let mut foreign = json!({"quota_accounts":[{"id":1},{"id":2}]});
-            exetrouter::account_preferences::annotate(conn, &[1; 32], 2, &mut foreign)?;
+            exetrouter::account_preferences::annotate(
+                conn,
+                &Default::default(),
+                &[1; 32],
+                2,
+                &mut foreign,
+            )?;
             for i in 0..2 {
                 assert_ne!(
                     report["quota_accounts"][i]["observation_key"],

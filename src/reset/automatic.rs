@@ -1034,6 +1034,7 @@ mod tests {
             .call(|conn| {
                 crate::doctor::snapshot(
                     conn,
+                    &Default::default(),
                     true,
                     crate::server::local_limits(1),
                     Utc::now().timestamp(),

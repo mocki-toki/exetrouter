@@ -240,7 +240,6 @@ impl Local {
         let db = Database::open(db_path).await?;
         let user = db.call(|conn| owner(conn, true)).await?;
         let issuer = config.issuer.clone();
-        let upstream = Arc::new(Upstream::new(db.clone(), oauth_key, config)?);
         let requested_address = address;
         let (address, capacity) = if let Some(metadata) = running {
             let address: SocketAddr = metadata["address"]
@@ -265,7 +264,12 @@ impl Local {
         } else {
             (address, capacity)
         };
-        db.configure_weekly_capacity(capacity.clone()).await?;
+        let upstream = Arc::new(Upstream::with_weekly_capacity(
+            db.clone(),
+            oauth_key,
+            config,
+            Arc::new(capacity.resolve()?),
+        )?);
         let (address, shutdown, task, status) = if serve && !attached {
             let runtime = server::local_api(
                 db.clone(),
@@ -337,6 +341,7 @@ impl Local {
                 let live = matches!(request, ControlRequest::Limits);
                 let user = self.user;
                 let guard = self.guard.clone();
+                let capacity = self.upstream.weekly_capacity.clone();
                 let limits = self
                     .status
                     .as_ref()
@@ -345,8 +350,8 @@ impl Local {
                     .db
                     .call(move |conn| {
                         let now = chrono::Utc::now().timestamp();
-                        let mut report = crate::doctor::snapshot(conn, true, limits, now)?;
-                        crate::model_guard::annotate(conn, &guard, &mut report.quota_accounts, now)?;
+                        let mut report = crate::doctor::snapshot(conn, &capacity, true, limits, now)?;
+                        crate::model_guard::annotate(conn, &capacity, &guard, &mut report.quota_accounts, now)?;
                         Ok(report)
                     })
                     .await?;
@@ -355,9 +360,10 @@ impl Local {
                     .await;
                 let mut value = serde_json::to_value(report)?;
                 let key = self.key.clone();
+                let capacity = self.upstream.weekly_capacity.clone();
                 self.db
                     .call(move |conn| {
-                        crate::account_preferences::annotate(conn, &key, user, &mut value)?;
+                        crate::account_preferences::annotate(conn, &capacity, &key, user, &mut value)?;
                         Ok(value)
                     })
                     .await
@@ -458,6 +464,14 @@ impl Drop for Local {
 mod tests {
     use super::mock;
     use super::*;
+
+    async fn probe_capacity_usd(local: &Local) -> Result<f64> {
+        let capacity = local.upstream.weekly_capacity.clone();
+        local
+            .db
+            .call(move |conn| capacity.probe_capacity_usd(conn, 42))
+            .await
+    }
     #[tokio::test]
     async fn attached_dashboard_tracks_catalog_publishes_without_a_second_worker() {
         let root = tempfile::tempdir().unwrap();
@@ -486,26 +500,12 @@ mod tests {
             .await
             .unwrap();
         assert!(reader.attached);
-        assert_eq!(
-            reader
-                .db
-                .call(|conn| crate::weekly_capacity::probe_capacity_usd(conn, 42))
-                .await
-                .unwrap(),
-            125.0
-        );
+        assert_eq!(probe_capacity_usd(&reader).await.unwrap(), 125.0);
         let passive = Local::open_with(root.path(), address, false, config.clone())
             .await
             .unwrap();
         assert!(passive.status.is_none() && !passive.attached);
-        assert_eq!(
-            passive
-                .db
-                .call(|conn| crate::weekly_capacity::probe_capacity_usd(conn, 42))
-                .await
-                .unwrap(),
-            125.0
-        );
+        assert_eq!(probe_capacity_usd(&passive).await.unwrap(), 125.0);
         let before = reader.request(ControlRequest::Doctor).await.unwrap();
         let count = before["catalog"]["discovery"]["platform_contracts"]
             .as_u64()
@@ -538,14 +538,7 @@ mod tests {
         let offline = Local::open_with(root.path(), address, false, config)
             .await
             .unwrap();
-        assert_eq!(
-            offline
-                .db
-                .call(|conn| crate::weekly_capacity::probe_capacity_usd(conn, 42))
-                .await
-                .unwrap(),
-            100.0
-        );
+        assert_eq!(probe_capacity_usd(&offline).await.unwrap(), 100.0);
     }
 
     #[tokio::test]

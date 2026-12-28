@@ -363,6 +363,7 @@ impl Deref for Selection {
 
 pub struct Upstream {
     pub(crate) db: Database,
+    pub(crate) weekly_capacity: Arc<crate::weekly_capacity::Table>,
     pub(crate) vault: Vault,
     pub(crate) config: Config,
     pub(crate) client: Client,
@@ -377,8 +378,18 @@ pub struct Upstream {
 
 impl Upstream {
     pub fn new(db: Database, key: [u8; 32], config: Config) -> Result<Self> {
+        Self::with_weekly_capacity(db, key, config, Arc::default())
+    }
+
+    pub fn with_weekly_capacity(
+        db: Database,
+        key: [u8; 32],
+        config: Config,
+        weekly_capacity: Arc<crate::weekly_capacity::Table>,
+    ) -> Result<Self> {
         Ok(Self {
             db,
+            weekly_capacity,
             vault: Vault::new(key),
             config,
             client: http_client()?,
@@ -630,6 +641,7 @@ impl Upstream {
         let selected_model = model.to_owned();
         let model = selected_model.clone();
         let excluded = excluded.to_vec();
+        let capacity = self.weekly_capacity.clone();
         let (mut candidates, earliest) = self.db.call(move |conn| {
             let now = Utc::now().timestamp();
             let mut stmt=conn.prepare(&format!("SELECT a.id,a.cooldown_until,a.expires_at FROM oauth_accounts a JOIN oauth_models m ON m.account_id=a.id WHERE a.state='active' AND m.model=?1 AND {} ORDER BY a.id", crate::catalog::ROUTABLE_SQL))?;
@@ -647,7 +659,7 @@ impl Upstream {
                 if let Some(wait)=wait { earliest=Some(earliest.map_or(wait,|old:(i64,bool)|if wait.0<old.0 {wait} else {old}));continue; }
                 if expires<=now+60 || excluded.contains(&id) { continue; }
                 let summary=crate::quota::summary(conn,id,now)?;
-                let routing=crate::routing::decision(conn,id,now)?;
+                let routing=crate::routing::decision(conn,&capacity,id,now)?;
                 let quota=if summary.status=="observed" { summary.windows.iter().map(|window|window.used_percent).reduce(f64::max) } else { None };
                 let candidate = crate::pool::Candidate { id, quota, routing };
                 if !summary.included_exhausted(now) {
@@ -740,13 +752,14 @@ impl Upstream {
         if id < 0 {
             return Ok(false);
         }
+        let capacity = self.weekly_capacity.clone();
         self.db
             .call(move |conn| {
                 if !crate::account_preferences::effective(conn, id)?.enabled {
                     return Ok(false);
                 }
                 let now = Utc::now().timestamp();
-                Ok(crate::routing::decision(conn, id, now)?
+                Ok(crate::routing::decision(conn, &capacity, id, now)?
                     .reached(&crate::quota::summary(conn, id, now)?))
             })
             .await
@@ -828,11 +841,12 @@ impl Upstream {
                 // Avoid leaving credit-backed capacity for another exhausted subscription.
                 let better = if !exhausted && !threshold {
                     let alternative = alternate.info.id;
+                    let capacity = self.weekly_capacity.clone();
                     self.db
                         .call(move |conn| {
                             let now = Utc::now().timestamp();
-                            Ok(crate::routing::decision(conn, alternative, now)?
-                                .compare(&crate::routing::decision(conn, id, now)?)
+                            Ok(crate::routing::decision(conn, &capacity, alternative, now)?
+                                .compare(&crate::routing::decision(conn, &capacity, id, now)?)
                                 .is_lt())
                         })
                         .await
@@ -870,15 +884,16 @@ impl Upstream {
             return Ok(false);
         }
         let requested = model.to_owned();
+        let capacity = self.weekly_capacity.clone();
         let ids=self.db.call(move |conn|{
             let now=Utc::now().timestamp();
-            let current=crate::routing::decision(conn,owner,now)?;
+            let current=crate::routing::decision(conn,&capacity,owner,now)?;
             let mut stmt=conn.prepare("SELECT a.id FROM oauth_accounts a JOIN oauth_models m ON m.account_id=a.id WHERE a.id<>?1 AND a.state='active' AND m.model=?2 AND a.expires_at>?3+60 AND (a.cooldown_until IS NULL OR a.cooldown_until<=?3)")?;
             let ids=stmt.query_map(params![owner,requested,now],|r|r.get::<_,i64>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
             let mut urgent=Vec::new();
             for id in ids {
                 if !crate::account_preferences::effective(conn,id)?.enabled || crate::health::paused(conn,id,now)?.is_some() {continue;}
-                let candidate=crate::routing::decision(conn,id,now)?;
+                let candidate=crate::routing::decision(conn,&capacity,id,now)?;
                 let quota=crate::quota::summary(conn,id,now)?;
                 if candidate.compare(&current).is_lt() && !candidate.reached(&quota) && quota.status=="observed" {urgent.push((candidate,id));}
             }

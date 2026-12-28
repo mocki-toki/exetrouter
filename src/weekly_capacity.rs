@@ -1,5 +1,5 @@
 use crate::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -27,6 +27,17 @@ pub struct Plan {
 struct Allowance {
     multiplier: f64,
     api_equivalent_usd_per_week: f64,
+}
+
+/// Resolved allowances shared by the runtime; SQLite only stores account plans.
+pub struct Table(BTreeMap<u32, Allowance>);
+
+impl Default for Table {
+    fn default() -> Self {
+        Policy::default()
+            .resolve()
+            .expect("built-in plan table is valid")
+    }
 }
 
 impl Policy {
@@ -69,28 +80,15 @@ impl Policy {
         })
     }
 
-    pub(crate) fn install(&self, conn: &mut Connection) -> Result<()> {
+    pub fn resolve(&self) -> Result<Table> {
         self.validate()?;
-        let tx = conn.transaction()?;
-        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS exr_weekly_capacity (price INTEGER PRIMARY KEY, multiplier REAL NOT NULL, api_value REAL NOT NULL); DELETE FROM temp.exr_weekly_capacity;")?;
-        let prices: std::collections::BTreeSet<_> = DEFAULT_MULTIPLIERS
+        let plans = DEFAULT_MULTIPLIERS
             .iter()
             .map(|&(price, _)| price)
             .chain(self.plans.keys().copied())
+            .filter_map(|price| self.allowance(price).map(|plan| (price, plan)))
             .collect();
-        for price in prices {
-            let allowance = self.allowance(price).expect("configured plan resolves");
-            tx.execute(
-                "INSERT INTO temp.exr_weekly_capacity VALUES (?1,?2,?3)",
-                params![
-                    price,
-                    allowance.multiplier,
-                    allowance.api_equivalent_usd_per_week
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        Ok(Table(plans))
     }
 }
 
@@ -105,49 +103,22 @@ fn price(conn: &Connection, account: i64) -> Result<Option<u32>> {
         .flatten())
 }
 
-fn allowance(conn: &Connection, price: u32) -> Result<Option<Allowance>> {
-    // Raw connections used by offline diagnostics have no runtime overrides.
-    let configured: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE name='exr_weekly_capacity')",
-        [],
-        |r| r.get(0),
-    )?;
-    if configured {
-        return Ok(conn
-            .query_row(
-                "SELECT multiplier,api_value FROM temp.exr_weekly_capacity WHERE price=?1",
-                [price],
-                |r| {
-                    Ok(Allowance {
-                        multiplier: r.get(0)?,
-                        api_equivalent_usd_per_week: r.get(1)?,
-                    })
-                },
-            )
-            .optional()?);
+impl Table {
+    fn account(&self, conn: &Connection, account: i64) -> Result<Option<&Allowance>> {
+        Ok(price(conn, account)?.and_then(|price| self.0.get(&price)))
     }
-    Ok(Policy::default().allowance(price))
-}
 
-pub(crate) fn multiplier(conn: &Connection, account: i64) -> Result<Option<f64>> {
-    match price(conn, account)? {
-        Some(price) => Ok(allowance(conn, price)?.map(|plan| plan.multiplier)),
-        None => Ok(None),
+    pub(crate) fn multiplier(&self, conn: &Connection, account: i64) -> Result<Option<f64>> {
+        Ok(self.account(conn, account)?.map(|plan| plan.multiplier))
     }
-}
 
-pub(crate) fn probe_capacity_usd(conn: &Connection, account: i64) -> Result<f64> {
-    if let Some(price) = price(conn, account)? {
-        if let Some(plan) = allowance(conn, price)? {
-            return Ok(plan.api_equivalent_usd_per_week);
-        }
+    pub(crate) fn probe_capacity_usd(&self, conn: &Connection, account: i64) -> Result<f64> {
+        // Keep the conservative Plus probe budget for accounts of unknown capacity.
+        Ok(self
+            .account(conn, account)?
+            .unwrap_or(&self.0[&PLUS_PRICE])
+            .api_equivalent_usd_per_week)
     }
-    // Keep the conservative Plus probe budget for accounts of unknown capacity.
-    Ok(
-        allowance(conn, PLUS_PRICE)?.map_or(DEFAULT_PLUS_API_VALUE, |plan| {
-            plan.api_equivalent_usd_per_week
-        }),
-    )
 }
 
 #[cfg(test)]
@@ -156,41 +127,43 @@ mod tests {
 
     #[test]
     fn plans_derive_api_value_and_can_override_it_without_changing_quota_weight() -> Result<()> {
-        let mut conn = Connection::open_in_memory()?;
+        let conn = Connection::open_in_memory()?;
         crate::store::init(&conn)?;
         conn.execute("INSERT INTO oauth_accounts(id,account_id,state,encrypted_credentials,expires_at,created_at) VALUES(1,'synthetic','active',X'00',0,0)", [])?;
         conn.execute(
             "INSERT INTO account_subscriptions(account_id,billing_day,plan_usd) VALUES(1,1,200)",
             [],
         )?;
+        let defaults = Table::default();
         for (price, expected) in [(20, 1.0), (100, 10.0), (200, 20.0), (500, 50.0)] {
             conn.execute(
                 "UPDATE account_subscriptions SET plan_usd=?1 WHERE account_id=1",
                 [price],
             )?;
-            assert_eq!(multiplier(&conn, 1)?, Some(expected));
-            assert_eq!(probe_capacity_usd(&conn, 1)?, 100.0 * expected);
+            assert_eq!(defaults.multiplier(&conn, 1)?, Some(expected));
+            assert_eq!(defaults.probe_capacity_usd(&conn, 1)?, 100.0 * expected);
         }
         let mut policy: Policy = serde_json::from_str(
             r#"{"plans":{"20":{"multiplier":1,"api_equivalent_usd_per_week":80},"200":{"multiplier":20,"api_equivalent_usd_per_week":1500}}}"#,
         )?;
-        policy.install(&mut conn)?;
-        assert_eq!(probe_capacity_usd(&conn, 1)?, 4000.0);
+        let table = policy.resolve()?;
+        assert_eq!(table.probe_capacity_usd(&conn, 1)?, 4000.0);
         conn.execute(
             "UPDATE account_subscriptions SET plan_usd=200 WHERE account_id=1",
             [],
         )?;
-        assert_eq!(multiplier(&conn, 1)?, Some(20.0));
-        assert_eq!(probe_capacity_usd(&conn, 1)?, 1500.0);
-        assert_eq!(multiplier(&conn, 2)?, None);
-        assert_eq!(probe_capacity_usd(&conn, 2)?, 80.0);
+        assert_eq!(table.multiplier(&conn, 1)?, Some(20.0));
+        assert_eq!(table.probe_capacity_usd(&conn, 1)?, 1500.0);
+        assert_eq!(defaults.probe_capacity_usd(&conn, 1)?, 2000.0);
+        assert_eq!(table.multiplier(&conn, 2)?, None);
+        assert_eq!(table.probe_capacity_usd(&conn, 2)?, 80.0);
         policy
             .plans
             .get_mut(&200)
             .unwrap()
             .api_equivalent_usd_per_week = Some(0.0);
-        assert!(policy.install(&mut conn).is_err());
-        assert_eq!(probe_capacity_usd(&conn, 1)?, 1500.0);
+        assert!(policy.resolve().is_err());
+        assert_eq!(table.probe_capacity_usd(&conn, 1)?, 1500.0);
         Ok(())
     }
 }

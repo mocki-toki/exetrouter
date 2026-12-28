@@ -100,12 +100,6 @@ pub struct Database {
 }
 
 impl Database {
-    pub async fn configure_weekly_capacity(
-        &self,
-        policy: crate::weekly_capacity::Policy,
-    ) -> Result<()> {
-        self.call(move |conn| policy.install(conn)).await
-    }
     pub async fn open(path: PathBuf) -> Result<Self> {
         Self::start(move || Ok(Connection::open(path)?)).await
     }

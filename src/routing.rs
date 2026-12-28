@@ -153,7 +153,12 @@ pub(crate) fn metadata(
         _ => Ok((None, None)),
     }
 }
-pub(crate) fn decision(conn: &Connection, account: i64, now: i64) -> Result<Decision> {
+pub(crate) fn decision(
+    conn: &Connection,
+    capacity: &crate::weekly_capacity::Table,
+    account: i64,
+    now: i64,
+) -> Result<Decision> {
     let (short, credits) = metadata(conn, account, now)?;
     let mut decision = decide(
         &crate::quota::summary(conn, account, now)?,
@@ -162,8 +167,9 @@ pub(crate) fn decision(conn: &Connection, account: i64, now: i64) -> Result<Deci
         now,
     );
     if let Some(weight) = decision.pacing_weight {
-        decision.pacing_weight =
-            crate::weekly_capacity::multiplier(conn, account)?.map(|capacity| weight * capacity);
+        decision.pacing_weight = capacity
+            .multiplier(conn, account)?
+            .map(|capacity| weight * capacity);
     }
     Ok(decision)
 }

@@ -197,6 +197,7 @@ pub struct PoolReport {
 
 pub(crate) fn snapshot(
     conn: &Connection,
+    capacity: &crate::weekly_capacity::Table,
     configured: bool,
     limits: LimitsReport,
     now: i64,
@@ -306,7 +307,7 @@ pub(crate) fn snapshot(
             image_pause: crate::upstream::native::paused(conn, id, crate::upstream::native::Feature::Images, now)?
                 .map(|(retry_at, quota)| ImagePause {retry_at, kind: if quota {"quota"} else {"backoff"}.into()}),
             subscription: crate::subscription::snapshot(conn, id)?,
-            weekly_capacity_multiplier: crate::weekly_capacity::multiplier(conn, id)?,
+            weekly_capacity_multiplier: capacity.multiplier(conn, id)?,
             platform: crate::platform::snapshot(conn, id)?,
             observation_key: None,
             id,
@@ -401,6 +402,7 @@ mod tests {
     fn report(conn: &Connection, now: i64) -> ServerReport {
         snapshot(
             conn,
+            &Default::default(),
             true,
             LimitsReport {
                 generations: LimitSnapshot {

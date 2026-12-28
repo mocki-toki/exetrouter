@@ -433,7 +433,6 @@ async fn run() -> Result<()> {
             }
         };
         let db = Database::open(args.db).await?;
-        db.configure_weekly_capacity(saved.weekly_capacity).await?;
         if let Some(resources) = resource_policy {
             db.call(move |conn| resources.set(conn)).await?;
         } else if let Some(enabled) = platform_codex_fallback {
@@ -452,7 +451,12 @@ async fn run() -> Result<()> {
                     "OAuth encryption key must differ from the client-token HMAC key".into(),
                 );
             }
-            Some(Arc::new(Upstream::new(db.clone(), oauth_key, config)?))
+            Some(Arc::new(Upstream::with_weekly_capacity(
+                db.clone(),
+                oauth_key,
+                config,
+                Arc::new(saved.weekly_capacity.resolve()?),
+            )?))
         } else {
             let count = db
                 .call(|conn| {
