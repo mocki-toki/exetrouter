@@ -2,9 +2,9 @@
 class Exr < Formula
   desc "Standalone and SSH client for ExetRouter"
   homepage "https://github.com/mocki-toki/exetrouter"
-  url "https://github.com/mocki-toki/exetrouter/releases/download/v0.17.0/exetrouter-aarch64-apple-darwin.tar.gz"
-  version "0.17.0"
-  sha256 "92433271e4863144d1c807cdc10dca366f076e0673151989d821c2a6d2e43105"
+  url "https://github.com/mocki-toki/exetrouter/releases/download/v0.18.0/exetrouter-aarch64-apple-darwin.tar.gz"
+  version "0.18.0"
+  sha256 "90ec2fcf66515cdce00ee4f81fa417180e770bf41d165f5dcc6966714a5e4c9d"
   license "MIT"
 
   depends_on arch: :arm64
