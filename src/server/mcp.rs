@@ -770,7 +770,8 @@ async fn call(
     let (mut send, receive) = oneshot::channel();
     let jobs = state.jobs.clone();
     let task_permit = permit.clone();
-    jobs.spawn(async move {
+    use crate::traffic::ACTIVE;
+    jobs.spawn(ACTIVE.scope(ACTIVE.with(Clone::clone),async move {
         let _task_permit=task_permit;
         let _active=active;
         let response=tokio::select! {
@@ -792,7 +793,7 @@ async fn call(
             tool_error(id,modern,message)
         };
         let _=send.send(response);
-    });
+    }));
     event_stream(receive, permit)
 }
 

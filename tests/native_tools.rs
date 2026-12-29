@@ -1115,6 +1115,16 @@ async fn native_images_forward_exactly_without_catalog_or_host_model_and_account
         .contains("raw-"));
     assert!(fixture.mock.catalog_requests.lock().unwrap().is_empty());
     assert!(fixture.mock.requests.lock().unwrap().is_empty());
+    let report = fixture
+        .db
+        .call(|conn| exetrouter::traffic::report(conn, None, "24h", "transport"))
+        .await
+        .unwrap();
+    let row = &report["rows"][0];
+    assert_eq!(row["group"], "http → http");
+    assert_eq!(row["client_in"], image().to_string().len());
+    assert_eq!(row["http_encoded"], row["client_in"]);
+    assert!(row["efficiency"]["client_bytes_per_output_token"].is_null());
     assert_eq!(
         fixture.rows().await,
         vec![

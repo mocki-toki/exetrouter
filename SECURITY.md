@@ -1,5 +1,7 @@
 # Security and privacy
 
+Inference traffic accounting stores byte counts and fixed transport, application and recovery labels linked to usage rows. Session groups use a separate user-scoped keyed digest truncated to 64 bits or a random connection label. The application label is a caller-controlled hint, never a trusted identity. No raw session hint, user agent, body or credential is stored by this feature. `exr traffic` is restricted to the authenticated user; the local `exrd traffic` command requires database access and can report across users.
+
 ## Reporting a vulnerability
 
 Use [GitHub private vulnerability reporting](https://github.com/mocki-toki/exetrouter/security/advisories/new). Do not put tokens, private keys, user prompts or raw request/response captures in a public issue. If private reporting is unavailable, open an issue containing only a request for a private contact method.

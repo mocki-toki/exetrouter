@@ -41,6 +41,10 @@ pub enum ControlRequest {
     TokenRevoke {
         id: String,
     },
+    Traffic {
+        since: String,
+        by: String,
+    },
     Usage {
         period: String,
         by: Option<String>,
@@ -165,6 +169,9 @@ pub fn control(
         }
         ControlRequest::TokenRevoke { id } => {
             serde_json::json!({"revoked":revoke_token(conn,user_id,&id)?})
+        }
+        ControlRequest::Traffic { since, by } => {
+            crate::traffic::report(conn, Some(user_id), &since, &by)?
         }
         ControlRequest::Usage {
             period,

@@ -49,6 +49,8 @@ exr usage --period week --by token
 exr usage --period month --by model --json
 exr usage --period 90d --by model --json
 exr usage --period 7d --before 1731283200 --json # Earlier rolling interval
+exr traffic --since 24h --by transport
+exr traffic --since 7d --by session --json
 exr quota-history 1 --period 30d --json         # Recorded metadata only
 exr account disable 1 --yes  # Standalone only; reauthorize to enable again
 exr account reset 1          # Standalone only; show and confirm one credit
@@ -71,6 +73,8 @@ exr token revoke tok_... --yes
 ```
 
 `tokens` aliases `token`; both list tokens when no subcommand is given. `quota` aliases `limits`. Token expiration is 1–365 days, default 90. Creation and rotation require terminal stdin/stdout and reject `--json`; rotation revokes the old token immediately.
+
+`exr traffic` reports your own [inference traffic](server-cli.md#inference-traffic), including upstream retries and context replay. It requires a server with traffic accounting enabled by migration 025. Compare the measured and total attempt counts before comparing periods.
 
 The OpenCode Desktop and native TUI Usage tabs plot a [standard API USD equivalent](usage-pricing.md) beside tokens and requests. Each model is priced before aggregation, so Astra and Sol are not treated as equally expensive per token. Unknown and unpriced requests remain visible as incomplete estimates; this is not a ChatGPT subscription bill.
 

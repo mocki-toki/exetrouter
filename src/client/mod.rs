@@ -89,6 +89,13 @@ enum CommandLine {
     /// Show upstream subscription windows for each account.
     #[command(alias = "quota")]
     Limits,
+    /// Show your inference payload and upstream transport bytes.
+    Traffic {
+        #[arg(long,default_value="24h",value_parser=["1h","24h","7d","30d"])]
+        since: String,
+        #[arg(long,default_value="transport",value_parser=["user","token","account","model","session","transport","mode","reason","application","compression","status"])]
+        by: String,
+    },
     /// Show usage totals for calendar periods or rolling 24h/7d/30d/90d windows.
     Usage {
         #[arg(long, default_value = "day", value_parser = ["day", "24h", "week", "month", "7d", "30d", "90d"])]
@@ -449,6 +456,10 @@ async fn run_session(args: &Session, config_path: &std::path::Path) -> Result<()
         None
     };
     let request = match &args.command {
+        CommandLine::Traffic { since, by } => ControlRequest::Traffic {
+            since: since.clone(),
+            by: by.clone(),
+        },
         CommandLine::Usage { period, by, before } => {
             if before.is_some() || matches!(period.as_str(), "7d" | "30d" | "90d") {
                 if !matches!(period.as_str(), "24h" | "7d" | "30d" | "90d") {
@@ -875,6 +886,7 @@ fn request_kind(command: &CommandLine) -> String {
     match command {
         CommandLine::Models { .. } => "models",
         CommandLine::Usage { .. } => "usage",
+        CommandLine::Traffic { .. } => "traffic",
         CommandLine::QuotaHistory { .. } => "quota_history",
         CommandLine::Token { command } => match command.as_ref().expect("normalized token command")
         {
