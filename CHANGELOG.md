@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.0
+
+- Measure [inference traffic](https://github.com/mocki-toki/exetrouter/blob/v0.18.0/docs/server-cli.md#inference-traffic) with `exr traffic --since 24h --by transport` (#32). Use `--by reason` to investigate retries and context replay. Operators can run `exrd traffic --by user` locally across all users.
+- Use `--json` for compression, socket reuse and efficiency metrics. Compare measured attempts with total attempts: older requests and some interrupted requests lack measurements. The outbound estimate excludes handshakes, idle traffic and some protocol overhead.
+- **Database upgrade:** review the [schema 25 migration and rollback](https://github.com/mocki-toki/exetrouter/blob/v0.18.0/docs/server-cli.md#schema-25-and-rollback) before upgrading shared or standalone installations. Stop writers and verify a private backup first. The Docker updater requires a separate migration from schema 24.
+
 ## 0.17.0
 
 - Distribute new dialogs using [weekly capacity](https://github.com/mocki-toki/exetrouter/blob/v0.17.0/docs/account-pool.md#weekly-capacity), remaining quota and time to reset (#31). Default weights are 1× for Plus and 10×, 20× and 50× for Pro 100, 200 and 500. Existing dialogs keep their account affinity. Reset eligibility is unchanged.
