@@ -433,7 +433,9 @@ async fn handle(
     };
     let (mut send, receive) = tokio::sync::oneshot::channel();
     let jobs = state.jobs.clone();
-    jobs.spawn(async move {
+    use crate::traffic::ACTIVE;
+    ACTIVE.with(|m| m.start(&id.0, "full", "none", false));
+    jobs.spawn(ACTIVE.scope(ACTIVE.with(Clone::clone),async move {
         let _permit = _permit;
         let start = Instant::now();
         let mut counters = Counters::default();
@@ -458,7 +460,7 @@ async fn handle(
             Err(_) => error(StatusCode::BAD_GATEWAY, "upstream_interrupted", "native tool interrupted; do not retry blindly"),
         };
         let _ = send.send(response);
-    });
+    }));
     receive.await.unwrap_or_else(|_| {
         error(
             StatusCode::BAD_GATEWAY,

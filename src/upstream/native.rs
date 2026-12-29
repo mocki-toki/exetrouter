@@ -197,15 +197,19 @@ impl Upstream {
         headers: reqwest::header::HeaderMap,
     ) -> Result<reqwest::Response> {
         // path is selected by a router handler, never by the caller.
-        Ok(self
+        let request = self
             .inference_client
             .post(format!("{}/{path}", self.config.base_url))
             .headers(account_headers(account)?)
             .headers(headers)
             .header(reqwest::header::ACCEPT, "application/json")
             .json(body)
-            .send()
-            .await?)
+            .build()?;
+        crate::traffic::count(|c| {
+            c.upstream_out = crate::traffic::body_len(&request);
+            c.http_encoded = Some(c.upstream_out);
+        });
+        Ok(self.inference_client.execute(request).await?)
     }
 }
 

@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/022_platform_poll.sql"),
     include_str!("migrations/023_chatgpt_credits.sql"),
     include_str!("migrations/024_model_guard.sql"),
+    include_str!("migrations/025_traffic.sql"),
 ];
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 #[cfg(test)]
@@ -62,6 +63,7 @@ pub(crate) fn check_schema(conn: &Connection) -> Result<()> {
     .map_err(|_| {
         "incompatible model guard schema; verify the migration history before upgrading"
     })?;
+    conn.prepare("SELECT usage_id, application, session_group, mode, reason, retry, reused, compression, client_in, client_encoded, client_out, upstream_out, upstream_in, http_encoded, ws_tcp_out, ws_tcp_in FROM inference_traffic LIMIT 0")?;
     Ok(())
 }
 
@@ -100,6 +102,11 @@ pub struct Database {
 }
 
 impl Database {
+    pub(crate) fn enqueue_traffic(&self, job: impl FnOnce(&mut Connection) + Send + 'static) {
+        if self.sender.try_send(Box::new(job)).is_err() {
+            tracing::warn!(event = "traffic_queue_unavailable");
+        }
+    }
     pub async fn open(path: PathBuf) -> Result<Self> {
         Self::start(move || Ok(Connection::open(path)?)).await
     }
@@ -324,7 +331,7 @@ mod tests {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |row| row.get::<_, usize>(0))
                 .unwrap(),
-            24
+            SCHEMA_VERSION
         );
         assert!(authenticate(&conn, &[1; 32], &issued.secret)
             .unwrap()

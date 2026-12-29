@@ -29,6 +29,7 @@ pub mod server;
 pub mod server_config;
 pub mod store;
 pub mod subscription;
+pub mod traffic;
 pub mod update;
 pub mod upstream;
 mod usage;

@@ -9,7 +9,7 @@ use crate::{
 };
 use chrono::Utc;
 use codex_websocket::{
-    connect_async_with_config,
+    client_async_tls_with_config,
     tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig},
     MaybeTlsStream, WebSocketStream,
 };
@@ -201,12 +201,12 @@ pub(crate) fn websocket_error_kind(error: &codex_tungstenite::Error) -> &'static
 }
 
 pub struct UpstreamSocket {
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    socket: WebSocketStream<MaybeTlsStream<crate::traffic::Socket>>,
     pub(crate) compressed: bool,
 }
 
 impl Deref for UpstreamSocket {
-    type Target = WebSocketStream<MaybeTlsStream<TcpStream>>;
+    type Target = WebSocketStream<MaybeTlsStream<crate::traffic::Socket>>;
     fn deref(&self) -> &Self::Target {
         &self.socket
     }
@@ -1451,10 +1451,22 @@ impl Upstream {
             .call(|conn| crate::health::next(conn))
             .await
             .map_err(|_| SocketError::Storage)?;
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            connect_async_with_config(request, Some(config), false),
-        )
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let uri = request.uri();
+            let host = uri
+                .host()
+                .ok_or(codex_tungstenite::error::UrlError::NoHostName)?;
+            let port = uri
+                .port_u16()
+                .unwrap_or(if uri.scheme_str() == Some("wss") {
+                    443
+                } else {
+                    80
+                });
+            let tcp = TcpStream::connect((host.trim_matches(['[', ']']), port)).await?;
+            client_async_tls_with_config(request, crate::traffic::Socket(tcp), Some(config), None)
+                .await
+        })
         .await;
         let result = match result {
             Ok(result) => result,

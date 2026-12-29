@@ -4,6 +4,28 @@ See [Model guard](model-guard.md) for per-token verification, server mappings, o
 
 `exrd` hosts the model API. `exr` is its user-facing client and also has an independent standalone mode. Use `exrd --help` or subcommand `--help` for the installed version.
 
+## Inference traffic
+
+```sh
+exr traffic --since 24h --by transport
+exr traffic --since 7d --by reason --json
+exrd traffic --since 1h --by user --json
+```
+
+`exr` shows your attempts. The local operator command `exrd` reads all users directly from the database. Choose `1h`, `24h` (default), `7d` or `30d`. Group by `transport` (client → upstream), `mode`, `reason`, `compression`, `status`, `application`, `user`, `token`, `account`, `session` or `model`. Reports return at most 500 groups, largest estimated outbound first, and flag truncation. Session groups use the session, thread or cache header, falling back to the WebSocket connection or unknown. Applications are inferred from known user-agent prefixes.
+
+Directions are relative to the router. `client_in` and `client_encoded` count decoded and encoded HTTP bodies or WebSocket text. `client_out` counts HTTP body bytes consumed by the server transport and successful WebSocket text writes. `upstream_out` is serialized request payload offered for submission; `http_encoded` is the HTTP body after optional Zstandard encoding. A failed submission may have transmitted less. `upstream_in` counts HTTP body chunks or decoded WebSocket text. `ws_tcp_out` and `ws_tcp_in` count upstream socket writes and reads during active turns, including framing and TLS where enabled. They exclude handshakes and idle time. `deflate` indicates negotiation. Read-ahead can shift bytes between adjacent turns.
+
+`estimated_out` adds `client_out`, `http_encoded` and `ws_tcp_out` across measured attempts. Compare with host counters over the same window. HTTP headers, proxy compression, network overhead, idle traffic and other services can make totals differ. Do not treat this estimate as billed egress. JSON `efficiency` includes decimal MB per million known input tokens, client bytes per known output token, delta, replay and socket reuse fractions, and the ratio of upstream request payload to encoded HTTP plus WebSocket TCP bytes. Missing token observations can inflate per-token estimates. A missing or zero denominator yields null.
+
+`full` includes first turns and client-provided full histories, which cannot reliably be distinguished. `delta` uses an upstream previous response ID. `replay` covers expanded deltas and quota resubmissions. `retry_payload` and `failed_payload` are overlapping subsets of upstream payload. The original client upload is counted once. `reused` counts turns using an already used upstream socket; `sockets` counts socket attempts. Token totals include known usage on measured rows only.
+
+The report covers client inference usage rows, excluding background jobs. Compare `measured` with `attempts`: pre-upgrade rows, local refusals, active responses, abrupt shutdown and a full database queue can leave attempts unmeasured. Traffic snapshots are best effort and independent of billing and usage finalization. They are retained with the usage rows.
+
+### Schema 25 and rollback
+
+Stop writers, verify a private snapshot and rehearse on a copy before upgrading all writers together. Migration 025 adds `inference_traffic` without rewriting usage. Check `PRAGMA user_version`, `integrity_check`, `foreign_key_check` and usage totals before reopening. For rollback before new writes restore the snapshot with the matching binaries. After writes, stop writers, back up schema 25 and review offline: for a database with exactly this migration over schema 24, retain the additive table, set `PRAGMA user_version=24` in a transaction, verify integrity and foreign keys, then use the matching schema 24 binaries. Re-upgrade preserves snapshots. Follow earlier rollback steps separately.
+
 ## Configure paths once
 
 Save `/etc/exetrouter/config.json` (or `~/.config/exrd/config.json` for a user-owned installation):

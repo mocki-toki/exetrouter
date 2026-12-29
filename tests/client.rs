@@ -30,6 +30,7 @@ case "$request" in
   *'"action":"usage"'*'"by":"token"'*) printf '%s' '{"ok":true,"result":{"period":"day","timezone":"Europe/Moscow","rows":[{"name":"tok_test","display_name":"Laptop","requests":3,"input_tokens":10,"output_tokens":2}]}}' ;;
   *'"action":"usage"'*) printf '%s' '{"ok":true,"result":{"period":"day","timezone":"Europe/Moscow","rows":[]}}' ;;
   *'"action":"usage_range"'*) printf '%s' '{"ok":true,"result":{"period":"7d","timezone":"UTC","rows":[],"timeline":[]}}' ;;
+  *'"action":"traffic"'*) printf '%s' '{"ok":true,"result":{"since":"7d","by":"reason","rows":[],"truncated":false}}' ;;
   *'"action":"quota_history"'*) printf '%s' '{"ok":true,"result":{"from_utc":1699394400,"to_utc":1699999200,"interval_seconds":3600,"points":[]}}' ;;
   *'"action":"token_create"'*) printf '%s' '{"ok":true,"result":{"token":{"id":"tok_created"},"secret":"SYNTHETIC_TEST_SECRET"}}' ;;
   *'"action":"token_rotate"'*) printf '%s' '{"ok":true,"result":{"token":{"id":"tok_rotated"},"secret":"SYNTHETIC_ROTATED_SECRET"}}' ;;
@@ -131,6 +132,50 @@ fn model_capability_filters_match_all_and_combine_with_search_without_changing_i
     assert!(output.status.success());
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(result["data"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn operator_traffic_keeps_unmeasured_history_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("traffic.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    exetrouter::store::init(&conn).unwrap();
+    conn.execute_batch("DROP TABLE inference_traffic; PRAGMA user_version=24;
+        INSERT INTO users(id,name,created_at) VALUES(91,'fixture',1);
+        INSERT INTO access_tokens(id,user_id,name,digest,created_at,expires_at) VALUES('fixture',91,'fixture',randomblob(32),1,2);
+        INSERT INTO usage_events(at_utc,user_id,token_id,api_surface,model,status,request_id,client_transport)
+        VALUES(unixepoch(),91,'fixture','responses','fixture','completed','fixture','http_json');").unwrap();
+    exetrouter::store::init(&conn).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_exrd"))
+        .arg("--db")
+        .arg(path)
+        .args(["traffic", "--by", "user", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let row = &report["rows"][0];
+    assert_eq!(row["group"], "91");
+    assert_eq!(row["attempts"], 1);
+    assert_eq!(row["measured"], 0);
+    assert!(row["upstream_out"].is_null());
+}
+
+#[test]
+fn traffic_cli_uses_read_only_control_request() {
+    let client = Client::configured();
+    let output = client.run(&["traffic", "--since", "7d", "--by", "reason"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Inference traffic"));
+    let requests = fs::read_to_string(client.dir.path().join("requests.log")).unwrap();
+    let request: serde_json::Value = serde_json::from_str(&requests).unwrap();
+    assert_eq!(request["action"], "traffic");
+    assert_eq!(request["since"], "7d");
+    assert_eq!(request["by"], "reason");
 }
 
 #[test]

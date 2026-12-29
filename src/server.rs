@@ -88,6 +88,8 @@ struct AppState {
 
 #[derive(Clone)]
 struct Identity {
+    traffic_session: Option<String>,
+    application: &'static str,
     guard_hint: Option<String>,
     observe_account: bool,
     user_id: i64,
@@ -741,7 +743,39 @@ async fn authorize(
                 .get("x-exetrouter-session")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
+            let agent = request
+                .headers()
+                .get("user-agent")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            let application = match agent
+                .split(['/', ' '])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "codex_cli_rs" | "codex" => "codex",
+                "opencode" => "opencode",
+                "openai" => "openai-sdk",
+                _ => "other",
+            };
+            let traffic_session = guard_hint
+                .as_ref()
+                .or(thread_hint.as_ref())
+                .or(cache_hint.as_ref())
+                .map(|hint| {
+                    use hmac::{Hmac, Mac};
+                    let mut mac =
+                        Hmac::<sha2::Sha256>::new_from_slice(&state.key).expect("HMAC key");
+                    mac.update(b"exetrouter-traffic-v1\0");
+                    mac.update(&user_id.to_be_bytes());
+                    mac.update(hint.as_bytes());
+                    hex::encode(&mac.finalize().into_bytes()[..8])
+                });
             request.extensions_mut().insert(Identity {
+                traffic_session: traffic_session.clone(),
+                application,
                 guard_hint,
                 observe_account,
                 user_id,
@@ -754,11 +788,44 @@ async fn authorize(
                 replay_ticket,
                 replay_chat,
             });
+            if request.method() != axum::http::Method::POST {
+                return match encoding::prepare(&state, request).await {
+                    Ok(request) => next.run(request).await,
+                    Err(e) => e.into_response(),
+                };
+            }
+            use futures_util::StreamExt;
+            let meter = crate::traffic::Meter::new(state.db.clone(), application, traffic_session);
+            let input = meter.clone();
+            let request = request.map(|body| {
+                axum::body::Body::from_stream(body.into_data_stream().inspect(move |chunk| {
+                    if let Ok(b) = chunk {
+                        input.update(|c| c.client_encoded += b.len());
+                    }
+                }))
+            });
             let request = match encoding::prepare(&state, request).await {
                 Ok(request) => request,
                 Err(rejection) => return rejection.into_response(),
             };
-            next.run(request).await
+            let decoded = meter.clone();
+            let request = request.map(|body| {
+                axum::body::Body::from_stream(body.into_data_stream().inspect(move |chunk| {
+                    if let Ok(b) = chunk {
+                        decoded.update(|c| c.client_in += b.len());
+                    }
+                }))
+            });
+            let response = crate::traffic::ACTIVE
+                .scope(meter.clone(), next.run(request))
+                .await;
+            response.map(|body| {
+                axum::body::Body::from_stream(body.into_data_stream().inspect(move |chunk| {
+                    if let Ok(b) = chunk {
+                        meter.update(|c| c.client_out += b.len());
+                    }
+                }))
+            })
         }
         Ok(None) => error(
             StatusCode::UNAUTHORIZED,

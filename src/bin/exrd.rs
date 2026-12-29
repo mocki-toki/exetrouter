@@ -58,6 +58,13 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Report inference traffic across all users from the local database.
+    Traffic {
+        #[arg(long, default_value = "24h")]
+        since: String,
+        #[arg(long, default_value = "transport")]
+        by: String,
+    },
     /// Check for or install the latest published release; Docker uses the host launcher.
     Update {
         #[arg(long)]
@@ -306,6 +313,17 @@ async fn run() -> Result<()> {
                 *listen = value;
             }
         }
+    }
+    if let Command::Traffic { since, by } = &args.command {
+        let conn =
+            Connection::open_with_flags(&args.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let report = exetrouter::traffic::report(&conn, None, since, by)?;
+        if args.json {
+            println!("{report}");
+        } else {
+            print!("{}", exetrouter::traffic::render(&report));
+        }
+        return Ok(());
     }
     if matches!(&args.command, Command::Init) {
         if args.key.exists() {
@@ -682,7 +700,10 @@ async fn run() -> Result<()> {
     init(&conn)?;
     match args.command {
         Command::Update { .. } => unreachable!("updates run before opening server state"),
-        Command::Init | Command::Gateway { .. } | Command::Serve { .. } => unreachable!(),
+        Command::Traffic { .. }
+        | Command::Init
+        | Command::Gateway { .. }
+        | Command::Serve { .. } => unreachable!(),
         Command::Admin { command } => match command {
             AdminCommand::Backup { .. } => unreachable!(),
             AdminCommand::Oauth { .. } => unreachable!(),

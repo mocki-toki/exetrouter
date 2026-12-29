@@ -244,6 +244,7 @@ pub(super) fn response(kind: &str, v: &Value) -> String {
         "token_enabled" => format!("Token {}.\n",if v["enabled"]==true {"enabled"} else {"disabled"}),
         "rename" => "Token label saved.\n".into(),
         "usage" => usage(v),
+        "traffic" => crate::traffic::render(v),
         "quota_history" => {
             let rows=v["points"].as_array().into_iter().flatten().map(|p|vec![date(&p["hour"]),field(p,"kind"),percent(&p["used_percent"]),date(&p["observed_at"])]).collect::<Vec<_>>();
             let mut text=format!("Subscription history\n{} → {}\n\n{}",date(&v["from_utc"]),date(&v["to_utc"]),table(&["HOUR","WINDOW","USED","OBSERVED"],&rows));
