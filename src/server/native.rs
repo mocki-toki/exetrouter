@@ -538,7 +538,7 @@ async fn run(
     } else {
         65536
     };
-    let parsed = crate::oauth::read_json(response, limit).await;
+    let parsed = crate::traffic::inference_json(response, limit).await;
     // Preserve validated counters even if a subsequent health write, response
     // shape check or client cancellation prevents successful delivery.
     if let Ok(value) = &parsed {

@@ -20,7 +20,9 @@ Directions are relative to the router. `client_in` and `client_encoded` count de
 
 `full` includes first turns and client-provided full histories, which cannot reliably be distinguished. `delta` uses an upstream previous response ID. `replay` covers expanded deltas and quota resubmissions. `retry_payload` and `failed_payload` are overlapping subsets of upstream payload. The original client upload is counted once. `reused` counts turns using an already used upstream socket; `sockets` counts socket attempts. Token totals include known usage on measured rows only.
 
-The report covers client inference usage rows, excluding background jobs. Compare `measured` with `attempts`: pre-upgrade rows, local refusals, active responses, abrupt shutdown and a full database queue can leave attempts unmeasured. Traffic snapshots are best effort and independent of billing and usage finalization. They are retained with the usage rows.
+The report covers client inference usage rows. Background jobs, OAuth refreshes and model catalog reads are excluded, including during quota failover. If local admission blocks a replacement, the original attempt retains the bytes of its refusal sent to the client. A measured response still contributes client bytes to `estimated_out` when no upstream submission started.
+
+Compare `measured` with `attempts`: pre-upgrade rows, local refusals, active responses, abrupt shutdown and a full database queue can leave attempts unmeasured. Traffic snapshots are best effort and independent of billing and usage finalization. They are retained with the usage rows.
 
 ### Schema 25 and rollback
 

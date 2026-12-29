@@ -1521,14 +1521,8 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
     ws.send(Message::Text(frame.to_string().into()))
         .await
         .unwrap();
-    assert!(ws
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
-        .to_text()
-        .unwrap()
-        .contains("response.created"));
+    let created = ws.next().await.unwrap().unwrap();
+    assert!(created.to_text().unwrap().contains("response.created"));
     f.mock.session_fingerprints.lock().unwrap().extend([
         (first_id.clone(), samples[1].clone().into()),
         (second_id.clone(), samples[0].clone().into()),
@@ -1557,6 +1551,9 @@ async fn model_guard_real_detector_single_flight_and_durable_termination() {
         .unwrap()
         .unwrap();
     assert!(event.to_text().unwrap().contains("session_terminated"));
+    wait_for_guard(&f,"SELECT EXISTS(SELECT 1 FROM inference_traffic t JOIN usage_events e ON e.id=t.usage_id WHERE e.client_transport='websocket' AND e.status='interrupted')").await;
+    let sent = f.db.call(|conn|Ok(conn.query_row("SELECT client_out FROM inference_traffic t JOIN usage_events e ON e.id=t.usage_id WHERE e.client_transport='websocket' AND e.status='interrupted'",[],|r|r.get::<_,usize>(0))?)).await.unwrap();
+    assert_eq!(sent, created.len() + event.len());
     assert_eq!(
         f.rows()
             .await
@@ -8481,6 +8478,31 @@ async fn encrypted_function_arguments_preserve_tool_owner_and_reject_foreign_rep
 }
 
 #[tokio::test]
+async fn traffic_preserves_ws_refusal_when_replacement_admission_fails() {
+    let f = Fixture::start(false).await;
+    let replacement = f.add_account(&["gpt-test"], false).await;
+    f.first_profile(&["gpt-test"], "quota_error");
+    f.db.call(move |conn|{
+        conn.execute_batch(&format!("CREATE TRIGGER reject_replacement BEFORE INSERT ON usage_events WHEN NEW.account_id={replacement} BEGIN SELECT RAISE(ABORT,'fixture'); END;"))?;
+        Ok(())
+    }).await.unwrap();
+    let mut socket = f.ws().await;
+    let mut body = request();
+    body["type"] = json!("response.create");
+    socket
+        .send(Message::Text(body.to_string().into()))
+        .await
+        .unwrap();
+    let refusal = terminal(&mut socket).await;
+    assert_eq!(refusal["status"], 429);
+    assert_eq!(f.mock.handshakes.lock().unwrap().len(), 2);
+    let report = f.traffic("status", 1).await;
+    assert_eq!(report["rows"][0]["client_out"], refusal.to_string().len());
+    socket.close(None).await.unwrap();
+    f.stop().await;
+}
+
+#[tokio::test]
 async fn quota_refusal_failover_preserves_request_accounting() {
     for mode in [
         "quota_error",
@@ -8494,6 +8516,11 @@ async fn quota_refusal_failover_preserves_request_accounting() {
         fixture.first_profile(&["gpt-test"], mode);
         let mut body = request();
         if mode == "quota_http" {
+            // Force a catalog read during replacement selection, after the 429.
+            fixture.db.call(|conn|{
+                conn.execute_batch("CREATE TRIGGER stale_catalog AFTER UPDATE OF status ON usage_events WHEN NEW.status='upstream_rejected' BEGIN UPDATE oauth_accounts SET catalog_updated_at=0 WHERE id!=NEW.account_id; END;")?;
+                Ok(())
+            }).await.unwrap();
             fixture
                 .mock
                 .quota_headers
@@ -8515,6 +8542,26 @@ async fn quota_refusal_failover_preserves_request_accounting() {
             assert_eq!(
                 response.json::<Value>().await.unwrap()["status"],
                 "completed"
+            );
+            let report = fixture.traffic("status", 2).await;
+            let rejected = report["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["group"] == "upstream_rejected")
+                .unwrap();
+            let expected = json!({"error":{"type":"usage_limit_reached","resets_at":chrono::Utc::now().timestamp()+300}});
+            assert_eq!(rejected["upstream_in"], expected.to_string().len());
+            assert!(
+                fixture
+                    .mock
+                    .catalog_requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|id| id.as_str() == "upstream-account-2")
+                    .count()
+                    >= 2
             );
         } else {
             body["type"] = json!("response.create");

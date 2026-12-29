@@ -163,6 +163,12 @@ fn operator_traffic_keeps_unmeasured_history_unknown() {
     assert_eq!(row["attempts"], 1);
     assert_eq!(row["measured"], 0);
     assert!(row["upstream_out"].is_null());
+    assert!(row["estimated_out"].is_null());
+    conn.execute_batch("UPDATE usage_events SET status='interrupted' WHERE request_id='fixture';
+        INSERT INTO inference_traffic(usage_id,application,mode,reason,retry,compression,client_in,client_encoded,client_out,upstream_out,upstream_in)
+        SELECT id,'other','full','none',0,'identity',100,100,73,0,0 FROM usage_events WHERE request_id='fixture';").unwrap();
+    let report = exetrouter::traffic::report(&conn, Some(91), "24h", "status").unwrap();
+    assert_eq!(report["rows"][0]["estimated_out"], 73);
 }
 
 #[test]

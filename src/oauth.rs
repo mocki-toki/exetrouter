@@ -527,10 +527,18 @@ pub(crate) async fn read_json_as<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| "invalid upstream JSON".into())
 }
 
-pub(crate) async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    read_bounded_with(response, limit, |_| {}).await
+}
+
+pub(crate) async fn read_bounded_with(
+    mut response: reqwest::Response,
+    limit: usize,
+    observe: impl Fn(usize),
+) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "upstream read failed")? {
-        crate::traffic::count(|c| c.upstream_in += chunk.len());
+        observe(chunk.len());
         if bytes.len() + chunk.len() > limit {
             return Err("upstream reply too large".into());
         }

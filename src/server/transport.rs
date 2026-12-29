@@ -2240,7 +2240,7 @@ pub(super) async fn http(
                 // bounded structured error without logging or persisting its body.
                 let body = tokio::time::timeout(
                     Duration::from_secs(5),
-                    crate::oauth::read_json(response, 65_536),
+                    traffic::inference_json(response, 65_536),
                 )
                 .await
                 .ok()
@@ -2786,7 +2786,7 @@ pub(super) async fn embeddings(
         let headers = response.headers().clone();
         let body = tokio::time::timeout(
             Duration::from_secs(5),
-            crate::oauth::read_json(response, 65536),
+            traffic::inference_json(response, 65536),
         )
         .await
         .ok()
@@ -2810,7 +2810,7 @@ pub(super) async fn embeddings(
     }
     let read = tokio::select! {
         _=wait_for_stop(state.stopped.clone())=>Err("service stopping".into()),
-        value=crate::oauth::read_json(response,crate::payload::PROJECTED_OUTPUT_BYTES)=>value,
+        value=traffic::inference_json(response,crate::payload::PROJECTED_OUTPUT_BYTES)=>value,
     };
     let Ok(value) = read else {
         let _ = log.finish("interrupted", Counters::default()).await;
@@ -2881,7 +2881,7 @@ async fn platform_compact(
         biased;
         _=guard.cancelled()=>{let _=log.finish("interrupted",Counters::default()).await;return guard::Failure::Terminated.response();},
         _=wait_for_stop(stopped)=>Err("service stopping".into()),
-        value=crate::oauth::read_json(response,crate::payload::PROJECTED_OUTPUT_BYTES)=>value,
+        value=traffic::inference_json(response,crate::payload::PROJECTED_OUTPUT_BYTES)=>value,
     };
     let mut value = match read {
         Ok(value) => value,
@@ -3036,7 +3036,7 @@ impl<'a> WsSource<'a> {
             let headers = response.headers().clone();
             let body = tokio::time::timeout(
                 Duration::from_secs(5),
-                crate::oauth::read_json(response, 65_536),
+                traffic::inference_json(response, 65_536),
             )
             .await
             .ok()
@@ -4506,6 +4506,21 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             // last model. Apply the same gate as a bound Platform model switch.
             (provisional, context.or(replay).is_some(), same_pair)
         };
+        // Keep the last submitted attempt until its replacement is admitted.
+        // A local veto can still send the original refusal to the client.
+        let meter = traffic::Meter::new(
+            state.db.clone(),
+            identity.application,
+            identity
+                .traffic_session
+                .clone()
+                .or_else(|| Some(client_log.id.0[..16].to_owned())),
+        );
+        let send_refusal = async |client: &mut WebSocket, frame: String| {
+            ACTIVE
+                .scope(meter.clone(), send_client(client, frame))
+                .await
+        };
         let mut retry_refusal = None;
         'attempt: loop {
             let preserve_binding = provisional.is_some() && binding.is_some();
@@ -4529,7 +4544,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 .await
                 .unwrap_or(false)
             {
-                let _ = send_client(
+                let _ = send_refusal(
                     &mut client,
                     retry_refusal.take().unwrap_or_else(|| {
                         ws_error(
@@ -4557,7 +4572,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 }
             };
             if backoff.waited && !token_is_active(&state, &identity).await {
-                let _ = send_client(
+                let _ = send_refusal(
                     &mut client,
                     ws_error("authentication_error", "token inactive"),
                 )
@@ -4589,7 +4604,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             };
             if let Some((frame, close_client)) = validation_error {
                 let frame = retry_refusal.take().unwrap_or(frame);
-                if send_client(&mut client, frame).await.is_err() || close_client {
+                if send_refusal(&mut client, frame).await.is_err() || close_client {
                     break 'frames;
                 }
                 continue 'frames;
@@ -4606,7 +4621,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 responses: upstream_responses,
             } = candidate;
             if account.info.id < 0 && payload["generate"] == false {
-                let _ = send_client(
+                let _ = send_refusal(
                     &mut client,
                     ws_error(
                         "unsupported_parameter",
@@ -4634,7 +4649,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     .as_ref()
                     .is_some_and(|history| history.expand(&mut payload))
                 {
-                    let _ = send_client(
+                    let _ = send_refusal(
                         &mut client,
                         ws_error(
                             if http || was_http {
@@ -4653,7 +4668,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 http = account.info.id < 0 || crate::upstream::prefer_http(&payload);
             }
             if let Some(error) = ws_unsupported_route_option(account, &payload) {
-                let _ = send_client(&mut client, error).await;
+                let _ = send_refusal(&mut client, error).await;
                 continue 'frames;
             }
             if http && !was_http {
@@ -4703,15 +4718,15 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         tracing::info!(event="upstream_websocket_reconnected", connection_id=%connection_id.0);
                     }
                     Err(crate::upstream::SocketError::Cooldown(until)) => {
-                        let _ = send_client(&mut client, cooldown_frame(until).to_string()).await;
+                        let _ = send_refusal(&mut client, cooldown_frame(until).to_string()).await;
                         continue 'frames;
                     }
                     Err(crate::upstream::SocketError::Backoff(until)) => {
-                        let _ = send_client(&mut client, backoff_frame(until).to_string()).await;
+                        let _ = send_refusal(&mut client, backoff_frame(until).to_string()).await;
                         continue 'frames;
                     }
                     Err(crate::upstream::SocketError::Authentication) => {
-                        let _ = send_client(
+                        let _ = send_refusal(
                             &mut client,
                             ws_error(
                                 "upstream_authentication_error",
@@ -4722,7 +4737,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                         break 'frames;
                     }
                     Err(_) => {
-                        let _ = send_client(
+                        let _ = send_refusal(
                             &mut client,
                             client_log.handshake_unavailable(
                                 "replacement handshake failed before inference",
@@ -4750,7 +4765,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    e.close(&mut client).await;
+                    ACTIVE.scope(meter.clone(), e.close(&mut client)).await;
                     break 'frames;
                 }
                 Err(failure) => {
@@ -4773,7 +4788,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     let frame = retry_refusal
                         .take()
                         .unwrap_or_else(|| failure.at("before_submission").client_error(&id));
-                    if send_client(&mut client, frame).await.is_err() {
+                    if send_refusal(&mut client, frame).await.is_err() {
                         break 'frames;
                     }
                     continue 'frames;
@@ -4824,7 +4839,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 Ok(log) => log,
                 Err(failure) => {
                     let frame = retry_refusal.take().unwrap_or_else(|| failure.frame());
-                    if send_client(&mut client, frame).await.is_err() {
+                    if send_refusal(&mut client, frame).await.is_err() {
                         break 'frames;
                     }
                     continue 'frames;
@@ -4847,7 +4862,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     let frame = retry_refusal
                         .take()
                         .unwrap_or_else(|| failure.client_error(&id));
-                    if send_client(&mut client, frame).await.is_err() {
+                    if send_refusal(&mut client, frame).await.is_err() {
                         break 'frames;
                     }
                     continue 'frames;
@@ -4858,7 +4873,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     .finish(failure.usage_status(), Counters::default())
                     .await;
                 let frame = retry_refusal.take().unwrap_or_else(|| failure.frame());
-                if send_client(&mut client, frame).await.is_err() {
+                if send_refusal(&mut client, frame).await.is_err() {
                     break 'frames;
                 }
                 continue 'frames;
@@ -4895,14 +4910,6 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             let mut recovered = None;
             let mut recovery_output = Some(super::output::CompletionOutput::default());
             let mut liveness = WsLiveness::new(Instant::now());
-            let meter = traffic::Meter::new(
-                state.db.clone(),
-                identity.application,
-                identity
-                    .traffic_session
-                    .clone()
-                    .or_else(|| Some(client_log.id.0[..16].to_owned())),
-            );
             let retry = retry_refusal.is_some();
             let delta = payload["previous_response_id"].is_string();
             let mode = if delta {
@@ -5181,7 +5188,9 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
             };
             if guard.dead() {
                 let _ = log.finish("interrupted", Counters::default()).await;
-                guard::Failure::Terminated.close(&mut client).await;
+                ACTIVE
+                    .scope(meter.clone(), guard::Failure::Terminated.close(&mut client))
+                    .await;
                 break 'frames;
             }
             if let Err(failure) = result {
@@ -5201,9 +5210,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                     client_log.close_code = failure.close_code;
                 }
                 let _ = log.finish("interrupted", Counters::default()).await;
-                let _ = ACTIVE
-                    .scope(meter, send_client(&mut client, failure.client_error(&id)))
-                    .await;
+                let _ = send_refusal(&mut client, failure.client_error(&id)).await;
                 break 'frames;
             }
             if let Some(mut refusal) = rejected_quota {
@@ -5301,11 +5308,7 @@ async fn ws_loop(mut client: WebSocket, session: WsSession) {
                 }
                 // Preserve the confirmed refusal unless a selected Platform
                 // replacement must reject the native compaction trigger.
-                if ACTIVE
-                    .scope(meter, send_client(&mut client, refusal))
-                    .await
-                    .is_err()
-                {
+                if send_refusal(&mut client, refusal).await.is_err() {
                     break 'frames;
                 }
             }
@@ -5492,6 +5495,52 @@ mod heartbeat_tests {
         assert_eq!(client.compressed, negotiate);
         assert_eq!(headers.contains_key("sec-websocket-extensions"), negotiate);
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn traffic_counts_negotiated_compression_at_the_socket() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("traffic.sqlite"))
+            .await
+            .unwrap();
+        db.call(|conn| {
+            let user = crate::create_user(conn, "fixture")?;
+            let token = crate::create_token(conn, &[1; 32], user, "fixture", 1)?;
+            conn.execute("INSERT INTO usage_events(at_utc,user_id,token_id,api_surface,model,status,request_id,client_transport,upstream_transport) VALUES(unixepoch(),?1,?2,'responses','fixture','completed','fixture','websocket','websocket')",rusqlite::params![user,token.token.id])?;
+            Ok(())
+        }).await.unwrap();
+        let (mut client, mut server) = compression_pair(true).await;
+        let meter = traffic::Meter::new(db.clone(), "other", None);
+        meter.start("fixture", "full", "none", false);
+        let payload = "compressible".repeat(4096);
+        let len = payload.len();
+        ACTIVE
+            .scope(
+                meter,
+                send_upstream(&mut client, UpstreamMessage::Text(payload.into())),
+            )
+            .await
+            .unwrap();
+        drop(client);
+        // Read below the peer decoder, including the frame header and mask.
+        let mut wire = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            server.get_mut().read_to_end(&mut wire),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(wire.len() < len);
+        let report = db
+            .call(|conn| traffic::report(conn, None, "1h", "compression"))
+            .await
+            .unwrap();
+        let row = &report["rows"][0];
+        assert_eq!(row["group"], "deflate");
+        assert_eq!(row["upstream_out"], len);
+        assert_eq!(row["ws_tcp_out"], wire.len());
     }
 
     #[tokio::test]

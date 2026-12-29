@@ -99,6 +99,15 @@ pub(crate) fn count(f: impl FnOnce(&mut Counts)) {
         }
     });
 }
+// Account selection may read OAuth and catalog JSON between two submissions.
+// Only inference response readers should contribute to the current attempt.
+pub(crate) async fn inference_json(response: reqwest::Response, limit: usize) -> Result<Value> {
+    let bytes =
+        crate::oauth::read_bounded_with(response, limit, |len| count(|c| c.upstream_in += len))
+            .await?;
+    serde_json::from_slice(&bytes).map_err(|_| "invalid upstream JSON".into())
+}
+
 pub(crate) fn body_len(request: &reqwest::Request) -> usize {
     request
         .body()
@@ -186,14 +195,14 @@ pub fn report(
         sum(retry) AS retries, sum(reused) AS reused, count(reused) AS sockets,
         sum(CASE WHEN retry THEN upstream_out ELSE upstream_out*0 END) AS retry_payload,
         sum(CASE WHEN e.status!='completed' THEN upstream_out ELSE upstream_out*0 END) AS failed_payload,
-        sum(client_out+coalesce(http_encoded,ws_tcp_out)) AS estimated_out,
+        sum(client_out+coalesce(http_encoded,ws_tcp_out,0)) AS estimated_out,
         sum(mode='delta') AS deltas, sum(mode='replay') AS replays,
         sum(CASE WHEN t.usage_id IS NOT NULL THEN input_tokens END) AS input_tokens,
         sum(CASE WHEN t.usage_id IS NOT NULL THEN output_tokens END) AS output_tokens
         FROM usage_events e LEFT JOIN inference_traffic t ON t.usage_id=e.id
         WHERE e.at_utc>=?1 AND e.at_utc<?2 AND {scope}
         AND e.client_transport IN ('websocket','http_sse','http_json','http') AND e.request_id IS NOT NULL
-        GROUP BY 1 ORDER BY sum(client_out+coalesce(http_encoded,ws_tcp_out,0)) DESC,1 LIMIT 501"))?;
+        GROUP BY 1 ORDER BY estimated_out DESC,1 LIMIT 501"))?;
     let mut rows = statement
         .query_map(rusqlite::params![start, end, user], |row| {
             let mut item = json!({"group":row.get::<_,String>(0)?});
