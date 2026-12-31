@@ -66,8 +66,8 @@ managed profile.
 ### Dashboard behavior
 
 - **Overview:** compact rings show the remaining percentage in the center.
-  Weekly comes first in cards, account details, history legends and the
-  composer's quota indicator, followed by the shorter window when present.
+  Weekly comes first in cards, account details and history legends, followed
+  by the shorter window when present.
   The reset time or estimated Platform balance and budget appear beside the ring.
   An empty ring means zero; unknown values have no ring. The dashboard shows
   up to two bars for enabled accounts with current readings. **Weekly** weights each
@@ -112,11 +112,13 @@ the profile revision that supplied the displayed data. Reports stay in memory;
 the GUI store contains only the selected tab and usage filters. No public
 management endpoint or inference is used to load the dashboard.
 
-The composer's quota indicator uses the account observed for the current
-ExetRouter chat. Primary HTTP/WS traffic can update it on account transfer;
-auxiliary calls and other chats do not change it. It stays hidden until the
-observed account matches the local profile, and never shows the router's
-global recommendation as the chat's account.
+The composer's quota indicator follows the chat's last confirmed route.
+Regular requests show the pool's remaining **Weekly** quota. Platform API
+requests show the pool's estimated **Platform API** funds remaining. Both use
+the Overview calculation rounded to a whole percentage and show `Unknown`
+when the snapshot is stale or no eligible readings are available.
+It stays hidden until the chat's last confirmed account
+matches the local profile. Hover to identify that account or click for its details.
 
 For GPT-6.3 Astra, update the server plugin and router together, then choose
 **persistent**. On Codex subscriptions (including shared models), OpenCode
