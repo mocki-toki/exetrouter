@@ -89,7 +89,7 @@ registrations.width = 520;
 console.log("PASS Rune Overview: Weekly leads the quota rings across one to three columns");
 assert(
     registrations.ComposerPill.show({ sessionId: session.id, directory: session.directory }).label ===
-        "Weekly 34% · 5-hour 13%",
+        "Weekly 34%",
 );
 assert(!registrations.ComposerPill.show({ sessionId: "unrelated", directory: session.directory }));
 let originalSession = session;
@@ -124,7 +124,7 @@ accountEvents.Fire({
     data: { sessionID: session.id, account: { key: "wrong-scope" } },
 });
 await flush();
-assert(pill(session).label === "Weekly 34% · 5-hour 13%", "Unscoped event must re-read the routed workspace");
+assert(pill(session).label === "Weekly 34%", "Unscoped event must re-read the routed workspace");
 platformEvent(session.serverId, session.directory, session.id);
 let doctor = fixtures.doctor;
 let platform = doctor.server.quota_accounts[0].platform;
@@ -181,7 +181,7 @@ await click("Done");
 delete quotaFixture.chatgpt_credits;
 firstWindow.remaining_percent = originalRemaining;
 console.log("PASS Rune Overview: ChatGPT Credits use whole USD in cards and details; empty balances stay hidden");
-platform.budget = { initial_usd_nanos: 200e9, remaining_usd_nanos: 32.46e9, stale: false, through_utc: 1798761600, reset_at: 1801440000 };
+platform.budget = { initial_usd_nanos: 200e9, remaining_usd_nanos: 32.46e9, stale: false, through_utc: NOW, reset_at: NOW + 86400 };
 await click("Refresh router snapshot");
 assert(pill(session).label === "Platform API 16%" && find(render(), "$32.46 / $200"));
 assert(find(render(), "Platform API quota remaining: 16%").props.percentage === 16.23);
@@ -192,7 +192,7 @@ await click("Refresh router snapshot");
 assert(pill(session).label === "Platform API 45%" && find(render(), "$90 / $200"));
 platform.budget.stale = true;
 await click("Refresh router snapshot");
-assert(pill(session).label === "Platform API 45%" && pill(session).title.includes("historical costs"));
+assert(pill(session).label === "Platform API Unknown", "Historical funds stay out of pool capacity");
 assert(find(render(), "$90 / $200"));
 platform.budget.remaining_usd_nanos = null;
 await click("Refresh router snapshot");
@@ -308,6 +308,10 @@ await click("Refresh router snapshot");
     assert(find(left, "Weekly remaining: 50%").children[0].props.w === "50%");
     assert(find(right, "$2 / $5") && find(right, "40%").props.weight === 700);
     assert(find(right, "Platform API remaining: 40%").children[0].props.w === "40%");
+    assert(pill(session).label === "Platform API 40%");
+    services.Sessions.RoutedChanged.Fire();
+    await flush();
+    assert(pill(session).label === "Weekly 50%");
     registrations.width = 300;
     assert(findKey(render(), "pool-summary").props.cols === 1);
     registrations.width = 520;
@@ -329,12 +333,14 @@ await click("Refresh router snapshot");
     await click("Refresh router snapshot");
     // Both remaining quota and burn rate use the same reported capacity.
     assert(find(weeklyBar(), "35.5%") && find(weeklyBar(), "~17h left"));
+    assert(pill(session).label === "Weekly 36%");
     copy.weekly_capacity_multiplier = null;
     await click("Refresh router snapshot");
     assert(find(weeklyBar(), "34%") && find(render(), "~22h left"));
     accounts[0].weekly_capacity_multiplier = null;
     accounts[2].weekly_capacity_multiplier = null;
     await click("Refresh router snapshot");
+    assert(pill(session).label === "Weekly Unknown");
     assert(!find(findKey(render(), "pool-summary"), "Weekly"));
     const subscription = accounts[0].subscription;
     const copySubscription = copy.subscription;
@@ -386,7 +392,7 @@ session = originalSession;
 accountReadDelay = null;
 services.Sessions.RoutedChanged.Fire();
 await flush();
-assert(pill(session).label === "Weekly 34% · 5-hour 13%");
+assert(pill(session).label === "Weekly 34%");
 console.log(
     "PASS Rune session indicator: route switch clears old quota; only matching event applies; late RPC cannot overwrite it",
 );

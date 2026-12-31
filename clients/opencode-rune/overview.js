@@ -54,23 +54,15 @@ function indicator(state, observation, now) {
     const account = state?.report?.accounts.find((a) => a.key && a.key === observation.key);
     if (!account) return null;
     const cached = state.stale || !fresh(state.report.checked, now);
-    const title = `ExetRouter · ${account.label} · last confirmed account used by this chat`;
-    if (observation.resource === "platform") {
-        const amount = cached || (account.platformRefreshFailed && !account.budget?.stale) ? null : platform(account).amount;
-        const note = amount != null && account.budget?.stale ? " · historical costs" : "";
-        return { label: `Platform API ${percent(amount, 0)}`, icon: "server", title: `${title} via Platform API${note}` };
-    }
-    const all = windows(account);
-    const parts = [all.find((w) => w.window_minutes === 10080), all.find((w) => w.window_minutes < 10080)]
-        .filter(Boolean)
-        .map(
-            (w) =>
-                `${duration(w.window_minutes)} ${percent(current(w, state.report.checked) ? remaining(w) : null, 0)}`,
-        );
+    const api = observation.resource === "platform";
+    const label = api ? "Platform API" : "Weekly";
+    const pool = api ? platformPool : weeklyPool;
+    const amount = cached ? null : pool(state.report, now).amount;
+    const title = `ExetRouter · ${label} pool remaining` + (cached ? " · cached snapshot" : "");
     return {
-        label: parts.join(" · ") || "ExetRouter",
+        label: `${label} ${percent(amount, 0)}`,
         icon: "server",
-        title: title + (cached ? "; cached quota snapshot" : ""),
+        title: `${title} · last used by this chat: ${account.label}`,
     };
 }
 
@@ -432,28 +424,17 @@ function summaryBar(label, amount, description, help) {
     ]);
 }
 
-function poolSummary(env, accounts, reportsCapacity) {
+function weeklyPool({ accounts, weeklyCapacity: reportsCapacity }, now) {
     // Older routers do not send capacity. Keep their existing price-weighted view.
     let weekly = 0,
         weeklyCapacity = 0,
         weeklyAccounts = 0,
         pace = 0,
         consuming = 0,
-        nextReset = Infinity,
-        budget = 0,
-        initial = 0,
-        platforms = 0;
+        nextReset = Infinity;
     for (const account of accounts) {
-        if (account.preference?.enabled === false) continue;
-        const funds = currentBudget(account, env.now);
-        const allowance = account.budget?.initial_usd_nanos;
-        if (account.platform && account.platformEnabled && funds != null && Number.isFinite(allowance) && allowance > 0) {
-            budget += funds;
-            initial += allowance;
-            platforms++;
-        }
-        if (account.refreshFailed) continue;
-        const week = account.windows.find((w) => w.window_minutes === 10080 && current(w, env.now));
+        if (account.preference?.enabled === false || account.refreshFailed) continue;
+        const week = account.windows.find((w) => w.window_minutes === 10080 && current(w, now));
         const amount = week && remaining(week);
         const price = account.subscription?.plan_usd;
         const weight = reportsCapacity ? account.weeklyCapacity : (Number.isFinite(price) && price > 0 ? price : 20);
@@ -462,36 +443,63 @@ function poolSummary(env, accounts, reportsCapacity) {
         weeklyCapacity += weight;
         weeklyAccounts++;
         if (Number.isFinite(week.reset_at)) nextReset = Math.min(nextReset, week.reset_at);
-        if (week.estimate_valid_until > env.now && week.pace_per_hour > 0) {
+        if (week.estimate_valid_until > now && week.pace_per_hour > 0) {
             pace += week.pace_per_hour * weight;
             consuming++;
         }
     }
+    return {
+        amount: weeklyAccounts ? weekly / weeklyCapacity : null,
+        weeklyAccounts,
+        seconds: pace > 0 ? (weekly / pace) * 3600 : null,
+        consuming,
+        nextReset,
+    };
+}
+
+function platformPool({ accounts }, now) {
+    let budget = 0,
+        initial = 0,
+        platforms = 0;
+    for (const account of accounts) {
+        if (account.preference?.enabled === false) continue;
+        const funds = currentBudget(account, now);
+        const allowance = account.budget?.initial_usd_nanos;
+        if (account.platform && account.platformEnabled && funds != null && Number.isFinite(allowance) && allowance > 0) {
+            budget += funds;
+            initial += allowance;
+            platforms++;
+        }
+    }
+    return { platforms, ...platform({ budget: { remaining_usd_nanos: budget, initial_usd_nanos: initial } }) };
+}
+
+function poolSummary(env, report) {
+    const { amount, weeklyAccounts, seconds, consuming, nextReset } = weeklyPool(report, env.now);
     const items = [];
     const count = (n) => `${env.count(n)} ${n === 1 ? "account" : "accounts"}`;
     if (weeklyAccounts) {
         // Idle accounts contribute their reserve without an ETA.
-        let description = weekly === 0 ? "Depleted" : "Pace unavailable";
-        let help = reportsCapacity
+        let description = amount === 0 ? "Depleted" : "Pace unavailable";
+        let help = report.weeklyCapacity
             ? `Weekly quota remaining across ${count(weeklyAccounts)} with known capacity, weighted by weekly allowance`
             : `Weekly quota remaining across ${count(weeklyAccounts)}, weighted by plan price`;
-        if (weekly > 0 && pace > 0) {
-            const seconds = (weekly / pace) * 3600;
+        if (seconds > 0) {
             const resetFirst = env.now + seconds >= nextReset;
             description = `${estimateDuration(seconds, true)} ${resetFirst ? "of usage" : "left"}`;
             help += ` · at the current pace measured on ${count(consuming)}, excluding future resets`;
             if (resetFirst) help += ` · next weekly reset ${env.date(nextReset)}`;
         }
-        items.push(summaryBar("Weekly", weekly / weeklyCapacity, description, help));
+        items.push(summaryBar("Weekly", amount, description, help));
     }
-    if (platforms) {
-        const total = platform({ budget: { remaining_usd_nanos: budget, initial_usd_nanos: initial } });
+    const total = platformPool(report, env.now);
+    if (total.platforms) {
         items.push(
             summaryBar(
                 total.label,
                 total.amount,
                 total.description,
-                `Estimated Platform balance across ${count(platforms)}`,
+                `Estimated Platform balance across ${count(total.platforms)}`,
             ),
         );
     }
@@ -543,7 +551,7 @@ function overview(env, state, open) {
     return ui.col({ w: "full", gap: 12 }, [
         warning,
         routerHeader(env, state, recent),
-        recent && poolSummary(env, report.accounts, report.weeklyCapacity),
+        recent && poolSummary(env, report),
         report.accounts.length
             ? ui.virtualList({
                   count: report.accounts.length,
